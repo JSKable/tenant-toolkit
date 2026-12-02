@@ -1,6 +1,6 @@
 [package]
 name = "tenant-toolkit"
-version = "0.1.5"
+version = "0.1.6"
 description = "Modern Microsoft Graph admin utility for Entra ID users, guests and groups"
 edition = "2021"
 rust-version = "1.77"
