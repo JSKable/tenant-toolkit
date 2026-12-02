@@ -1,0 +1,1062 @@
+use crate::audit;
+use crate::auth;
+use crate::graph::{self, seg, BatchItem};
+use crate::state::{load_settings, save_settings, AppState, SessionInfo, Settings};
+use rand::seq::SliceRandom;
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+pub(crate) type Res<T> = Result<T, String>;
+
+// ---------------------------------------------------------------- helpers
+
+pub(crate) fn config_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok()
+}
+
+pub(crate) fn emit_progress(app: &AppHandle, op: &str, done: usize, total: usize, phase: &str) {
+    let _ = app.emit("progress", json!({ "op": op, "done": done, "total": total, "phase": phase }));
+}
+
+/// Writes an audit entry for each row that was actually attempted.
+pub(crate) fn audit_rows(app: &AppHandle, who: &SessionInfo, action: &str, rows: &[RowResult]) {
+    for r in rows.iter().filter(|r| r.status == "success" || r.status == "failed") {
+        let target = if r.user_principal_name.is_empty() { &r.input } else { &r.user_principal_name };
+        audit::record(app, who, action, target, r.status == "success", &r.message);
+    }
+}
+
+pub(crate) fn is_guid(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+pub(crate) fn looks_like_email(s: &str) -> bool {
+    let Some((local, domain)) = s.split_once('@') else { return false };
+    !local.is_empty()
+        && !domain.contains('@')
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && !s.chars().any(|c| c.is_whitespace() || c == ',' || c == ';' || c == '<' || c == '>')
+}
+
+/// `$filter=<prop> eq '<value>'`, quoted and URL-encoded.
+pub(crate) fn filter_eq(prop: &str, value: &str) -> String {
+    urlencoding::encode(&format!("{prop} eq '{}'", value.replace('\'', "''"))).into_owned()
+}
+
+pub(crate) fn dedupe(items: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    items
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && seen.insert(s.to_lowercase()))
+        .collect()
+}
+
+pub(crate) fn s(v: &Value, k: &str) -> String {
+    v[k].as_str().unwrap_or("").to_string()
+}
+
+pub fn generate_password_inner() -> String {
+    const UP: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+    const LO: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
+    const DI: &[u8] = b"23456789";
+    const SY: &[u8] = b"!@#$%^&*-_=+?";
+    let mut rng = rand::thread_rng();
+    let all: Vec<u8> = [UP, LO, DI, SY].concat();
+    let mut chars: Vec<u8> = [UP, LO, DI, SY].iter().map(|set| set[rng.gen_range(0..set.len())]).collect();
+    while chars.len() < 16 {
+        chars.push(all[rng.gen_range(0..all.len())]);
+    }
+    chars.shuffle(&mut rng);
+    // Start with a letter so the password is never read as a spreadsheet formula.
+    if !chars[0].is_ascii_alphabetic() {
+        if let Some(pos) = chars.iter().position(|c| c.is_ascii_alphabetic()) {
+            chars.swap(0, pos);
+        }
+    }
+    String::from_utf8(chars).unwrap_or_default()
+}
+
+pub(crate) fn password_ok(p: &str) -> Result<(), String> {
+    if p.chars().count() < 8 || p.chars().count() > 256 {
+        return Err("Password must be 8–256 characters".into());
+    }
+    let cats = [
+        p.chars().any(|c| c.is_ascii_uppercase()),
+        p.chars().any(|c| c.is_ascii_lowercase()),
+        p.chars().any(|c| c.is_ascii_digit()),
+        p.chars().any(|c| !c.is_ascii_alphanumeric()),
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count();
+    if cats < 3 {
+        return Err("Password needs 3 of: uppercase, lowercase, number, symbol".into());
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RowResult {
+    pub input: String,
+    /// success | skipped | failed | ready (validation only)
+    pub status: String,
+    pub display_name: String,
+    pub user_principal_name: String,
+    pub object_id: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redeem_url: Option<String>,
+}
+
+impl RowResult {
+    pub(crate) fn new(input: &str) -> Self {
+        Self { input: input.to_string(), ..Default::default() }
+    }
+    pub(crate) fn set(&mut self, status: &str, message: impl Into<String>) {
+        self.status = status.to_string();
+        self.message = message.into();
+    }
+    pub(crate) fn fill_user(&mut self, u: &Value) {
+        self.display_name = s(u, "displayName");
+        self.user_principal_name = s(u, "userPrincipalName");
+        self.object_id = s(u, "id");
+    }
+}
+
+pub(crate) fn pick_single(body: &Value) -> Res<Value> {
+    match body["value"].as_array() {
+        Some(a) if a.len() == 1 => Ok(a[0].clone()),
+        Some(a) if a.len() > 1 => Err("More than one user matches".into()),
+        _ => Err("User not found".into()),
+    }
+}
+
+/// Resolves UPNs, email addresses, object IDs or mail nicknames to user objects.
+pub(crate) async fn resolve_users(app: &AppHandle, state: &AppState, op: &str, inputs: &[String]) -> Vec<Res<Value>> {
+    let sel = "$select=id,displayName,userPrincipalName,mail,userType,usageLocation,assignedLicenses";
+    let total = inputs.len();
+    let items: Vec<BatchItem> = inputs
+        .iter()
+        .map(|x| {
+            if x.contains('@') || is_guid(x) {
+                BatchItem::get(format!("/users/{}?{sel}", seg(x)))
+            } else {
+                BatchItem::get(format!("/users?$filter={}&{sel}", filter_eq("mailNickname", x)))
+            }
+        })
+        .collect();
+    let first = graph::batch(state, items, |d| emit_progress(app, op, d, total, "Resolving users")).await;
+
+    let mut out = Vec::with_capacity(total);
+    let mut fallback = Vec::new();
+    for (i, r) in first.iter().enumerate() {
+        let x = &inputs[i];
+        out.push(if r.ok() {
+            if r.body.get("value").is_some() { pick_single(&r.body) } else { Ok(r.body.clone()) }
+        } else if r.status == 404 && x.contains('@') {
+            fallback.push(i);
+            Err("User not found".into())
+        } else if r.status == 404 {
+            Err("User not found".into())
+        } else {
+            Err(r.error())
+        });
+    }
+
+    // Email addresses that are not UPNs (e.g. guests, alias addresses): match on mail.
+    if !fallback.is_empty() {
+        let items = fallback
+            .iter()
+            .map(|&i| BatchItem::get(format!("/users?$filter={}&{sel}", filter_eq("mail", &inputs[i]))))
+            .collect();
+        let res = graph::batch(state, items, |_| {}).await;
+        for (k, r) in res.into_iter().enumerate() {
+            out[fallback[k]] = if r.ok() { pick_single(&r.body) } else { Err(r.error()) };
+        }
+    }
+    out
+}
+
+/// Adds directory objects to a group via $batch. Returns per-object outcome.
+pub(crate) async fn add_members(
+    app: &AppHandle,
+    state: &AppState,
+    op: &str,
+    group_id: &str,
+    object_ids: &[String],
+) -> Vec<(bool, String)> {
+    let total = object_ids.len();
+    let items = object_ids
+        .iter()
+        .map(|id| {
+            BatchItem::post(
+                format!("/groups/{}/members/$ref", seg(group_id)),
+                json!({ "@odata.id": format!("{}/directoryObjects/{}", graph::GRAPH, id) }),
+            )
+        })
+        .collect();
+    graph::batch(state, items, |d| emit_progress(app, op, d, total, "Adding to group"))
+        .await
+        .into_iter()
+        .map(|r| {
+            if r.ok() {
+                (true, "Added".to_string())
+            } else {
+                let e = r.error();
+                if e.to_lowercase().contains("already exist") {
+                    (true, "Already a member".to_string())
+                } else {
+                    (false, e)
+                }
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn annotate_group(g: &Value) -> Value {
+    let types: Vec<&str> = g["groupTypes"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect())
+        .unwrap_or_default();
+    let unified = types.contains(&"Unified");
+    let dynamic = types.contains(&"DynamicMembership");
+    let sec = g["securityEnabled"].as_bool().unwrap_or(false);
+    let mail = g["mailEnabled"].as_bool().unwrap_or(false);
+    let synced = g["onPremisesSyncEnabled"].as_bool().unwrap_or(false);
+    let kind = if unified {
+        "Microsoft 365"
+    } else if sec && mail {
+        "Mail-enabled security"
+    } else if sec {
+        "Security"
+    } else if mail {
+        "Distribution list"
+    } else {
+        "Group"
+    };
+    let reason = if dynamic {
+        Some("Dynamic membership: members are assigned by rule")
+    } else if synced {
+        Some("Synced from on-premises AD: manage it in Active Directory")
+    } else if !unified && mail {
+        Some("Mail-enabled group: manage it in Exchange Online")
+    } else {
+        None
+    };
+    json!({
+        "id": g["id"], "displayName": g["displayName"], "mail": g["mail"], "description": g["description"],
+        "kind": kind, "dynamic": dynamic, "synced": synced,
+        "manageable": reason.is_none(), "reason": reason,
+    })
+}
+
+// ---------------------------------------------------------------- settings & session
+
+#[tauri::command]
+pub fn get_settings(app: AppHandle) -> Settings {
+    load_settings(config_dir(&app))
+}
+
+#[tauri::command]
+pub fn set_theme(app: AppHandle, theme: String) -> Res<()> {
+    let mut st = load_settings(config_dir(&app));
+    st.theme = theme;
+    save_settings(config_dir(&app), &st)
+}
+
+#[tauri::command]
+pub fn default_client_id() -> String {
+    auth::DEFAULT_CLIENT_ID.to_string()
+}
+
+#[tauri::command]
+pub fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+pub fn generate_password() -> String {
+    generate_password_inner()
+}
+
+
+#[tauri::command]
+pub async fn list_domains(state: State<'_, AppState>) -> Res<Vec<String>> {
+    verified_domains(&state).await
+}
+
+pub(crate) async fn verified_domains(state: &AppState) -> Res<Vec<String>> {
+    let v = graph::get(state, "/domains?$select=id,isVerified,isDefault").await?;
+    let mut domains: Vec<(bool, String)> = v["value"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|d| d["isVerified"].as_bool() == Some(true))
+        .map(|d| (d["isDefault"].as_bool() == Some(true), s(d, "id")))
+        .filter(|(_, id)| !id.ends_with(".mail.onmicrosoft.com"))
+        .collect();
+    domains.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    Ok(domains.into_iter().map(|(_, d)| d).collect())
+}
+
+// ---------------------------------------------------------------- user lookup
+
+const USER_LIST_SELECT: &str = "id,displayName,userPrincipalName,mail,jobTitle,department,accountEnabled,userType";
+const USER_DETAIL_SELECT: &str = "id,displayName,givenName,surname,userPrincipalName,mail,otherMails,proxyAddresses,\
+jobTitle,department,companyName,officeLocation,employeeId,employeeType,mobilePhone,businessPhones,streetAddress,city,state,\
+postalCode,country,usageLocation,preferredLanguage,accountEnabled,userType,createdDateTime,lastPasswordChangeDateTime,\
+onPremisesSyncEnabled,onPremisesSamAccountName,onPremisesLastSyncDateTime,externalUserState,externalUserStateChangeDateTime,\
+mailNickname,ageGroup,licenseAssignmentStates";
+
+#[tauri::command]
+pub async fn search_users(state: State<'_, AppState>, query: String) -> Res<Vec<Value>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(vec![]);
+    }
+    if is_guid(q) || (q.contains('@') && !q.contains(' ')) {
+        if let Ok(u) = graph::get(&state, &format!("/users/{}?$select={USER_LIST_SELECT}", seg(q))).await {
+            return Ok(vec![u]);
+        }
+    }
+    let clean = q.replace('"', "");
+    let search = format!("\"displayName:{clean}\" OR \"userPrincipalName:{clean}\" OR \"mail:{clean}\"");
+    let path = format!(
+        "/users?$search={}&$select={USER_LIST_SELECT}&$top=50&$count=true&$orderby=displayName",
+        urlencoding::encode(&search)
+    );
+    let v = graph::get_eventual(&state, &path).await?;
+    Ok(v["value"].as_array().cloned().unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn get_user_details(state: State<'_, AppState>, id: String) -> Res<Value> {
+    let id = seg(&id);
+    let st: &AppState = &state;
+    let p_user = format!("/users/{id}?$select={USER_DETAIL_SELECT}");
+    let p_mgr = format!("/users/{id}/manager?$select=id,displayName,userPrincipalName,jobTitle");
+    let p_member = format!("/users/{id}/memberOf?$top=999");
+    let p_lic = format!("/users/{id}/licenseDetails?$select=skuPartNumber,skuId");
+    let p_signin = format!("/users/{id}?$select=signInActivity");
+    let p_reports = format!("/users/{id}/directReports?$select=id,displayName,userPrincipalName&$top=100");
+    let (user, manager, member_of, licenses, signin, reports) = tokio::join!(
+        graph::get(st, &p_user),
+        graph::get(st, &p_mgr),
+        graph::get_all(st, &p_member, false, 2000),
+        graph::get(st, &p_lic),
+        graph::get(st, &p_signin),
+        graph::get(st, &p_reports),
+    );
+    let user = user?;
+    let member_of = member_of.unwrap_or_default();
+    let mut groups: Vec<Value> = member_of
+        .iter()
+        .filter(|o| o["@odata.type"] == "#microsoft.graph.group")
+        .map(annotate_group)
+        .collect();
+    groups.sort_by_key(|g| g["displayName"].as_str().unwrap_or("").to_lowercase());
+    let roles: Vec<Value> = member_of
+        .iter()
+        .filter(|o| o["@odata.type"] == "#microsoft.graph.directoryRole")
+        .map(|r| r["displayName"].clone())
+        .collect();
+    // A licence can be assigned directly, via group(s), or both.
+    let states = user["licenseAssignmentStates"].as_array().cloned().unwrap_or_default();
+    let licenses: Vec<Value> = licenses
+        .ok()
+        .and_then(|v| v["value"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|l| {
+            let sku = s(l, "skuId");
+            let mine: Vec<&Value> = states.iter().filter(|st| s(st, "skuId") == sku).collect();
+            let direct = mine.iter().any(|st| st["assignedByGroup"].is_null());
+            let via_group = mine.iter().any(|st| !st["assignedByGroup"].is_null());
+            json!({ "skuId": sku, "skuPartNumber": l["skuPartNumber"], "direct": direct || mine.is_empty(), "viaGroup": via_group })
+        })
+        .collect();
+    let (signin, signin_note) = match signin {
+        Ok(v) => (v["signInActivity"].clone(), Value::Null),
+        Err(e) => (Value::Null, Value::String(e)),
+    };
+    Ok(json!({
+        "user": user,
+        "manager": manager.ok(),
+        "directReports": reports.ok().and_then(|v| v["value"].as_array().cloned()).unwrap_or_default(),
+        "groups": groups,
+        "roles": roles,
+        "licenses": licenses,
+        "signInActivity": signin,
+        "signInNote": signin_note,
+    }))
+}
+
+// ---------------------------------------------------------------- groups
+
+#[tauri::command]
+pub async fn search_groups(state: State<'_, AppState>, query: String) -> Res<Vec<Value>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(vec![]);
+    }
+    let sel = "id,displayName,mail,description,groupTypes,securityEnabled,mailEnabled,onPremisesSyncEnabled";
+    if is_guid(q) {
+        if let Ok(g) = graph::get(&state, &format!("/groups/{q}?$select={sel}")).await {
+            return Ok(vec![annotate_group(&g)]);
+        }
+    }
+    let clean = q.replace('"', "");
+    let search = format!("\"displayName:{clean}\" OR \"mail:{clean}\"");
+    let path = format!(
+        "/groups?$search={}&$select={sel}&$top=30&$count=true&$orderby=displayName",
+        urlencoding::encode(&search)
+    );
+    let v = graph::get_eventual(&state, &path).await?;
+    Ok(v["value"].as_array().cloned().unwrap_or_default().iter().map(annotate_group).collect())
+}
+
+#[tauri::command]
+pub async fn bulk_add_to_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    users: Vec<String>,
+    dry_run: bool,
+) -> Res<Vec<RowResult>> {
+    let op = "group";
+    let inputs = dedupe(users);
+    if inputs.is_empty() {
+        return Err("Add at least one user".into());
+    }
+    emit_progress(&app, op, 0, inputs.len(), "Loading current members");
+    let members = graph::get_all(&state, &format!("/groups/{}/members?$select=id&$top=999", seg(&group_id)), false, 200_000).await?;
+    let existing: HashSet<String> = members.iter().filter_map(|m| m["id"].as_str().map(|s| s.to_lowercase())).collect();
+
+    let resolved = resolve_users(&app, &state, op, &inputs).await;
+    let mut results = Vec::with_capacity(inputs.len());
+    let mut to_add = Vec::new();
+    let mut seen = HashSet::new();
+    for (i, r) in resolved.into_iter().enumerate() {
+        let mut row = RowResult::new(&inputs[i]);
+        match r {
+            Ok(u) => {
+                row.fill_user(&u);
+                let id = row.object_id.to_lowercase();
+                if existing.contains(&id) {
+                    row.set("skipped", "Already a member");
+                } else if !seen.insert(id) {
+                    row.set("skipped", "Same user as another row");
+                } else if dry_run {
+                    row.set("ready", "Will be added");
+                } else {
+                    to_add.push(i);
+                }
+            }
+            Err(e) => row.set("failed", e),
+        }
+        results.push(row);
+    }
+
+    if !to_add.is_empty() {
+        let ids: Vec<String> = to_add.iter().map(|&i| results[i].object_id.clone()).collect();
+        let outcome = add_members(&app, &state, op, &group_id, &ids).await;
+        for (k, (ok, msg)) in outcome.into_iter().enumerate() {
+            let row = &mut results[to_add[k]];
+            let status = if !ok { "failed" } else if msg == "Added" { "success" } else { "skipped" };
+            row.set(status, msg);
+        }
+        let who = state.who().await;
+        let group_name = graph::get(&state, &format!("/groups/{}?$select=displayName", seg(&group_id)))
+            .await
+            .map(|g| s(&g, "displayName"))
+            .unwrap_or_else(|_| group_id.clone());
+        audit_rows(&app, &who, &format!("Add to group '{group_name}'"), &results);
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn bulk_remove_from_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    group_id: String,
+    users: Vec<String>,
+    dry_run: bool,
+) -> Res<Vec<RowResult>> {
+    let op = "group";
+    let inputs = dedupe(users);
+    if inputs.is_empty() {
+        return Err("Add at least one user".into());
+    }
+    emit_progress(&app, op, 0, inputs.len(), "Loading current members");
+    let members = graph::get_all(&state, &format!("/groups/{}/members?$select=id&$top=999", seg(&group_id)), false, 200_000).await?;
+    let existing: HashSet<String> = members.iter().filter_map(|m| m["id"].as_str().map(|s| s.to_lowercase())).collect();
+
+    let resolved = resolve_users(&app, &state, op, &inputs).await;
+    let mut results = Vec::with_capacity(inputs.len());
+    let mut to_remove = Vec::new();
+    let mut seen = HashSet::new();
+    for (i, r) in resolved.into_iter().enumerate() {
+        let mut row = RowResult::new(&inputs[i]);
+        match r {
+            Ok(u) => {
+                row.fill_user(&u);
+                let id = row.object_id.to_lowercase();
+                if !existing.contains(&id) {
+                    row.set("skipped", "Not a member");
+                } else if !seen.insert(id) {
+                    row.set("skipped", "Same user as another row");
+                } else if dry_run {
+                    row.set("ready", "Will be removed");
+                } else {
+                    to_remove.push(i);
+                }
+            }
+            Err(e) => row.set("failed", e),
+        }
+        results.push(row);
+    }
+
+    if !to_remove.is_empty() {
+        let total = to_remove.len();
+        let items = to_remove
+            .iter()
+            .map(|&i| BatchItem::delete(format!("/groups/{}/members/{}/$ref", seg(&group_id), results[i].object_id)))
+            .collect();
+        let res = graph::batch(&state, items, |d| emit_progress(&app, op, d, total, "Removing from group")).await;
+        for (k, r) in res.into_iter().enumerate() {
+            let row = &mut results[to_remove[k]];
+            if r.ok() {
+                row.set("success", "Removed");
+            } else if r.status == 404 {
+                row.set("skipped", "Not a member");
+            } else {
+                row.set("failed", r.error());
+            }
+        }
+        let who = state.who().await;
+        let group_name = graph::get(&state, &format!("/groups/{}?$select=displayName", seg(&group_id)))
+            .await
+            .map(|g| s(&g, "displayName"))
+            .unwrap_or_else(|_| group_id.clone());
+        audit_rows(&app, &who, &format!("Remove from group '{group_name}'"), &results);
+    }
+    Ok(results)
+}
+
+// ---------------------------------------------------------------- guest invitations
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteRow {
+    pub email: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InviteOptions {
+    pub redirect_url: String,
+    pub send_email: bool,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub skip_existing: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[tauri::command]
+pub async fn bulk_invite(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rows: Vec<InviteRow>,
+    options: InviteOptions,
+) -> Res<Vec<RowResult>> {
+    let op = "invite";
+    let redirect = if options.redirect_url.trim().is_empty() {
+        "https://myapplications.microsoft.com".to_string()
+    } else {
+        options.redirect_url.trim().to_string()
+    };
+    if !redirect.starts_with("https://") && !redirect.starts_with("http://") {
+        return Err("Redirect URL must start with https://".into());
+    }
+
+    let mut seen = HashSet::new();
+    let rows: Vec<InviteRow> = rows
+        .into_iter()
+        .map(|r| InviteRow { email: r.email.trim().to_string(), display_name: r.display_name.trim().to_string() })
+        .filter(|r| !r.email.is_empty() && seen.insert(r.email.to_lowercase()))
+        .collect();
+    if rows.is_empty() {
+        return Err("Add at least one email address".into());
+    }
+
+    let mut results: Vec<RowResult> = rows
+        .iter()
+        .map(|r| {
+            let mut row = RowResult::new(&r.email);
+            row.display_name = r.display_name.clone();
+            if !looks_like_email(&r.email) {
+                row.set("failed", "Not a valid email address");
+            }
+            row
+        })
+        .collect();
+
+    // Who already exists in the tenant with this address?
+    let check: Vec<usize> = (0..rows.len()).filter(|&i| results[i].status.is_empty()).collect();
+    let total = check.len();
+    let items = check
+        .iter()
+        .map(|&i| {
+            let e = &rows[i].email;
+            let f = urlencoding::encode(&format!("mail eq '{0}' or userPrincipalName eq '{0}'", e.replace('\'', "''"))).into_owned();
+            BatchItem::get(format!("/users?$filter={f}&$select=id,displayName,userPrincipalName,userType,externalUserState"))
+        })
+        .collect();
+    let found = graph::batch(&state, items, |d| emit_progress(&app, op, d, total, "Checking existing accounts")).await;
+    let mut existing_ids: HashMap<usize, String> = HashMap::new();
+    for (k, r) in found.into_iter().enumerate() {
+        let i = check[k];
+        if let Some(u) = r.body["value"].as_array().and_then(|a| a.first()) {
+            let kind = if s(u, "userType") == "Guest" { "guest" } else { "member" };
+            existing_ids.insert(i, s(u, "id"));
+            results[i].fill_user(u);
+            if kind == "member" {
+                results[i].set("skipped", "A member account already uses this address");
+            } else if options.skip_existing {
+                let st = s(u, "externalUserState");
+                results[i].set("skipped", format!("Guest already exists{}", if st.is_empty() { String::new() } else { format!(" ({st})") }));
+            }
+        }
+    }
+
+    let to_invite: Vec<usize> = (0..rows.len()).filter(|&i| results[i].status.is_empty()).collect();
+    if options.dry_run {
+        for &i in &to_invite {
+            let msg = if existing_ids.contains_key(&i) { "Guest exists: invitation will be re-sent" } else { "Will be invited" };
+            results[i].set("ready", msg);
+        }
+        return Ok(results);
+    }
+
+    let total = to_invite.len();
+    let items = to_invite
+        .iter()
+        .map(|&i| {
+            let r = &rows[i];
+            let mut body = json!({
+                "invitedUserEmailAddress": r.email,
+                "inviteRedirectUrl": redirect,
+                "sendInvitationMessage": options.send_email,
+                "invitedUserType": "Guest",
+            });
+            if !r.display_name.is_empty() {
+                body["invitedUserDisplayName"] = json!(r.display_name);
+            }
+            if options.send_email && !options.message.trim().is_empty() {
+                body["invitedUserMessageInfo"] = json!({ "customizedMessageBody": options.message.trim() });
+            }
+            BatchItem::post("/invitations", body)
+        })
+        .collect();
+    let res = graph::batch(&state, items, |d| emit_progress(&app, op, d, total, "Sending invitations")).await;
+    for (k, r) in res.into_iter().enumerate() {
+        let row = &mut results[to_invite[k]];
+        if r.ok() {
+            row.object_id = s(&r.body["invitedUser"], "id");
+            row.redeem_url = r.body["inviteRedeemUrl"].as_str().map(|x| x.to_string());
+            row.set("success", if options.send_email { "Invitation sent" } else { "Invited (no email sent)" });
+        } else {
+            row.set("failed", r.error());
+        }
+    }
+
+    if let Some(gid) = options.group_id.as_deref().filter(|g| !g.is_empty()) {
+        // Invited guests plus guests that already existed.
+        let targets: Vec<usize> = (0..rows.len())
+            .filter(|&i| {
+                !results[i].object_id.is_empty()
+                    && (results[i].status == "success" || existing_ids.contains_key(&i) && results[i].message.starts_with("Guest"))
+            })
+            .collect();
+        if !targets.is_empty() {
+            let ids: Vec<String> = targets.iter().map(|&i| results[i].object_id.clone()).collect();
+            // Newly created guest objects can take a moment to replicate.
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let outcome = add_members(&app, &state, op, gid, &ids).await;
+            for (k, (ok, msg)) in outcome.into_iter().enumerate() {
+                let row = &mut results[targets[k]];
+                row.message = if ok {
+                    format!("{} · {}", row.message, if msg == "Added" { "added to group" } else { "already in group" })
+                } else {
+                    format!("{} · group add failed: {msg}", row.message)
+                };
+            }
+        }
+    }
+
+    let mut st = load_settings(config_dir(&app));
+    st.invite_redirect_url = redirect;
+    let _ = save_settings(config_dir(&app), &st);
+    let who = state.who().await;
+    audit_rows(&app, &who, "Invite guest", &results);
+    Ok(results)
+}
+
+// ---------------------------------------------------------------- account creation
+
+#[derive(Deserialize, Default, Clone)]
+#[serde(rename_all = "camelCase", default)]
+pub struct NewUser {
+    pub display_name: String,
+    pub given_name: String,
+    pub surname: String,
+    pub user_principal_name: String,
+    pub mail_nickname: String,
+    pub password: String,
+    pub force_change_password: Option<bool>,
+    pub account_enabled: Option<bool>,
+    pub usage_location: String,
+    pub job_title: String,
+    pub department: String,
+    pub office_location: String,
+    pub company_name: String,
+    pub mobile_phone: String,
+    pub employee_id: String,
+    pub city: String,
+    pub country: String,
+    pub manager: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CreateOptions {
+    pub group_id: Option<String>,
+    /// Extra groups copied from another user (Graph-manageable groups).
+    pub extra_group_ids: Vec<String>,
+    /// Distribution lists / mail-enabled security groups copied from another user (via Exchange).
+    pub distribution_list_ids: Vec<String>,
+    pub license_sku_ids: Vec<String>,
+    pub dry_run: bool,
+}
+
+#[tauri::command]
+pub async fn create_users(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rows: Vec<NewUser>,
+    options: CreateOptions,
+) -> Res<Vec<RowResult>> {
+    let op = "create";
+    if rows.is_empty() {
+        return Err("Add at least one user".into());
+    }
+    let domains: HashSet<String> = verified_domains(&state).await?.into_iter().map(|d| d.to_lowercase()).collect();
+
+    let mut rows = rows;
+    let mut results = Vec::with_capacity(rows.len());
+    let mut seen = HashSet::new();
+    for u in rows.iter_mut() {
+        u.user_principal_name = u.user_principal_name.trim().to_string();
+        u.given_name = u.given_name.trim().to_string();
+        u.surname = u.surname.trim().to_string();
+        u.display_name = u.display_name.trim().to_string();
+        if u.display_name.is_empty() {
+            u.display_name = format!("{} {}", u.given_name, u.surname).trim().to_string();
+        }
+        let mut row = RowResult::new(&u.user_principal_name);
+        row.display_name = u.display_name.clone();
+        row.user_principal_name = u.user_principal_name.clone();
+
+        let mut errors: Vec<String> = Vec::new();
+        if u.display_name.is_empty() {
+            errors.push("Display name (or first + last name) is required".into());
+        }
+        match u.user_principal_name.split_once('@') {
+            Some((local, domain)) if !local.is_empty() => {
+                if !domains.contains(&domain.to_lowercase()) {
+                    errors.push(format!("'{domain}' is not a verified domain in this tenant"));
+                }
+                if local.starts_with('.') || local.ends_with('.') || local.len() > 64
+                    || !local.chars().all(|c| c.is_ascii_alphanumeric() || "._-'!#^~".contains(c))
+                {
+                    errors.push("Username contains characters that aren't allowed".into());
+                }
+                if u.mail_nickname.trim().is_empty() {
+                    u.mail_nickname = local.chars().filter(|c| c.is_ascii_alphanumeric() || "._-".contains(*c)).collect();
+                }
+            }
+            _ => errors.push("User principal name must look like name@domain".into()),
+        }
+        if !seen.insert(u.user_principal_name.to_lowercase()) {
+            errors.push("Duplicate UPN in this list".into());
+        }
+        if u.password.is_empty() {
+            u.password = generate_password_inner();
+        } else if let Err(e) = password_ok(&u.password) {
+            errors.push(e);
+        }
+        let ul = u.usage_location.trim().to_uppercase();
+        if !ul.is_empty() && (ul.len() != 2 || !ul.chars().all(|c| c.is_ascii_alphabetic())) {
+            errors.push("Usage location must be a 2-letter country code (e.g. AU)".into());
+        }
+        if !options.license_sku_ids.is_empty() && ul.is_empty() {
+            errors.push("Usage location is required to assign licences".into());
+        }
+        u.usage_location = ul;
+        if !errors.is_empty() {
+            row.set("failed", errors.join("; "));
+        }
+        results.push(row);
+    }
+
+    // UPN already taken?
+    let check: Vec<usize> = (0..rows.len()).filter(|&i| results[i].status.is_empty()).collect();
+    let total = check.len();
+    let items = check.iter().map(|&i| BatchItem::get(format!("/users/{}?$select=id", seg(&rows[i].user_principal_name)))).collect();
+    let res = graph::batch(&state, items, |d| emit_progress(&app, op, d, total, "Checking usernames")).await;
+    for (k, r) in res.into_iter().enumerate() {
+        let i = check[k];
+        if r.ok() {
+            results[i].object_id = s(&r.body, "id");
+            results[i].set("failed", "A user with this UPN already exists");
+        } else if r.status != 404 {
+            results[i].set("failed", r.error());
+        }
+    }
+
+    // Managers
+    let manager_inputs = dedupe(
+        (0..rows.len())
+            .filter(|&i| results[i].status.is_empty())
+            .map(|i| rows[i].manager.clone())
+            .collect(),
+    );
+    let mut managers: HashMap<String, Res<String>> = HashMap::new();
+    if !manager_inputs.is_empty() {
+        let resolved = resolve_users(&app, &state, op, &manager_inputs).await;
+        for (k, r) in resolved.into_iter().enumerate() {
+            managers.insert(manager_inputs[k].to_lowercase(), r.map(|u| s(&u, "id")));
+        }
+        for i in 0..rows.len() {
+            let m = rows[i].manager.trim().to_lowercase();
+            if results[i].status.is_empty() && !m.is_empty() {
+                if let Some(Err(e)) = managers.get(&m) {
+                    results[i].set("failed", format!("Manager '{}': {e}", rows[i].manager.trim()));
+                }
+            }
+        }
+    }
+
+    let to_create: Vec<usize> = (0..rows.len()).filter(|&i| results[i].status.is_empty()).collect();
+    if options.dry_run {
+        for &i in &to_create {
+            results[i].set("ready", "Valid: will be created");
+        }
+        return Ok(results);
+    }
+
+    let total = to_create.len();
+    let items = to_create
+        .iter()
+        .map(|&i| {
+            let u = &rows[i];
+            let mut body = json!({
+                "accountEnabled": u.account_enabled.unwrap_or(true),
+                "displayName": u.display_name,
+                "mailNickname": u.mail_nickname,
+                "userPrincipalName": u.user_principal_name,
+                "passwordProfile": {
+                    "password": u.password,
+                    "forceChangePasswordNextSignIn": u.force_change_password.unwrap_or(true),
+                },
+            });
+            for (k, v) in [
+                ("givenName", &u.given_name),
+                ("surname", &u.surname),
+                ("usageLocation", &u.usage_location),
+                ("jobTitle", &u.job_title),
+                ("department", &u.department),
+                ("officeLocation", &u.office_location),
+                ("companyName", &u.company_name),
+                ("mobilePhone", &u.mobile_phone),
+                ("employeeId", &u.employee_id),
+                ("city", &u.city),
+                ("country", &u.country),
+            ] {
+                if !v.trim().is_empty() {
+                    body[k] = json!(v.trim());
+                }
+            }
+            BatchItem::post("/users", body)
+        })
+        .collect();
+    let res = graph::batch(&state, items, |d| emit_progress(&app, op, d, total, "Creating accounts")).await;
+    let mut created = Vec::new();
+    for (k, r) in res.into_iter().enumerate() {
+        let i = to_create[k];
+        if r.ok() {
+            results[i].fill_user(&r.body);
+            results[i].password = Some(rows[i].password.clone());
+            results[i].set("success", "Created");
+            created.push(i);
+        } else {
+            results[i].set("failed", r.error());
+        }
+    }
+
+    // Manager assignment
+    let with_mgr: Vec<(usize, String)> = created
+        .iter()
+        .filter_map(|&i| match managers.get(&rows[i].manager.trim().to_lowercase()) {
+            Some(Ok(mid)) => Some((i, mid.clone())),
+            _ => None,
+        })
+        .collect();
+    if !with_mgr.is_empty() {
+        let total = with_mgr.len();
+        let items = with_mgr
+            .iter()
+            .map(|(i, mid)| {
+                BatchItem::put(
+                    format!("/users/{}/manager/$ref", results[*i].object_id),
+                    json!({ "@odata.id": format!("{}/users/{}", graph::GRAPH, mid) }),
+                )
+            })
+            .collect();
+        let res = graph::batch(&state, items, |d| emit_progress(&app, op, d, total, "Assigning managers")).await;
+        for (k, r) in res.into_iter().enumerate() {
+            let row = &mut results[with_mgr[k].0];
+            if r.ok() {
+                row.message.push_str(" · manager set");
+            } else {
+                row.message.push_str(&format!(" · manager not set: {}", r.error()));
+            }
+        }
+    }
+
+    if let Some(gid) = options.group_id.as_deref().filter(|g| !g.is_empty()) {
+        if !created.is_empty() {
+            let ids: Vec<String> = created.iter().map(|&i| results[i].object_id.clone()).collect();
+            let outcome = add_members(&app, &state, op, gid, &ids).await;
+            for (k, (ok, msg)) in outcome.into_iter().enumerate() {
+                let row = &mut results[created[k]];
+                if ok {
+                    row.message.push_str(" · added to group");
+                } else {
+                    row.message.push_str(&format!(" · group add failed: {msg}"));
+                }
+            }
+        }
+    }
+
+    // Groups copied from another user.
+    let extra: Vec<&String> = options.extra_group_ids.iter().filter(|g| !g.is_empty() && Some(g.as_str()) != options.group_id.as_deref()).collect();
+    if !created.is_empty() && (!extra.is_empty() || !options.distribution_list_ids.is_empty()) {
+        let mut added = vec![0usize; created.len()];
+        let mut failed: Vec<Vec<String>> = vec![Vec::new(); created.len()];
+        let ids: Vec<String> = created.iter().map(|&i| results[i].object_id.clone()).collect();
+        for gid in &extra {
+            for (k, (ok, msg)) in add_members(&app, &state, op, gid, &ids).await.into_iter().enumerate() {
+                if ok { added[k] += 1 } else { failed[k].push(msg) }
+            }
+        }
+        for gid in &options.distribution_list_ids {
+            for (k, &i) in created.iter().enumerate() {
+                let r = crate::exo::invoke(&app, &state, "Add-DistributionGroupMember", json!({
+                    "Identity": gid, "Member": results[i].user_principal_name, "BypassSecurityGroupManagerCheck": true,
+                }))
+                .await;
+                match r {
+                    Ok(_) => added[k] += 1,
+                    Err(e) if e.to_lowercase().contains("already a member") => added[k] += 1,
+                    Err(e) if e.to_lowercase().contains("couldn't be found") || e.to_lowercase().contains("not found") => failed[k].push(
+                        "a distribution list needs their mailbox, which takes a few minutes to appear; add it from their lookup page shortly".into(),
+                    ),
+                    Err(e) => failed[k].push(e),
+                }
+            }
+        }
+        for (k, &i) in created.iter().enumerate() {
+            let row = &mut results[i];
+            row.message.push_str(&format!(" · added to {} copied group(s)", added[k]));
+            if !failed[k].is_empty() {
+                row.message.push_str(&format!(" ({} failed: {})", failed[k].len(), failed[k].join("; ")));
+            }
+        }
+    }
+
+    if !options.license_sku_ids.is_empty() && !created.is_empty() {
+        let total = created.len();
+        let add: Vec<Value> = options.license_sku_ids.iter().map(|id| json!({ "skuId": id, "disabledPlans": [] })).collect();
+        let items = created
+            .iter()
+            .map(|&i| {
+                BatchItem::post(
+                    format!("/users/{}/assignLicense", results[i].object_id),
+                    json!({ "addLicenses": add, "removeLicenses": [] }),
+                )
+            })
+            .collect();
+        let res = graph::batch(&state, items, |d| emit_progress(&app, op, d, total, "Assigning licences")).await;
+        for (k, r) in res.into_iter().enumerate() {
+            let row = &mut results[created[k]];
+            if r.ok() {
+                row.message.push_str(" · licences assigned");
+            } else {
+                row.message.push_str(&format!(" · licences not assigned: {}", r.error()));
+            }
+        }
+    }
+
+    let who = state.who().await;
+    audit_rows(&app, &who, "Create user", &results);
+    Ok(results)
+}
+
+// ---------------------------------------------------------------- misc
+
+#[tauri::command]
+pub async fn save_text_file(app: AppHandle, file_name: String, content: String) -> Res<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name(&file_name)
+        .add_filter("CSV file", &["csv"])
+        .blocking_save_file();
+    let Some(fp) = picked else { return Ok(None) };
+    let path = fp.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, content.as_bytes()).map_err(|e| format!("Could not save file: {e}"))?;
+    Ok(Some(path.display().to_string()))
+}
+
+#[tauri::command]
+pub fn open_url(url: String) -> Res<()> {
+    if !url.starts_with("https://") {
+        return Err("Only https links can be opened".into());
+    }
+    open::that_detached(&url).map_err(|e| e.to_string())
+}

@@ -1,0 +1,185 @@
+//! Offboarding: the front end runs each selected step in order and shows the
+//! outcome per step. Every step is written to the audit log.
+
+use crate::audit;
+use crate::commands::{annotate_group, generate_password_inner, s, Res};
+use crate::exo;
+use crate::graph::{self, seg, BatchItem};
+use crate::state::AppState;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tauri::{AppHandle, State};
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct OffboardOptions {
+    pub internal_message: String,
+    pub external_message: String,
+}
+
+#[tauri::command]
+pub async fn offboard_step(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    step: String,
+    options: OffboardOptions,
+) -> Res<String> {
+    let who = state.who().await;
+    let user = graph::get(&state, &format!("/users/{}?$select=id,userPrincipalName,displayName,onPremisesSyncEnabled", seg(&id))).await?;
+    let upn = s(&user, "userPrincipalName");
+    let uid = s(&user, "id");
+
+    let (label, result) = match step.as_str() {
+        "block" => ("Offboard: block sign-in", block(&state, &uid).await),
+        "revoke" => ("Offboard: revoke sessions", revoke(&state, &uid).await),
+        "resetPassword" => ("Offboard: reset password", reset_password(&state, &uid).await),
+        "retireDevices" => ("Offboard: retire personal devices", crate::devices::retire_personal(&state, &uid).await),
+        "removeMfa" =>("Offboard: remove MFA methods", crate::mfa::remove_all(&state, &uid).await),
+        "autoReply" => ("Offboard: automatic replies", auto_reply(&app, &state, &upn, &options).await),
+        "convertShared" => ("Offboard: convert to shared mailbox", convert_shared(&app, &state, &upn).await),
+        "hideGal" => ("Offboard: hide from address lists", hide_gal(&app, &state, &upn).await),
+        "removeGroups" => ("Offboard: remove group memberships", remove_groups(&app, &state, &uid, &upn).await),
+        "removeLicenses" => ("Offboard: remove licences", remove_licenses(&state, &uid).await),
+        other => return Err(format!("Unknown step '{other}'")),
+    };
+    match &result {
+        Ok(msg) => audit::record(&app, &who, label, &upn, true, msg),
+        Err(e) => audit::record(&app, &who, label, &upn, false, e),
+    }
+    result
+}
+
+async fn block(state: &AppState, uid: &str) -> Res<String> {
+    graph::patch(state, &format!("/users/{uid}"), &json!({ "accountEnabled": false })).await?;
+    Ok("Sign-in blocked".into())
+}
+
+async fn revoke(state: &AppState, uid: &str) -> Res<String> {
+    graph::post(state, &format!("/users/{uid}/revokeSignInSessions"), &json!({})).await?;
+    Ok("Refresh tokens and sessions revoked".into())
+}
+
+async fn reset_password(state: &AppState, uid: &str) -> Res<String> {
+    let pw = generate_password_inner();
+    let body = json!({ "passwordProfile": { "password": pw, "forceChangePasswordNextSignIn": true } });
+    graph::patch(state, &format!("/users/{uid}"), &body).await?;
+    Ok("Password reset to a random value that nobody knows".into())
+}
+
+async fn auto_reply(app: &AppHandle, state: &AppState, upn: &str, o: &OffboardOptions) -> Res<String> {
+    let internal = o.internal_message.trim();
+    if internal.is_empty() {
+        return Err("Enter an automatic reply message".into());
+    }
+    let external = if o.external_message.trim().is_empty() { internal } else { o.external_message.trim() };
+    // Exchange stores these as HTML.
+    let html = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\n', "<br>");
+    exo::invoke(app, state, "Set-MailboxAutoReplyConfiguration", json!({
+        "Identity": upn,
+        "AutoReplyState": "Enabled",
+        "InternalMessage": html(internal),
+        "ExternalMessage": html(external),
+        "ExternalAudience": "All",
+    }))
+    .await?;
+    Ok("Automatic replies switched on".into())
+}
+
+async fn convert_shared(app: &AppHandle, state: &AppState, upn: &str) -> Res<String> {
+    exo::invoke(app, state, "Set-Mailbox", json!({ "Identity": upn, "Type": "Shared" })).await?;
+    Ok("Mailbox converted to shared (no licence needed up to 50 GB)".into())
+}
+
+async fn hide_gal(app: &AppHandle, state: &AppState, upn: &str) -> Res<String> {
+    exo::invoke(app, state, "Set-Mailbox", json!({ "Identity": upn, "HiddenFromAddressListsEnabled": true })).await?;
+    Ok("Hidden from the global address list".into())
+}
+
+async fn remove_groups(app: &AppHandle, state: &AppState, uid: &str, upn: &str) -> Res<String> {
+    let member_of = graph::get_all(state, &format!("/users/{uid}/memberOf?$top=999"), false, 5000).await?;
+    let groups: Vec<Value> = member_of
+        .iter()
+        .filter(|o| o["@odata.type"] == "#microsoft.graph.group")
+        .map(annotate_group)
+        .collect();
+    if groups.is_empty() {
+        return Ok("Not a member of any groups".into());
+    }
+
+    let mut removed = 0usize;
+    let mut skipped: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    let mut via_graph: Vec<&Value> = Vec::new();
+    let mut via_exchange: Vec<&Value> = Vec::new();
+    for g in &groups {
+        if g["manageable"] == true {
+            via_graph.push(g);
+        } else if g["dynamic"] == true || g["synced"] == true {
+            skipped.push(s(g, "displayName"));
+        } else {
+            via_exchange.push(g); // mail-enabled security groups and distribution lists
+        }
+    }
+
+    let items = via_graph
+        .iter()
+        .map(|g| BatchItem::delete(format!("/groups/{}/members/{uid}/$ref", s(g, "id"))))
+        .collect();
+    for (k, r) in graph::batch(state, items, |_| {}).await.into_iter().enumerate() {
+        if r.ok() || r.status == 404 {
+            removed += 1;
+        } else {
+            failed.push(format!("{} ({})", s(via_graph[k], "displayName"), r.error()));
+        }
+    }
+    for g in via_exchange {
+        let r = exo::invoke(app, state, "Remove-DistributionGroupMember", json!({
+            "Identity": s(g, "id"),
+            "Member": upn,
+            "BypassSecurityGroupManagerCheck": true,
+            "Confirm": false,
+        }))
+        .await;
+        match r {
+            Ok(_) => removed += 1,
+            Err(e) => failed.push(format!("{} ({e})", s(g, "displayName"))),
+        }
+    }
+
+    let mut msg = format!("Removed from {removed} of {} groups", groups.len());
+    if !skipped.is_empty() {
+        msg.push_str(&format!("; skipped dynamic/synced: {}", skipped.join(", ")));
+    }
+    if !failed.is_empty() {
+        msg.push_str(&format!("; failed: {}", failed.join(", ")));
+        return Err(msg);
+    }
+    Ok(msg)
+}
+
+async fn remove_licenses(state: &AppState, uid: &str) -> Res<String> {
+    let u = graph::get(state, &format!("/users/{uid}?$select=assignedLicenses,licenseAssignmentStates")).await?;
+    let states = u["licenseAssignmentStates"].as_array().cloned().unwrap_or_default();
+    let mut direct: Vec<String> = states
+        .iter()
+        .filter(|st| st["assignedByGroup"].is_null())
+        .map(|st| s(st, "skuId"))
+        .collect();
+    direct.sort();
+    direct.dedup();
+    let inherited = states.iter().filter(|st| !st["assignedByGroup"].is_null()).count();
+    if direct.is_empty() && inherited == 0 {
+        return Ok("No licences assigned".into());
+    }
+    if !direct.is_empty() {
+        graph::post(state, &format!("/users/{uid}/assignLicense"), &json!({ "addLicenses": [], "removeLicenses": direct })).await?;
+    }
+    let mut msg = format!("Removed {} directly assigned licence(s)", direct.len());
+    if inherited > 0 {
+        msg.push_str(&format!(
+            "; {inherited} licence(s) come from group membership and drop off when the user leaves those groups"
+        ));
+    }
+    Ok(msg)
+}

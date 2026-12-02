@@ -1,0 +1,9 @@
+/target
+/gen
+/dist
+Cargo.lock.bak
+# Local-only settings for the install script
+scripts/publish-folder.txt
+# Never commit update-signing keys
+*.key
+*.key.pub

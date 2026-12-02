@@ -1,0 +1,4226 @@
+'use strict';
+
+const invoke = window.__TAURI__.core.invoke;
+const listen = window.__TAURI__.event.listen;
+
+// ------------------------------------------------------------------ utils
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+const ICONS = {
+  search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7"/><path d="M18.5 14.5a6.5 6.5 0 0 1 3 5.5"/>',
+  mail: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/>',
+  userPlus: '<circle cx="10" cy="8" r="4"/><path d="M2.5 21a7.5 7.5 0 0 1 15 0"/><path d="M19 8v6M16 11h6"/>',
+  userMinus: '<circle cx="10" cy="8" r="4"/><path d="M2.5 21a7.5 7.5 0 0 1 15 0"/><path d="M16 11h6"/>',
+  logout: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 17l-5-5 5-5"/><path d="M5 12h11"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
+  external: '<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  alert: '<path d="M12 3 2 20h20L12 3z"/><path d="M12 10v4M12 17h.01"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
+  upload: '<path d="M12 15V4M7 9l5-5 5 5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
+  download: '<path d="M12 4v11M7 10l5 5 5-5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3M15 8l2 2"/>',
+  eye: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  shield: '<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6l8-3z"/>',
+  sparkle: '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8z"/>',
+  briefcase: '<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 13h18"/>',
+  file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5z"/><path d="M14 3v5h5M9 13h6M9 17h6"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  badge: '<circle cx="12" cy="9" r="6"/><path d="M8.5 14 7 22l5-3 5 3-1.5-8"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>',
+  chevrons: '<path d="m7 15 5 5 5-5M7 9l5-5 5 5"/>',
+  refresh: '<path d="M20 11a8 8 0 0 0-14.9-3.5L4 9"/><path d="M4 4v5h5"/><path d="M4 13a8 8 0 0 0 14.9 3.5L20 15"/><path d="M20 20v-5h-5"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  lock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
+  unlock: '<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-2"/>',
+  zap: '<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  dot: '<circle cx="12" cy="12" r="3"/>',
+  activity: '<path d="M3 12h4l3-8 4 16 3-8h4"/>',
+  phone: '<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>',
+  call: '<path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2"/>',
+  edit: '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13.5 6.5l4 4"/>',
+  laptop: '<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>',
+  power: '<path d="M12 3v8"/><path d="M6.3 6.8a8 8 0 1 0 11.4 0"/>',
+  trash: '<path d="M4 7h16M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13M9 7V4h6v3"/>',
+  more: '<circle cx="5" cy="12" r="1.3"/><circle cx="12" cy="12" r="1.3"/><circle cx="19" cy="12" r="1.3"/>',
+  eraser: '<path d="M4 20h16"/><path d="M14.5 4.5l5 5-8.5 8.5H6l-2.5-2.5z"/>',
+  home: '<path d="M4 11 12 4l8 7"/><path d="M6 9.5V20h12V9.5"/><path d="M10 20v-5h4v5"/>',
+  inbox: '<path d="M3 13h5l1.5 3h5L16 13h5"/><path d="M5.5 5h13L21 13v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-5z"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  arrow: '<path d="M5 12h14M13 6l6 6-6 6"/>',
+  help: '<circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.6.3-1 .8-1 1.5v.7M12 17h.01"/>',
+};
+const icon = (name, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24">${ICONS[name] || ''}</svg>`;
+function hydrateIcons(root = document) {
+  $$('svg[data-icon]', root).forEach((s) => {
+    s.setAttribute('viewBox', '0 0 24 24');
+    s.innerHTML = ICONS[s.dataset.icon] || '';
+  });
+}
+
+function toast(msg, type = 'info') {
+  const el = document.createElement('div');
+  el.className = `toast ${type}`;
+  el.innerHTML = icon(type === 'success' ? 'check' : type === 'error' ? 'alert' : 'info') + `<span>${esc(msg)}</span>`;
+  $('#toasts').append(el);
+  setTimeout(() => {
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 300);
+  }, type === 'error' ? 7000 : 3600);
+}
+
+async function copy(text, label = 'Copied to clipboard') {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+  toast(label, 'success');
+}
+
+/** Generic modal. `actions`: [{label, value, kind: 'primary'|'danger'|''}]. Resolves with the clicked value (null on cancel). */
+function openModal({ title, body, actions = [{ label: 'Close', value: null }], wide = false, onMount }) {
+  return new Promise((resolve) => {
+    const back = document.createElement('div');
+    back.className = 'modal-back';
+    back.innerHTML = `<div class="card modal ${wide ? 'wide' : ''}"><h3>${esc(title)}</h3><div class="modal-body">${body}</div>
+      <div class="row">${actions.map((a, i) => `<button class="btn ${a.kind || ''}" data-a="${i}">${esc(a.label)}</button>`).join('')}</div></div>`;
+    const done = (v) => {
+      back.remove();
+      document.removeEventListener('keydown', onKey);
+      resolve(v);
+    };
+    const onKey = (e) => { if (e.key === 'Escape') done(null); };
+    back.addEventListener('mousedown', (e) => { if (e.target === back) done(null); });
+    back.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-a]');
+      if (!b) return;
+      const a = actions[+b.dataset.a];
+      const v = typeof a.value === 'function' ? a.value(back) : a.value;
+      if (v !== undefined) done(v);
+    });
+    document.addEventListener('keydown', onKey);
+    document.body.append(back);
+    onMount?.(back);
+    (back.querySelector('.btn.primary, .btn.danger') || back.querySelector('[data-a]')).focus({ preventScroll: true });
+  });
+}
+async function confirmModal({ title, body, confirm = 'Continue', danger = false }) {
+  const v = await openModal({ title, body: `<p>${body}</p>`, actions: [{ label: 'Cancel', value: false }, { label: confirm, value: true, kind: danger ? 'danger' : 'primary' }] });
+  return v === true;
+}
+
+const PALETTE = ['#6366f1', '#3b82f6', '#06b6d4', '#10b981', '#f59e0b', '#ef4444', '#ec4899', '#8b5cf6', '#14b8a6'];
+function initials(name) {
+  const p = String(name || '?').trim().split(/\s+/).filter(Boolean);
+  return ((p[0]?.[0] || '?') + (p.length > 1 ? p[p.length - 1][0] : '')).toUpperCase();
+}
+function avatar(name, size = '', id = '') {
+  let h = 0;
+  for (const c of String(name || '')) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  const a = PALETTE[h % PALETTE.length];
+  const b = PALETTE[(h >>> 4) % PALETTE.length];
+  return `<div class="avatar ${size}" ${id ? `id="${id}"` : ''} style="background:linear-gradient(135deg,${a},${b})">${esc(initials(name))}</div>`;
+}
+
+function fmtDate(s) {
+  if (!s) return '';
+  const d = new Date(s);
+  if (isNaN(d) || d.getFullYear() < 1990) return '';
+  return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+}
+function ago(s) {
+  const d = new Date(s);
+  if (!s || isNaN(d) || d.getFullYear() < 1990) return '';
+  const sec = (Date.now() - d) / 1000;
+  const units = [[31536000, 'year'], [2592000, 'month'], [86400, 'day'], [3600, 'hour'], [60, 'minute']];
+  for (const [n, u] of units) {
+    const v = Math.floor(sec / n);
+    if (v >= 1) return `${v} ${u}${v > 1 ? 's' : ''} ago`;
+  }
+  return 'just now';
+}
+const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+const slug = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40);
+const emailRe = /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/;
+
+function emptyState(ic, title, text = '') {
+  return `<div class="empty"><div class="ico">${icon(ic, 'lg')}</div><b>${esc(title)}</b>${text ? `<p>${esc(text)}</p>` : ''}</div>`;
+}
+
+const SKU = {
+  ENTERPRISEPACK: 'Office 365 E3', ENTERPRISEPREMIUM: 'Office 365 E5', STANDARDPACK: 'Office 365 E1',
+  SPE_E3: 'Microsoft 365 E3', SPE_E5: 'Microsoft 365 E5', SPE_F1: 'Microsoft 365 F3', M365_F1: 'Microsoft 365 F1',
+  O365_BUSINESS_ESSENTIALS: 'Microsoft 365 Business Basic', O365_BUSINESS_PREMIUM: 'Microsoft 365 Business Standard',
+  SPB: 'Microsoft 365 Business Premium', O365_BUSINESS: 'Microsoft 365 Apps for business',
+  OFFICESUBSCRIPTION: 'Microsoft 365 Apps for enterprise', EXCHANGESTANDARD: 'Exchange Online (Plan 1)',
+  EXCHANGEENTERPRISE: 'Exchange Online (Plan 2)', EMS: 'EMS E3', EMSPREMIUM: 'EMS E5', AAD_PREMIUM: 'Entra ID P1',
+  AAD_PREMIUM_P2: 'Entra ID P2', POWER_BI_PRO: 'Power BI Pro', POWER_BI_STANDARD: 'Power BI (free)',
+  FLOW_FREE: 'Power Automate Free', TEAMS_EXPLORATORY: 'Teams Exploratory', DEVELOPERPACK_E5: 'Microsoft 365 E5 Developer',
+  VISIOCLIENT: 'Visio Plan 2', PROJECTPROFESSIONAL: 'Project Plan 3', MCOMEETADV: 'Audio Conferencing',
+  MCOEV: 'Teams Phone Standard', WIN_DEF_ATP: 'Defender for Endpoint P2', Microsoft_Teams_Enterprise_New: 'Teams Enterprise',
+  Microsoft_365_Copilot: 'Microsoft 365 Copilot', EXCHANGEDESKLESS: 'Exchange Online Kiosk', INTUNE_A: 'Intune Plan 1',
+};
+const skuName = (part) => SKU[part] || part;
+
+// ------------------------------------------------------------------ CSV
+function parseCsv(text) {
+  text = text.replace(/^﻿/, '');
+  const first = text.split(/\r?\n/, 1)[0] || '';
+  const delim = [',', ';', '\t'].map((d) => [d, first.split(d).length]).sort((a, b) => b[1] - a[1])[0][0];
+  const rows = [];
+  let row = [], cell = '', q = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (q) {
+      if (c === '"') {
+        if (text[i + 1] === '"') { cell += '"'; i++; } else q = false;
+      } else cell += c;
+    } else if (c === '"') q = true;
+    else if (c === delim) { row.push(cell); cell = ''; }
+    else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      row.push(cell); rows.push(row); row = []; cell = '';
+    } else cell += c;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows.filter((r) => r.some((c) => c.trim() !== ''));
+}
+const normKey = (k) => String(k).toLowerCase().replace(/[^a-z0-9]/g, '');
+function csvObjects(text) {
+  const rows = parseCsv(text);
+  if (!rows.length) return { headers: [], items: [] };
+  const headers = rows[0].map((h) => normKey(h));
+  return { headers, items: rows.slice(1).map((r) => Object.fromEntries(headers.map((h, i) => [h, (r[i] ?? '').trim()]))) };
+}
+function csvCell(v, raw = false) {
+  v = String(v ?? '');
+  if (!raw && /^[=+\-@\t\r]/.test(v)) v = "'" + v; // defuse spreadsheet formulas
+  return /[",\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v;
+}
+async function saveCsv(fileName, header, lines) {
+  const content = '﻿' + [header, ...lines].map((r) => r.join(',')).join('\r\n') + '\r\n';
+  try {
+    const path = await invoke('save_text_file', { fileName, content });
+    if (path) toast(`Saved ${path}`, 'success');
+    return path || null; // null = the save dialog was cancelled
+  } catch (e) {
+    toast(String(e), 'error');
+    return false;
+  }
+}
+function pickFile() {
+  return new Promise((resolve) => {
+    const inp = $('#file-input');
+    inp.value = '';
+    inp.onchange = async () => {
+      const f = inp.files[0];
+      resolve(f ? { name: f.name, text: await f.text() } : null);
+    };
+    inp.click();
+  });
+}
+function parseIdentifiers(text) {
+  const seen = new Map();
+  text.split(/[\s,;]+/)
+    .map((s) => s.trim().replace(/^["'<]+|["'>]+$/g, ''))
+    .filter((s) => s && !/^(upn|userprincipalname|email|mail|e-mail|id|objectid|user|users)$/i.test(s))
+    .forEach((s) => { if (!seen.has(s.toLowerCase())) seen.set(s.toLowerCase(), s); });
+  return [...seen.values()];
+}
+/** Appends the user column of a CSV (or its first column) to a textarea. */
+async function importUsersCsv(textarea, onDone) {
+  const f = await pickFile();
+  if (!f) return;
+  const { headers, items } = csvObjects(f.text);
+  const col = ['userprincipalname', 'upn', 'email', 'mail', 'emailaddress', 'objectid', 'id', 'user'].find((c) => headers.includes(c));
+  const values = (col ? items.map((r) => r[col]) : parseCsv(f.text).map((r) => r[0])).filter(Boolean);
+  textarea.value = (textarea.value.trim() ? textarea.value.trim() + '\n' : '') + values.join('\n');
+  onDone?.();
+  toast(`Imported ${values.length} rows from ${f.name}`, 'success');
+}
+
+// ------------------------------------------------------------------ app state
+const app = { session: null, settings: {}, progressEl: null, domains: [], skus: [], skuLists: [], profiles: [], adding: false };
+
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  const s = $('#theme-btn svg');
+  if (s) s.innerHTML = ICONS[t === 'dark' ? 'sun' : 'moon'];
+}
+
+function setBusy(busy) {
+  $$('.action-bar .btn').forEach((b) => (b.disabled = busy));
+  document.body.style.cursor = busy ? 'progress' : '';
+}
+
+function startProgress(sel, label) {
+  const el = $(sel);
+  el.innerHTML = `<div class="card progress-card"><div class="progress-top"><b class="ph">${esc(label)}</b><span class="pc"></span></div>
+    <div class="bar indeterminate"><i></i></div></div>`;
+  app.progressEl = el;
+}
+function onProgress(p) {
+  const el = app.progressEl;
+  if (!el || !el.querySelector('.bar')) return;
+  el.querySelector('.ph').textContent = p.phase + '…';
+  const bar = el.querySelector('.bar');
+  if (p.total > 0 && p.done > 0) {
+    bar.classList.remove('indeterminate');
+    bar.firstElementChild.style.width = Math.round((p.done / p.total) * 100) + '%';
+    el.querySelector('.pc').textContent = `${p.done} / ${p.total}`;
+  } else {
+    bar.classList.add('indeterminate');
+    bar.firstElementChild.style.width = '';
+    el.querySelector('.pc').textContent = '';
+  }
+}
+function endProgress() {
+  if (app.progressEl) app.progressEl.innerHTML = '';
+  app.progressEl = null;
+}
+
+// ------------------------------------------------------------------ results table
+const STATUS = { success: 'Done', ready: 'Ready', skipped: 'Skipped', failed: 'Failed' };
+function renderResults(el, rows, { title, columns, fileName }) {
+  const counts = {};
+  rows.forEach((r) => (counts[r.status] = (counts[r.status] || 0) + 1));
+  const present = ['success', 'ready', 'skipped', 'failed'].filter((k) => counts[k]);
+  const visible = columns.filter((c) => !c.exportOnly);
+  let filter = 'all';
+  el.innerHTML = `<div class="card results">
+    <div class="results-head"><h3>${esc(title)}</h3>
+      <div class="stat-row">${present.map((k) => `<span class="chip ${k}"><span class="d"></span>${counts[k]} ${STATUS[k].toLowerCase()}</span>`).join('')}</div>
+      <span class="spacer"></span>
+      <div class="seg sm">${['all', ...present].map((k) => `<button data-f="${k}" class="${k === 'all' ? 'active' : ''}">${k === 'all' ? 'All' : STATUS[k]}</button>`).join('')}</div>
+      <button class="btn sm" data-export>${icon('download', 'sm')}Export CSV</button>
+    </div>
+    <div class="table-wrap"><table><thead><tr><th>Status</th>${visible.map((c) => `<th>${esc(c.label)}</th>`).join('')}<th>Details</th></tr></thead><tbody></tbody></table></div>
+  </div>`;
+  const tbody = el.querySelector('tbody');
+  const draw = () => {
+    tbody.innerHTML = rows
+      .filter((r) => filter === 'all' || r.status === filter)
+      .map((r) => `<tr><td><span class="chip ${r.status}"><span class="d"></span>${STATUS[r.status] || esc(r.status)}</span></td>
+        ${visible.map((c) => `<td>${c.render ? c.render(r) : esc(r[c.key])}</td>`).join('')}<td class="msg">${esc(r.message)}</td></tr>`)
+      .join('');
+  };
+  draw();
+  el.querySelector('.seg').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-f]');
+    if (!b) return;
+    filter = b.dataset.f;
+    $$('.seg button', el).forEach((x) => x.classList.toggle('active', x === b));
+    draw();
+  });
+  el.querySelector('[data-export]').addEventListener('click', () => {
+    const header = ['status', ...columns.map((c) => c.key), 'message'];
+    const lines = rows.map((r) => [csvCell(r.status), ...columns.map((c) => csvCell(r[c.key], c.raw)), csvCell(r.message)]);
+    saveCsv(fileName, header, lines);
+  });
+  tbody.addEventListener('click', (e) => {
+    const c = e.target.closest('[data-copy]');
+    if (c) copy(c.dataset.copy);
+  });
+  el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function summarise(rows, verb) {
+  const n = (s) => rows.filter((r) => r.status === s).length;
+  const parts = [];
+  if (n('success')) parts.push(`${n('success')} ${verb}`);
+  if (n('ready')) parts.push(`${n('ready')} ready`);
+  if (n('skipped')) parts.push(`${n('skipped')} skipped`);
+  if (n('failed')) parts.push(`${n('failed')} failed`);
+  toast(parts.join(' · ') || 'Nothing to do', n('failed') ? 'error' : 'success');
+}
+const userCell = (r) => (r.displayName || r.userPrincipalName
+  ? `${esc(r.displayName)}<div class="sub">${esc(r.userPrincipalName)}</div>`
+  : '<span class="sub">—</span>');
+const copyCell = (value, shown) => (value
+  ? `<span class="copy-cell"><span class="mono">${esc(shown ?? value)}</span><button class="btn sm ghost icon" data-copy="${esc(value)}" title="Copy">${icon('copy', 'sm')}</button></span>`
+  : '<span class="sub">—</span>');
+const USER_COLUMNS = [
+  { key: 'input', label: 'Input', render: (r) => `<span class="mono">${esc(r.input)}</span>` },
+  { key: 'displayName', label: 'User', render: userCell },
+  { key: 'userPrincipalName', exportOnly: true },
+  { key: 'objectId', exportOnly: true },
+];
+
+// ------------------------------------------------------------------ pickers
+function picker(root, { placeholder, search, option, selected, onChange }) {
+  let current = null, timer = null, seq = 0, items = [], hl = -1, input, menu;
+
+  const renderMenu = () => {
+    menu.innerHTML = items.length
+      ? items.map((it, i) => `<div class="picker-opt ${i === hl ? 'hl' : ''}" data-i="${i}">${option(it)}</div>`).join('')
+      : '<div class="picker-msg">No matches</div>';
+  };
+  function choose(it) {
+    current = it;
+    root.innerHTML = selected(it);
+    $('[data-clear]', root)?.addEventListener('click', () => {
+      current = null;
+      renderInput();
+      onChange?.(null);
+      input.focus();
+    });
+    onChange?.(it);
+  }
+  async function run(q) {
+    const my = ++seq;
+    menu.classList.remove('hidden');
+    menu.innerHTML = '<div class="picker-msg"><span class="spinner sm"></span>Searching…</div>';
+    try {
+      const res = await search(q);
+      if (my !== seq) return;
+      items = res;
+      hl = items.length ? 0 : -1;
+      renderMenu();
+    } catch (e) {
+      if (my === seq) menu.innerHTML = `<div class="picker-msg">${esc(e)}</div>`;
+    }
+  }
+  function renderInput() {
+    root.innerHTML = `<div class="picker"><div class="picker-input">${icon('search', 'sm')}
+      <input type="text" placeholder="${esc(placeholder)}" spellcheck="false" autocomplete="off" /></div>
+      <div class="picker-menu hidden"></div></div>`;
+    input = $('input', root);
+    menu = $('.picker-menu', root);
+    items = [];
+    input.addEventListener('input', () => {
+      clearTimeout(timer);
+      const q = input.value.trim();
+      if (q.length < 2) { menu.classList.add('hidden'); return; }
+      timer = setTimeout(() => run(q), 300);
+    });
+    input.addEventListener('focus', () => { if (items.length) menu.classList.remove('hidden'); });
+    input.addEventListener('blur', () => setTimeout(() => menu.classList.add('hidden'), 150));
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && input.value.trim() && !items.length) { clearTimeout(timer); run(input.value.trim()); e.preventDefault(); return; }
+      if (!items.length) return;
+      if (e.key === 'ArrowDown') { hl = Math.min(items.length - 1, hl + 1); renderMenu(); e.preventDefault(); }
+      else if (e.key === 'ArrowUp') { hl = Math.max(0, hl - 1); renderMenu(); e.preventDefault(); }
+      else if (e.key === 'Enter' && hl >= 0) { choose(items[hl]); e.preventDefault(); }
+      else if (e.key === 'Escape') menu.classList.add('hidden');
+    });
+    menu.addEventListener('mousedown', (e) => {
+      const o = e.target.closest('[data-i]');
+      if (o) { e.preventDefault(); choose(items[+o.dataset.i]); }
+    });
+  }
+  renderInput();
+  return { get: () => current, set: choose, clear: () => { current = null; renderInput(); } };
+}
+
+function groupPicker(root, opts = {}) {
+  return picker(root, {
+    placeholder: 'Search groups by name or email…',
+    search: (q) => invoke('search_groups', { query: q }),
+    option: (g) => `<div class="avatar sm" style="background:var(--accent-soft);color:var(--accent)">${icon('users', 'sm')}</div>
+      <div class="name"><b>${esc(g.displayName)}</b><span>${esc(g.mail || g.description || '')}</span></div>
+      <span class="chip ${g.manageable ? '' : 'warn'}">${esc(g.dynamic ? 'Dynamic' : g.kind)}</span>`,
+    selected: (g) => `<div class="picked"><div class="gi">${icon('users')}</div>
+      <div class="name"><b>${esc(g.displayName)}</b><span>${esc(g.kind)}${g.mail ? ' · ' + esc(g.mail) : ''}</span></div>
+      <button class="btn sm ghost icon" data-clear title="Choose another group">${icon('x', 'sm')}</button></div>
+      ${g.manageable ? '' : `<div class="alert warn">${icon('alert', 'sm')}<span>${esc(g.reason)}</span></div>`}`,
+    ...opts,
+  });
+}
+
+function userPicker(root, opts = {}) {
+  return picker(root, {
+    placeholder: 'Search users by name, UPN or email…',
+    search: (q) => invoke('search_users', { query: q }),
+    option: (u) => `${avatar(u.displayName, 'sm')}<div class="name"><b>${esc(u.displayName)}</b><span>${esc(u.userPrincipalName)}</span></div>
+      ${u.accountEnabled === false ? '<span class="chip danger">Blocked</span>' : ''}`,
+    selected: (u) => `<div class="picked">${avatar(u.displayName)}
+      <div class="name"><b>${esc(u.displayName)}</b><span>${esc(u.userPrincipalName)}</span></div>
+      <button class="btn sm ghost icon" data-clear title="Choose someone else">${icon('x', 'sm')}</button></div>`,
+    ...opts,
+  });
+}
+
+/** Checkbox list of the tenant's licences with seat availability. */
+function skuList(root, { checked = [], locked = [], compact = false } = {}) {
+  const sel = new Set(checked.map((x) => x.toLowerCase()));
+  const lock = new Set(locked.map((x) => x.toLowerCase()));
+  function render() {
+    if (!app.skus.length) {
+      root.innerHTML = '<span class="hint">No licences found in this tenant.</span>';
+      return;
+    }
+    root.innerHTML = `<div class="sku-list ${compact ? 'compact' : ''}">${app.skus.map((k) => {
+      const id = k.skuId.toLowerCase();
+      const pct = k.enabled ? Math.min(100, (k.consumed / k.enabled) * 100) : 100;
+      const isLocked = lock.has(id);
+      return `<label class="sku-row ${isLocked ? 'locked' : ''}">
+        <input type="checkbox" value="${esc(k.skuId)}" ${sel.has(id) || isLocked ? 'checked' : ''} ${isLocked ? 'disabled' : ''} />
+        <span class="box">${icon('check')}</span>
+        <span class="sku-name"><b>${esc(skuName(k.skuPartNumber))}</b><span>${isLocked ? 'Assigned via group · ' : ''}${esc(k.skuPartNumber)}</span></span>
+        <span class="sku-avail ${k.available <= 0 ? 'none' : ''}"><span>${k.available} of ${k.enabled} free</span><span class="mini-bar"><i style="width:${pct}%"></i></span></span>
+      </label>`;
+    }).join('')}</div>`;
+  }
+  root.addEventListener('change', (e) => {
+    if (!e.target.matches('input[type=checkbox]')) return;
+    const id = e.target.value.toLowerCase();
+    if (e.target.checked) sel.add(id); else sel.delete(id);
+  });
+  render();
+  const api = {
+    get: () => app.skus.filter((k) => sel.has(k.skuId.toLowerCase())).map((k) => k.skuId), render,
+    clear: () => { sel.clear(); render(); },
+    set: (ids) => { sel.clear(); ids.forEach((x) => sel.add(String(x).toLowerCase())); render(); },
+  };
+  return api;
+}
+async function loadSkus() {
+  try {
+    app.skus = await invoke('list_skus');
+  } catch (e) {
+    app.skus = [];
+    console.warn(e);
+  }
+  app.skuLists.forEach((l) => l.render());
+}
+
+// ------------------------------------------------------------------ login & accounts
+function friendlyAuthError(e) {
+  const s = String(e);
+  const tips = [
+    [/AADSTS65001|consent_required|AADSTS90094/i, 'An administrator must grant consent for the requested permissions. Sign in once as a Global or Privileged Role Administrator and tick "Consent on behalf of your organization".'],
+    [/AADSTS50020/, "This account doesn't belong to the selected tenant. Check the Tenant field."],
+    [/AADSTS700016/, "The application ID wasn't found in this tenant. Check the client ID under Advanced, or clear it to use the default."],
+    [/AADSTS90002|AADSTS900023|AADSTS90072/, "Tenant not found. Use your tenant's domain (contoso.onmicrosoft.com) or tenant ID."],
+    [/AADSTS53003|AADSTS53000/, 'Blocked by a Conditional Access policy. You may need a compliant device or a policy exclusion for this app.'],
+    [/AADSTS50105/, "Your account isn't assigned to the application in this tenant."],
+    [/AADSTS700082|AADSTS50173|invalid_grant/i, 'The saved sign-in has expired. Sign in again to continue.'],
+  ];
+  const tip = tips.find(([re]) => re.test(s));
+  return tip ? `${tip[1]}<div class="hint" style="margin-top:6px">${esc(s)}</div>` : esc(s);
+}
+function showLoginError(err) {
+  const box = $('#login-error');
+  if (!err) { box.classList.add('hidden'); return; }
+  box.innerHTML = `${icon('alert', 'sm')}<div>${friendlyAuthError(err)}</div>`;
+  box.classList.remove('hidden');
+}
+function setLoginWaiting(on) {
+  $('#login-waiting').classList.toggle('hidden', !on);
+  if (on) {
+    $('#login-form').classList.add('hidden');
+    $('#login-profiles').classList.add('hidden');
+  } else {
+    renderLoginPanels();
+  }
+}
+let showForm = false;
+function renderLoginPanels() {
+  const hasProfiles = app.profiles.length > 0;
+  const formVisible = !hasProfiles || showForm;
+  $('#login-profiles').classList.toggle('hidden', formVisible);
+  $('#login-form').classList.toggle('hidden', !formVisible);
+  $('#login-back').classList.toggle('hidden', !(hasProfiles || app.adding));
+  $('#login-intro').textContent = app.adding
+    ? 'Sign in to another tenant or account. Your current tenant stays signed in.'
+    : hasProfiles && !formVisible ? 'Welcome back. Choose an account to continue.' : 'Sign in with a Microsoft Entra admin account to look up users and manage guests, groups and accounts.';
+}
+async function showLogin({ adding = false } = {}) {
+  app.adding = adding;
+  showForm = adding;
+  try { app.profiles = await invoke('list_profiles'); } catch { app.profiles = []; }
+  $('#profile-list').innerHTML = app.profiles.map((p) => `<div class="profile-item" role="button" tabindex="0" data-profile="${esc(p.id)}">
+      ${avatar(p.tenantName || p.account)}
+      <div class="meta"><b>${esc(p.tenantName || p.tenantId)}</b><span>${esc(p.account)}</span></div>
+      ${p.connected ? '<span class="chip success">Signed in</span>' : p.remember ? '<span class="chip accent">Saved</span>' : '<span class="chip">Needs sign-in</span>'}
+      <button class="btn sm ghost icon rm" data-remove="${esc(p.id)}" title="Forget this account">${icon('x', 'sm')}</button>
+    </div>`).join('');
+  showLoginError(null);
+  renderLoginPanels();
+  $('#login').classList.remove('hidden');
+  if (adding) $('#app').classList.add('hidden');
+}
+
+async function loginWithProfile(id) {
+  showLoginError(null);
+  setLoginWaiting(true);
+  try {
+    const info = await invoke('switch_profile', { profileId: id, interactiveOk: true });
+    afterLogin(info);
+  } catch (err) {
+    setLoginWaiting(false);
+    if (!/cancelled/i.test(String(err))) showLoginError(err);
+  }
+}
+async function doLogin(e) {
+  e.preventDefault();
+  showLoginError(null);
+  setLoginWaiting(true);
+  try {
+    const info = await invoke('login', {
+      account: $('#login-account').value.trim(),
+      tenant: $('#login-tenant').value.trim(),
+      clientId: $('#login-client').value.trim(),
+      remember: $('#login-remember').checked,
+    });
+    afterLogin(info);
+  } catch (err) {
+    setLoginWaiting(false);
+    if (!/cancelled/i.test(String(err))) showLoginError(err);
+  }
+}
+function afterLogin(info) {
+  // A fresh page gives each tenant a clean slate.
+  if (app.session) location.reload();
+  else enterApp(info);
+}
+
+function enterApp(info) {
+  app.session = info;
+  $('#tenant-name').textContent = info.tenantName || info.tenantId || 'Connected';
+  $('#tenant-name').title = info.tenantId;
+  $('#me-upn').textContent = info.userPrincipalName;
+  $('#me-avatar').outerHTML = avatar(info.tenantName || info.displayName, 'sm', 'me-avatar');
+  $('#login').classList.add('hidden');
+  $('#login-waiting').classList.add('hidden');
+  $('#app').classList.remove('hidden');
+  document.title = `Tenant Toolkit · ${info.tenantName || info.userPrincipalName}`;
+  loadDomains();
+  loadSkus();
+  $('#lookup-q').focus();
+}
+
+async function loadDomains() {
+  try {
+    app.domains = await invoke('list_domains');
+  } catch {
+    app.domains = app.session?.defaultDomain ? [app.session.defaultDomain] : [];
+  }
+  const opts = app.domains.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join('');
+  $('#single-domain').innerHTML = opts;
+  $('#bulk-domain').innerHTML = opts;
+}
+
+async function toggleAccountMenu(force) {
+  const menu = $('#account-menu');
+  const open = force ?? menu.classList.contains('hidden');
+  if (!open) { menu.classList.add('hidden'); return; }
+  try { app.profiles = await invoke('list_profiles'); } catch { app.profiles = []; }
+  menu.innerHTML = `<div class="menu-label">Tenants &amp; accounts</div>
+    ${app.profiles.map((p) => `<button class="menu-item" data-switch="${esc(p.id)}">
+      ${avatar(p.tenantName || p.account, 'sm')}
+      <div class="meta"><b>${esc(p.tenantName || p.tenantId)}</b><span>${esc(p.account)}</span></div>
+      ${p.active ? `<span class="chip success">${icon('check', 'sm')}Current</span>` : p.connected ? '<span class="chip accent">Signed in</span>' : p.remember ? '<span class="chip">Saved</span>' : ''}
+    </button>`).join('')}
+    <div class="menu-sep"></div>
+    <button class="menu-item" data-add>${icon('plus')}<div class="meta"><b>Add tenant or account</b></div></button>`;
+  menu.classList.remove('hidden');
+}
+async function switchTo(id) {
+  toggleAccountMenu(false);
+  if (id === app.session?.profileId) return;
+  const p = app.profiles.find((x) => x.id === id);
+  toast(`Switching to ${p?.tenantName || 'tenant'}…`, 'info');
+  try {
+    await invoke('switch_profile', { profileId: id, interactiveOk: true });
+    location.reload();
+  } catch (e) {
+    if (!/cancelled/i.test(String(e))) toast(String(e), 'error');
+  }
+}
+
+// ------------------------------------------------------------------ navigation
+function showView(v) {
+  $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
+  $$('.view').forEach((s) => s.classList.toggle('active', s.id === 'view-' + v));
+  $('.content').scrollTop = 0;
+  if (v === 'audit') loadAudit();
+  if (v === 'signins' && !si.loaded) loadSignIns();
+  if (v === 'devices' && !devState.loaded) runDeviceSearch('');
+  if (v === 'overview' && !ov.loaded) loadOverview();
+  if (v === 'recycle' && !rb.loaded) loadRecycle();
+  if (v === 'shared' && !sm.loaded) loadShared();
+}
+
+// ------------------------------------------------------------------ user lookup
+const lookup = { timer: null, seq: 0, activeId: null, detail: null };
+
+function lookupEmpty() {
+  $('#lookup-results').innerHTML = emptyState('search', 'Find a user', 'Search across display names, UPNs and email addresses.');
+  $('#lookup-detail').innerHTML = emptyState('user', 'No user selected', 'Pick someone from the results to see their profile, groups, licences and sign-in activity.');
+}
+
+async function runLookup(q) {
+  const my = ++lookup.seq;
+  $('#lookup-spin').classList.remove('hidden');
+  try {
+    const users = await invoke('search_users', { query: q });
+    if (my !== lookup.seq) return;
+    renderUserList(users);
+    if (users.length === 1) selectUser(users[0].id);
+  } catch (e) {
+    if (my === lookup.seq) $('#lookup-results').innerHTML = emptyState('alert', 'Search failed', String(e));
+  } finally {
+    if (my === lookup.seq) $('#lookup-spin').classList.add('hidden');
+  }
+}
+
+function renderUserList(users) {
+  const el = $('#lookup-results');
+  if (!users.length) {
+    el.innerHTML = emptyState('search', 'No users found', 'Try part of a name, a full UPN, or an object ID.');
+    return;
+  }
+  el.innerHTML = users.map((u) => `<div class="result-item ${u.id === lookup.activeId ? 'active' : ''}" data-id="${esc(u.id)}">
+      ${avatar(u.displayName)}
+      <div class="meta"><b>${esc(u.displayName)}</b><span>${esc(u.userPrincipalName)}</span></div>
+      <div class="tags">${u.userType === 'Guest' ? '<span class="chip accent">Guest</span>' : ''}${u.accountEnabled === false ? '<span class="chip danger">Blocked</span>' : ''}</div>
+    </div>`).join('');
+}
+
+async function selectUser(id, { keepScroll = false } = {}) {
+  lookup.activeId = id;
+  $$('#lookup-results .result-item').forEach((r) => r.classList.toggle('active', r.dataset.id === id));
+  const el = $('#lookup-detail');
+  const scroll = el.scrollTop;
+  if (!keepScroll) el.innerHTML = '<div class="empty"><div class="spinner"></div></div>';
+  try {
+    const d = await invoke('get_user_details', { id });
+    if (lookup.activeId !== id) return;
+    lookup.detail = d;
+    renderUserDetail(d);
+    if (keepScroll) el.scrollTop = scroll;
+    loadMfaSection(d.user);
+    loadUserDevices(d.user);
+    loadUserApps(d.user);
+  } catch (e) {
+    if (lookup.activeId === id) el.innerHTML = emptyState('alert', "Couldn't load user", String(e));
+  }
+}
+
+function kvGrid(pairs) {
+  const items = pairs.filter(([, v]) => v !== undefined && v !== null && v !== '');
+  if (!items.length) return '<span class="hint">Nothing recorded</span>';
+  return `<dl class="kv">${items.map(([k, v, html]) => `<div><dt>${esc(k)}</dt><dd>${html ? v : esc(v)}</dd></div>`).join('')}</dl>`;
+}
+const when = (s) => (fmtDate(s) ? `${esc(fmtDate(s))}<div class="hint">${esc(ago(s))}</div>` : '');
+const person = (p) => `<div class="person" data-user="${esc(p.id)}">${avatar(p.displayName, 'sm')}<div><b>${esc(p.displayName)}</b><span>${esc(p.jobTitle || p.userPrincipalName || '')}</span></div></div>`;
+
+function renderUserDetail(d) {
+  const u = d.user;
+  const guest = u.userType === 'Guest';
+  const chips = [
+    u.accountEnabled ? '<span class="chip success"><span class="d"></span>Enabled</span>' : '<span class="chip danger"><span class="d"></span>Sign-in blocked</span>',
+    guest ? `<span class="chip accent">Guest${u.externalUserState ? ' · ' + esc(u.externalUserState) : ''}</span>` : '<span class="chip">Member</span>',
+    u.onPremisesSyncEnabled ? '<span class="chip info">Synced from AD</span>' : '<span class="chip">Cloud only</span>',
+    d.roles.length ? `<span class="chip warn">${icon('shield', 'sm')}Admin</span>` : '',
+  ].join('');
+  const aliases = (u.proxyAddresses || [])
+    .filter((p) => /^smtp:/i.test(p))
+    .map((p) => `<span class="chip ${p.startsWith('SMTP:') ? 'accent' : ''}" title="${p.startsWith('SMTP:') ? 'Primary' : 'Alias'}">${esc(p.slice(5))}</span>`)
+    .join('');
+  const si = d.signInActivity;
+  const entra = `https://entra.microsoft.com/#view/Microsoft_AAD_UsersAndTenants/UserProfileMenuBlade/~/overview/userId/${encodeURIComponent(u.id)}`;
+
+  $('#lookup-detail').innerHTML = `
+  <div class="detail-top">
+    <div class="detail-head">
+      ${avatar(u.displayName, 'lg')}
+      <div class="meta"><h2 class="selectable">${esc(u.displayName)}</h2>
+        <div class="sub selectable">${esc(u.userPrincipalName)}${u.jobTitle ? ' · ' + esc(u.jobTitle) : ''}</div>
+        <div class="chips">${chips}</div></div>
+      <div class="actions">
+        <button class="btn sm" data-copy="${esc(u.userPrincipalName)}" title="Copy UPN">${icon('copy', 'sm')}UPN</button>
+        <button class="btn sm" data-copy="${esc(u.id)}" title="Copy object ID">${icon('copy', 'sm')}ID</button>
+        <button class="btn sm" data-open="${esc(entra)}" title="Open in Entra admin center">${icon('external', 'sm')}Entra</button>
+      </div>
+    </div>
+    <div class="detail-actions">
+      <button class="btn sm" data-act="edit">${icon('edit', 'sm')}Edit</button>
+      <button class="btn sm" data-act="reset">${icon('key', 'sm')}Reset password</button>
+      ${u.accountEnabled
+        ? `<button class="btn sm" data-act="block">${icon('lock', 'sm')}Block sign-in</button>`
+        : `<button class="btn sm" data-act="unblock">${icon('unlock', 'sm')}Unblock sign-in</button>`}
+      <button class="btn sm" data-act="revoke">${icon('zap', 'sm')}Revoke sessions</button>
+      <button class="btn sm" data-act="licenses">${icon('badge', 'sm')}Manage licences</button>
+      <button class="btn sm" data-act="signins">${icon('activity', 'sm')}Sign-in logs</button>
+      <span class="spacer"></span>
+      <button class="btn sm danger-soft" data-act="offboard">${icon('userMinus', 'sm')}Offboard</button>
+    </div>
+  </div>
+  <div class="detail-body">
+    <div class="section"><h4>Profile</h4>${kvGrid([
+      ['Email', u.mail], ['Job title', u.jobTitle], ['Department', u.department], ['Company', u.companyName],
+      ['Office', u.officeLocation], ['Employee ID', u.employeeId], ['Employee type', u.employeeType],
+      ['Mobile', u.mobilePhone], ['Business phone', (u.businessPhones || []).join(', ')],
+      ['Location', [u.city, u.state, u.country].filter(Boolean).join(', ')], ['Usage location', u.usageLocation],
+      ['Preferred language', u.preferredLanguage], ['Mail nickname', u.mailNickname],
+      ['Created', when(u.createdDateTime), true], ['Password last changed', when(u.lastPasswordChangeDateTime), true],
+      ['Object ID', `<span class="mono">${esc(u.id)}</span>`, true],
+      ...(guest ? [['Invitation state changed', when(u.externalUserStateChangeDateTime), true], ['Other emails', (u.otherMails || []).join(', ')]] : []),
+      ...(u.onPremisesSyncEnabled ? [['On-prem account', u.onPremisesSamAccountName], ['Last directory sync', when(u.onPremisesLastSyncDateTime), true]] : []),
+    ])}</div>
+    <div class="section"><h4>${icon('clock', 'sm')}Sign-in activity <span class="spacer"></span><button class="btn sm ghost" data-act="signins">${icon('activity', 'sm')}Troubleshoot sign-in</button></h4>${si
+      ? kvGrid([
+        ['Last interactive sign-in', when(si.lastSignInDateTime), true],
+        ['Last non-interactive sign-in', when(si.lastNonInteractiveSignInDateTime), true],
+        ['Last successful sign-in', when(si.lastSuccessfulSignInDateTime), true],
+      ])
+      : `<span class="hint">Not available${d.signInNote ? ': ' + esc(d.signInNote) : ''}. Requires Entra ID P1 and AuditLog.Read.All.</span>`}</div>
+    ${u.mail ? `<div class="section"><h4>${icon('inbox', 'sm')}Mailbox <span class="hint" style="text-transform:none;letter-spacing:0;font-weight:400">Exchange Online</span></h4>
+      <div class="chip-row">
+        <button class="btn sm" data-mbx="storage">${icon('inbox', 'sm')}Size &amp; archive</button>
+        <button class="btn sm" data-mbx="permissions">${icon('users', 'sm')}Permissions &amp; calendar</button>
+        <button class="btn sm" data-mbx="rules">${icon('shield', 'sm')}Forwarding &amp; inbox rules</button>
+        <button class="btn sm ghost" data-trace="${esc(u.mail)}">${icon('mail', 'sm')}Message trace</button>
+      </div></div>` : ''}
+    <div class="section" id="mfa-section"><h4>${icon('key', 'sm')}MFA &amp; sign-in methods</h4><div class="picker-msg"><span class="spinner sm"></span>Loading methods…</div></div>
+    <div class="section" id="devices-section"><h4>${icon('laptop', 'sm')}Devices</h4><div class="picker-msg"><span class="spinner sm"></span>Loading devices…</div></div>
+    ${aliases ? `<div class="section"><h4>Email addresses</h4><div class="chip-row">${aliases}</div></div>` : ''}
+    <div class="section"><h4>Manager</h4>${d.manager ? person(d.manager) : '<span class="hint">No manager set</span>'}
+      ${d.directReports.length ? `<h4 style="margin-top:16px">Direct reports <span class="count">${d.directReports.length}</span></h4><div>${d.directReports.map(person).join('')}</div>` : ''}</div>
+    <div class="section"><h4>${icon('badge', 'sm')}Licences <span class="count">${d.licenses.length}</span></h4>
+      ${d.licenses.length ? `<div class="chip-row">${d.licenses.map((l) => `<span class="chip accent" title="${esc(l.skuPartNumber)}">${esc(skuName(l.skuPartNumber))}${l.viaGroup ? ' · via group' : ''}</span>`).join('')}</div>` : '<span class="hint">No licences assigned</span>'}</div>
+    ${d.roles.length ? `<div class="section"><h4>${icon('shield', 'sm')}Admin roles <span class="count">${d.roles.length}</span></h4><div class="chip-row">${d.roles.map((r) => `<span class="chip warn">${esc(r)}</span>`).join('')}</div></div>` : ''}
+    <div class="section"><h4>${icon('users', 'sm')}Groups <span class="count">${d.groups.length}</span>
+      ${d.groups.length > 6 ? '<input type="text" class="mini-filter" placeholder="Filter groups…" data-group-filter />' : ''}
+      <span class="spacer"></span><button class="btn sm ghost" data-gadd>${icon('plus', 'sm')}Add to group</button></h4>
+      ${groupRows(d.groups, u.id)}
+    </div>
+    <div class="section" id="apps-section"><h4>${icon('sparkle', 'sm')}Apps</h4><div class="picker-msg"><span class="spinner sm"></span>Loading apps…</div></div>
+  </div>`;
+}
+
+async function userAction(act) {
+  const d = lookup.detail;
+  if (!d) return;
+  const u = d.user;
+  const name = esc(u.displayName);
+  try {
+    if (act === 'block' || act === 'unblock') {
+      const block = act === 'block';
+      if (!(await confirmModal({
+        title: block ? 'Block sign-in?' : 'Unblock sign-in?',
+        body: block ? `<b>${name}</b> won't be able to sign in. Existing sessions continue until they expire, so also revoke sessions to sign them out now.` : `<b>${name}</b> will be able to sign in again.`,
+        confirm: block ? 'Block sign-in' : 'Unblock', danger: block,
+      }))) return;
+      await invoke('set_account_enabled', { id: u.id, enabled: !block });
+      toast(block ? `Blocked sign-in for ${u.displayName}` : `Unblocked ${u.displayName}`, 'success');
+      selectUser(u.id, { keepScroll: true });
+    } else if (act === 'revoke') {
+      if (!(await confirmModal({ title: 'Revoke all sessions?', body: `Signs <b>${name}</b> out of every app and device. They'll need to sign in again.`, confirm: 'Revoke sessions', danger: true }))) return;
+      await invoke('revoke_sessions', { id: u.id });
+      toast(`Revoked sessions for ${u.displayName}`, 'success');
+    } else if (act === 'reset') {
+      await resetPasswordModal(u);
+    } else if (act === 'licenses') {
+      await licenceModal(d);
+    } else if (act === 'edit') {
+      await editUserModal(d);
+    } else if (act === 'signins') {
+      si.pick.set({ id: u.id, displayName: u.displayName, userPrincipalName: u.userPrincipalName, accountEnabled: u.accountEnabled });
+      showView('signins');
+    } else if (act === 'offboard') {
+      showView('offboard');
+      offPick.set({ id: u.id, displayName: u.displayName, userPrincipalName: u.userPrincipalName, accountEnabled: u.accountEnabled });
+    }
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+async function resetPasswordModal(u) {
+  const initial = await invoke('generate_password');
+  const res = await openModal({
+    title: `Reset password for ${u.displayName}`,
+    body: `<div class="stack">
+      <label class="field">New password
+        <div class="input-group"><input type="text" id="rp-pw" spellcheck="false" value="${esc(initial)}" class="mono" />
+        <button type="button" class="btn" id="rp-gen">${icon('sparkle', 'sm')}Generate</button></div>
+      </label>
+      <label class="switch"><input type="checkbox" id="rp-force" checked /><span class="track"></span>Require change at next sign-in</label>
+    </div>`,
+    actions: [
+      { label: 'Cancel', value: null },
+      { label: 'Reset password', kind: 'primary', value: (m) => ({ password: $('#rp-pw', m).value, force: $('#rp-force', m).checked }) },
+    ],
+    onMount: (m) => $('#rp-gen', m).addEventListener('click', async () => { $('#rp-pw', m).value = await invoke('generate_password'); }),
+  });
+  if (!res) return;
+  const pw = await invoke('reset_password', { id: u.id, password: res.password, forceChange: res.force });
+  await openModal({
+    title: 'Password reset',
+    body: `<p>Share the new password with <b>${esc(u.displayName)}</b> securely.</p>
+      <dl class="cred"><dt>Username</dt><dd class="selectable">${esc(u.userPrincipalName)}</dd><button class="btn sm ghost icon" data-c="${esc(u.userPrincipalName)}">${icon('copy', 'sm')}</button>
+      <dt>Password</dt><dd class="selectable">${esc(pw)}</dd><button class="btn sm ghost icon" data-c="${esc(pw)}">${icon('copy', 'sm')}</button></dl>`,
+    actions: [{ label: 'Copy both', kind: '', value: () => { copy(`Username: ${u.userPrincipalName}\nPassword: ${pw}`); return undefined; } }, { label: 'Done', kind: 'primary', value: null }],
+    onMount: (m) => m.addEventListener('click', (e) => { const b = e.target.closest('[data-c]'); if (b) copy(b.dataset.c); }),
+  });
+}
+
+async function licenceModal(d) {
+  if (!app.skus.length) await loadSkus();
+  const direct = d.licenses.filter((l) => l.direct).map((l) => l.skuId);
+  const viaGroupOnly = d.licenses.filter((l) => l.viaGroup && !l.direct).map((l) => l.skuId);
+  let list;
+  const res = await openModal({
+    title: `Licences for ${d.user.displayName}`,
+    wide: true,
+    body: `${d.user.usageLocation ? '' : `<div class="alert warn" style="margin:0 0 12px">${icon('alert', 'sm')}<span>No usage location is set, so new licences can't be assigned. Set one in Entra first.</span></div>`}
+      <div id="lm-list" class="stack"></div>`,
+    actions: [{ label: 'Cancel', value: null }, { label: 'Save changes', kind: 'primary', value: () => list.get() }],
+    onMount: (m) => { list = skuList($('#lm-list', m), { checked: direct, locked: viaGroupOnly }); },
+  });
+  if (!res) return;
+  const lower = (a) => a.map((x) => x.toLowerCase());
+  const add = res.filter((x) => !lower(direct).includes(x.toLowerCase()) && !lower(viaGroupOnly).includes(x.toLowerCase()));
+  const remove = direct.filter((x) => !lower(res).includes(x.toLowerCase()));
+  if (!add.length && !remove.length) return toast('No changes', 'info');
+  await invoke('set_user_licenses', { id: d.user.id, add, remove });
+  toast('Licences updated', 'success');
+  loadSkus();
+  selectUser(d.user.id, { keepScroll: true });
+}
+
+// ------------------------------------------------------------------ groups (single user / device)
+/** Group rows with a remove button. memberId is the user or Entra device object. */
+function groupRows(groups, memberId) {
+  if (!groups.length) return '<span class="hint">Not a member of any groups</span>';
+  return `<div class="group-list">${groups.map((g) => `<div class="group-row clickable" data-group="${esc(g.id)}" data-name="${esc(String(g.displayName || '').toLowerCase())}" title="View members and owners">
+      <div class="gi">${icon('users', 'sm')}</div><div class="name">${esc(g.displayName)}</div>
+      ${g.dynamic ? '<span class="chip info">Dynamic</span>' : ''}${g.synced ? '<span class="chip">AD-synced</span>' : ''}<span class="chip">${esc(g.kind)}</span>
+      ${g.dynamic || g.synced
+        ? `<span class="btn sm ghost icon locked" title="${esc(g.reason || '')}">${icon('lock', 'sm')}</span>`
+        : `<button class="btn sm ghost icon" title="Remove from this group" data-gremove="${esc(g.id)}" data-gname="${esc(g.displayName)}" data-member="${esc(memberId)}">${icon('x', 'sm')}</button>`}
+    </div>`).join('')}</div>`;
+}
+
+async function removeFromGroup(groupId, groupName, memberId, memberName, refresh) {
+  if (!(await confirmModal({ title: 'Remove from group?', body: `Removes <b>${esc(memberName)}</b> from <b>${esc(groupName)}</b>. They lose any access, apps or policies that come from it.`, confirm: 'Remove', danger: true }))) return;
+  try {
+    toast(await invoke('group_remove_member', { groupId, memberId }), 'success');
+    refresh?.();
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+async function addToGroupModal(memberId, memberName, refresh) {
+  let pick;
+  const g = await openModal({
+    title: `Add ${memberName} to a group`,
+    body: `<div class="stack"><div id="ag-pick"></div><span class="hint">Distribution lists are changed through Exchange Online and may ask you to sign in to it once.</span></div>`,
+    actions: [{ label: 'Cancel', value: null }, { label: 'Add to group', kind: 'primary', value: () => pick.get() || (toast('Choose a group', 'error'), undefined) }],
+    onMount: (m) => { pick = groupPicker($('#ag-pick', m)); setTimeout(() => $('#ag-pick input', m)?.focus(), 50); },
+  });
+  if (!g) return;
+  try {
+    toast(await invoke('group_add_member', { groupId: g.id, memberId }), 'success');
+    refresh?.();
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+const MEMBER_ICON = { user: 'user', device: 'laptop', group: 'users', app: 'sparkle', contact: 'mail', other: 'dot' };
+async function groupModal(groupId, onChange) {
+  let data;
+  let changed = false;
+  const body = () => {
+    const g = data.group;
+    const locked = g.dynamic || g.synced;
+    return `<div class="stack group-modal">
+      <div class="chip-row"><span class="chip accent">${esc(g.kind)}</span>${g.dynamic ? '<span class="chip info">Dynamic</span>' : ''}${g.synced ? '<span class="chip">AD-synced</span>' : ''}
+        ${g.mail ? `<span class="chip">${esc(g.mail)}</span>` : ''}${g.visibility ? `<span class="chip">${esc(g.visibility)}</span>` : ''}</div>
+      ${g.description ? `<span class="hint">${esc(g.description)}</span>` : ''}
+      ${g.membershipRule ? `<div class="hint">Rule: <span class="mono">${esc(g.membershipRule)}</span></div>` : ''}
+      ${locked ? `<div class="alert warn" style="margin:0">${icon('lock', 'sm')}<span>${esc(g.reason)}</span></div>` : ''}
+      <div class="section" style="padding-top:4px"><h4>Owners <span class="count">${data.owners.length}</span><span class="spacer"></span>
+        ${g.synced ? '' : `<button class="btn sm ghost" data-gm="addOwner">${icon('plus', 'sm')}Add owner</button>`}</h4>
+        ${memberRows(data.owners, !g.synced, 'removeOwner') || '<span class="hint">No owners</span>'}</div>
+      <div class="section"><h4>Members <span class="count">${data.members.length}${data.truncated ? '+' : ''}</span>
+        ${data.members.length > 8 ? '<input type="text" class="mini-filter" placeholder="Filter…" data-mfilter />' : ''}<span class="spacer"></span>
+        ${locked ? '' : `<button class="btn sm ghost" data-gm="addMember">${icon('plus', 'sm')}Add member</button>`}</h4>
+        <div class="member-scroll">${memberRows(data.members, !locked, 'removeMember') || '<span class="hint">No members</span>'}</div></div>
+    </div>`;
+  };
+  const memberRows = (list, canRemove, act) => (list.length ? `<div class="method-list">${list.map((m) => `<div class="method-row" data-mname="${esc((m.displayName + ' ' + m.detail).toLowerCase())}">
+      <div class="mi">${icon(MEMBER_ICON[m.kind] || 'dot', 'sm')}</div>
+      <div class="txt"><b>${esc(m.displayName)}</b><div>${esc(m.detail)}${m.userType === 'Guest' ? ' · guest' : ''}${m.accountEnabled === false ? ' · sign-in blocked' : ''}</div></div>
+      ${canRemove && m.kind !== 'contact' ? `<button class="btn sm ghost icon" title="Remove" data-gm="${act}" data-mid="${esc(m.id)}" data-mn="${esc(m.displayName)}">${icon('x', 'sm')}</button>` : ''}
+    </div>`).join('')}</div>` : '');
+  const load = async () => { data = await invoke('group_detail', { groupId }); };
+  try { await load(); } catch (e) { return toast(String(e), 'error'); }
+  await openModal({
+    title: data.group.displayName,
+    wide: true,
+    body: `<div id="gm-body">${body()}</div>`,
+    actions: [{ label: 'Close', kind: 'primary', value: null }],
+    onMount: (m) => {
+      const redraw = async () => { await load(); $('#gm-body', m).innerHTML = body(); changed = true; };
+      m.addEventListener('input', (e) => {
+        if (!e.target.matches('[data-mfilter]')) return;
+        const f = e.target.value.trim().toLowerCase();
+        $$('.member-scroll .method-row', m).forEach((r) => r.classList.toggle('hidden', f && !r.dataset.mname.includes(f)));
+      });
+      m.addEventListener('click', async (e) => {
+        const b = e.target.closest('[data-gm]');
+        if (!b) return;
+        const act = b.dataset.gm;
+        try {
+          if (act === 'addMember' || act === 'addOwner') {
+            const box = $('.gm-add', m) || Object.assign(document.createElement('div'), { className: 'gm-add stack' });
+            b.closest('.section').append(box);
+            box.innerHTML = `<div class="gm-pick"></div><div class="row" style="justify-content:flex-end;gap:8px"><button class="btn sm" data-gm="cancelAdd">Cancel</button><button class="btn sm primary" data-gm="confirm-${act}">Add</button></div>`;
+            box._pick = userPicker($('.gm-pick', box));
+            setTimeout(() => $('.gm-pick input', box)?.focus(), 30);
+          } else if (act === 'cancelAdd') {
+            $('.gm-add', m)?.remove();
+          } else if (act.startsWith('confirm-')) {
+            const box = $('.gm-add', m);
+            const u = box._pick.get();
+            if (!u) return toast('Choose a user', 'error');
+            b.disabled = true;
+            if (act === 'confirm-addOwner') { await invoke('group_add_owner', { groupId, userId: u.id }); toast(`${u.displayName} is now an owner`, 'success'); }
+            else toast(await invoke('group_add_member', { groupId, memberId: u.id }), 'success');
+            await redraw();
+          } else if (act === 'removeMember' || act === 'removeOwner') {
+            const owner = act === 'removeOwner';
+            if (!(await confirmModal({ title: owner ? 'Remove owner?' : 'Remove member?', body: `Removes <b>${esc(b.dataset.mn)}</b> as ${owner ? 'an owner' : 'a member'} of <b>${esc(data.group.displayName)}</b>.`, confirm: 'Remove', danger: true }))) return;
+            if (owner) { await invoke('group_remove_owner', { groupId, userId: b.dataset.mid }); toast('Owner removed', 'success'); }
+            else toast(await invoke('group_remove_member', { groupId, memberId: b.dataset.mid }), 'success');
+            await redraw();
+          }
+        } catch (err) {
+          b.disabled = false;
+          toast(String(err), 'error');
+        }
+      });
+    },
+  });
+  if (changed) onChange?.();
+}
+
+// ------------------------------------------------------------------ edit user
+const EDIT_FIELDS = [
+  ['displayName', 'Display name'], ['givenName', 'First name'], ['surname', 'Last name'],
+  ['jobTitle', 'Job title'], ['department', 'Department'], ['companyName', 'Company'],
+  ['officeLocation', 'Office'], ['employeeId', 'Employee ID'], ['mobilePhone', 'Mobile phone'],
+  ['businessPhones', 'Business phone'], ['streetAddress', 'Street address'], ['city', 'City'],
+  ['state', 'State'], ['country', 'Country'],
+];
+
+async function editUserModal(d) {
+  const u = d.user;
+  const orig = Object.fromEntries(EDIT_FIELDS.map(([k]) => [k, k === 'businessPhones' ? (u.businessPhones || [])[0] || '' : u[k] || '']));
+  const [alias, domain] = String(u.userPrincipalName).split('@');
+  if (!app.domains.length) await loadDomains();
+  let mgrPick;
+  let mgrChanged = false;
+  const res = await openModal({
+    title: `Edit ${u.displayName}`,
+    wide: true,
+    body: `<div class="stack edit-user">
+      ${u.onPremisesSyncEnabled ? `<div class="alert warn" style="margin:0">${icon('alert', 'sm')}<span>This account is synced from Active Directory. Most details and the username must be changed in AD; changes here will be rejected.</span></div>` : ''}
+      <div class="grid-3">${EDIT_FIELDS.map(([k, label]) => `<label class="field">${label}<input type="text" data-f="${k}" value="${esc(orig[k])}" /></label>`).join('')}
+        <label class="field">Usage location<input type="text" data-f="usageLocation" maxlength="2" value="${esc(u.usageLocation || '')}" style="text-transform:uppercase" /></label></div>
+      <div class="field">Manager<div id="eu-mgr"></div></div>
+      <details class="rename" ${u.onPremisesSyncEnabled ? '' : ''}><summary>${icon('mail', 'sm')}Change username and email address</summary>
+        <div class="stack" style="margin-top:12px">
+          <span class="hint">Use this for a name change. They sign in with the new username straight away; Outlook, Teams and OneDrive on their devices may ask them to sign in again.</span>
+          <div class="input-group"><input type="text" id="eu-alias" value="${esc(alias)}" spellcheck="false" /><span class="addon">@</span>
+            <select id="eu-domain">${app.domains.map((x) => `<option ${x.toLowerCase() === String(domain).toLowerCase() ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></div>
+          <label class="switch"><input type="checkbox" id="eu-email" checked /><span class="track"></span>Also change their primary email address (Exchange Online)</label>
+          <label class="switch"><input type="checkbox" id="eu-keep" checked /><span class="track"></span>Keep the old address as an alias so mail sent to it still arrives</label>
+        </div></details>
+    </div>`,
+    actions: [{ label: 'Cancel', value: null }, {
+      label: 'Save changes', kind: 'primary',
+      value: (m) => {
+        const changes = {};
+        EDIT_FIELDS.forEach(([k]) => { const v = $(`[data-f=${k}]`, m).value.trim(); if (v !== String(orig[k]).trim()) changes[k] = v; });
+        const ul = $('[data-f=usageLocation]', m).value.trim().toUpperCase();
+        const newUpn = `${$('#eu-alias', m).value.trim()}@${$('#eu-domain', m).value}`.toLowerCase();
+        const mgr = mgrPick.get();
+        return {
+          changes,
+          usageLocation: ul !== (u.usageLocation || '') ? ul : null,
+          managerId: mgrChanged ? (mgr ? mgr.id : '') : null,
+          newUpn: newUpn !== String(u.userPrincipalName).toLowerCase() ? newUpn : null,
+          updateEmail: $('#eu-email', m).checked, keepAlias: $('#eu-keep', m).checked,
+        };
+      },
+    }],
+    onMount: (m) => {
+      mgrPick = userPicker($('#eu-mgr', m), { onChange: () => { mgrChanged = true; } });
+      if (d.manager) { mgrPick.set(d.manager); mgrChanged = false; }
+      $('#eu-email', m).addEventListener('change', (e) => { $('#eu-keep', m).disabled = !e.target.checked; });
+    },
+  });
+  if (!res) return;
+  const nothing = !Object.keys(res.changes).length && res.usageLocation === null && res.managerId === null && !res.newUpn;
+  if (nothing) return toast('No changes', 'info');
+  try {
+    if (Object.keys(res.changes).length || res.usageLocation !== null || res.managerId !== null) {
+      await invoke('update_user', { id: u.id, changes: res.changes, usageLocation: res.usageLocation, manager: { managerId: res.managerId } });
+    }
+    if (res.newUpn) {
+      if (!(await confirmModal({ title: 'Change username?', body: `<b>${esc(u.userPrincipalName)}</b> → <b>${esc(res.newUpn)}</b>. They'll need to sign in with the new name.`, confirm: 'Change username' }))) return selectUser(u.id, { keepScroll: true });
+      const msg = await invoke('rename_user', { id: u.id, newUpn: res.newUpn, updateEmail: res.updateEmail, keepOldAlias: res.keepAlias });
+      toast(msg, /not changed/.test(msg) ? 'error' : 'success');
+    } else {
+      toast('Details saved', 'success');
+    }
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+  selectUser(u.id, { keepScroll: true });
+}
+
+// ------------------------------------------------------------------ apps (single user / device)
+async function loadUserApps(u) {
+  const el = () => (lookup.activeId === u.id ? $('#apps-section') : null);
+  if (!el()) return;
+  let list = null, err = '';
+  try { list = await invoke('user_app_assignments', { id: u.id }); } catch (e) { err = String(e); }
+  if (!el()) return;
+  el().innerHTML = `<h4>${icon('sparkle', 'sm')}Apps <span class="count">${list ? list.length : 0}</span><span class="spacer"></span>
+      <button class="btn sm ghost" data-app-act="intune">${icon('download', 'sm')}Install an Intune app</button>
+      <button class="btn sm ghost" data-app-act="assign">${icon('plus', 'sm')}Give app access</button></h4>
+    ${err ? `<span class="hint">Couldn't load app access: ${esc(err)}</span>`
+      : list.length ? `<div class="method-list">${list.map((a) => `<div class="method-row"><div class="mi">${icon('sparkle', 'sm')}</div>
+          <div class="txt"><b>${esc(a.app)}</b><div>${esc(a.role || 'Access')}${fmtDate(a.created) ? ` · since ${esc(fmtDate(a.created))}` : ''}</div></div>
+          <button class="btn sm ghost icon" title="Remove access" data-app-act="remove" data-aid="${esc(a.id)}" data-aname="${esc(a.app)}">${icon('x', 'sm')}</button></div>`).join('')}</div>
+        <div class="hint" style="margin-top:8px">Enterprise apps assigned directly to them. Access that comes from a group is managed through the group.</div>`
+      : '<span class="hint">No enterprise apps assigned directly. Access may still come from their groups.</span>'}`;
+}
+
+async function assignAppModal(u) {
+  let chosen = null;
+  const res = await openModal({
+    title: `Give ${u.displayName} access to an app`,
+    body: `<div class="stack"><div id="aa-pick"></div><div id="aa-role"></div>
+      <span class="hint">Gives single sign-on access to an enterprise app such as Salesforce or Zoom. Some apps also create the account on their side automatically (provisioning).</span></div>`,
+    actions: [{ label: 'Cancel', value: null }, {
+      label: 'Give access', kind: 'primary',
+      value: (m) => (chosen ? { app: chosen, roleId: $('#aa-role select', m)?.value || chosen.roles[0].id } : (toast('Choose an app', 'error'), undefined)),
+    }],
+    onMount: (m) => {
+      picker($('#aa-pick', m), {
+        placeholder: 'Search enterprise apps…',
+        search: (q) => invoke('search_enterprise_apps', { query: q }),
+        option: (a) => `<div class="avatar sm" style="background:var(--accent-soft);color:var(--accent)">${icon('sparkle', 'sm')}</div><div class="name"><b>${esc(a.displayName)}</b><span>${a.assignmentRequired ? 'Assignment required' : 'Open to everyone'}</span></div>`,
+        selected: (a) => `<div class="picked"><div class="gi">${icon('sparkle')}</div><div class="name"><b>${esc(a.displayName)}</b><span>${a.roles.length} role${a.roles.length > 1 ? 's' : ''}</span></div>
+          <button class="btn sm ghost icon" data-clear>${icon('x', 'sm')}</button></div>`,
+        onChange: (a) => {
+          chosen = a;
+          $('#aa-role', m).innerHTML = a && a.roles.length > 1
+            ? `<label class="field">Role<select>${a.roles.map((r) => `<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('')}</select></label>` : '';
+        },
+      });
+      setTimeout(() => $('#aa-pick input', m)?.focus(), 50);
+    },
+  });
+  if (!res) return;
+  try {
+    await invoke('assign_app', { id: u.id, resourceId: res.app.id, appRoleId: res.roleId });
+    toast(`${u.displayName} now has access to ${res.app.displayName}`, 'success');
+    loadUserApps(u);
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+async function removeAppAccess(u, assignmentId, appName) {
+  if (!(await confirmModal({ title: 'Remove app access?', body: `<b>${esc(u.displayName)}</b> will no longer be able to sign in to <b>${esc(appName)}</b> (unless a group gives them access).`, confirm: 'Remove access', danger: true }))) return;
+  try {
+    await invoke('remove_app_assignment', { id: u.id, assignmentId, appName });
+    toast(`Removed access to ${appName}`, 'success');
+    loadUserApps(u);
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+let intuneAppCache = null;
+const INTENT = { required: ['accent', 'Required'], available: ['info', 'Available'], uninstall: ['danger', 'Uninstall'], availableWithoutEnrollment: ['info', 'Available (no enrolment)'] };
+/**
+ * Intune can only push apps to groups, so "install" means adding the user or
+ * device to one of the groups the app is assigned to.
+ * target: { kind: 'user'|'device', id (user id or Entra device object id), name, refresh }
+ */
+async function intuneInstallModal(target) {
+  let apps;
+  try {
+    apps = intuneAppCache || (intuneAppCache = await invoke('intune_apps'));
+  } catch (e) {
+    return toast(String(e), 'error');
+  }
+  const draw = (f) => apps.filter((a) => !f || a.name.toLowerCase().includes(f) || a.publisher.toLowerCase().includes(f)).slice(0, 60).map((a) => {
+    const usable = a.targets.filter((t) => t.kind === 'group' && t.intent !== 'uninstall' && !(target.kind === 'device' && t.intent === 'available'));
+    const everyone = a.targets.find((t) => (t.kind === 'allUsers' || t.kind === 'allDevices') && t.intent !== 'uninstall');
+    return `<div class="app-card">
+      <div class="txt"><b>${esc(a.name)}</b><div class="hint">${esc(a.kind)}${a.publisher ? ' · ' + esc(a.publisher) : ''}</div></div>
+      <div class="targets">
+        ${everyone ? `<span class="hint">${INTENT[everyone.intent]?.[1] || everyone.intent} for ${esc(everyone.name.toLowerCase())}: nothing to do</span>` : ''}
+        ${usable.map((t) => `<button class="btn sm" data-add-group="${esc(t.groupId)}" data-gname="${esc(t.name)}" data-app="${esc(a.name)}">
+          <span class="chip ${INTENT[t.intent]?.[0] || ''}">${INTENT[t.intent]?.[1] || esc(t.intent)}</span>${esc(t.name)}</button>`).join('')}
+        ${!usable.length && !everyone ? '<span class="hint">No group it can be added through</span>' : ''}
+      </div></div>`;
+  }).join('') || '<span class="hint">No assigned apps match.</span>';
+  await openModal({
+    title: `Install an app for ${target.name}`,
+    wide: true,
+    body: `<div class="stack">
+      <span class="hint">Intune installs apps through group assignments. Pick the app and the group to add ${target.kind === 'device' ? 'this device' : 'them'} to; <b>Required</b> installs automatically, <b>Available</b> shows it in Company Portal.${target.kind === 'device' ? ' Available apps only work for users, so they aren\'t shown here.' : ''}</span>
+      <div class="search-bar" style="height:40px;margin:0">${icon('search')}<input type="text" id="ia-q" placeholder="Filter apps…" /></div>
+      <div class="app-list" id="ia-list">${draw('')}</div></div>`,
+    actions: [{ label: 'Close', kind: 'primary', value: null }],
+    onMount: (m) => {
+      $('#ia-q', m).addEventListener('input', (e) => { $('#ia-list', m).innerHTML = draw(e.target.value.trim().toLowerCase()); });
+      setTimeout(() => $('#ia-q', m).focus(), 50);
+      m.addEventListener('click', async (e) => {
+        const b = e.target.closest('[data-add-group]');
+        if (!b) return;
+        b.disabled = true;
+        try {
+          await invoke('group_add_member', { groupId: b.dataset.addGroup, memberId: target.id });
+          b.classList.add('done');
+          b.innerHTML = `${icon('check', 'sm')}Added to ${esc(b.dataset.gname)}`;
+          toast(`${b.dataset.app} will install after the next sync`, 'success');
+          target.refresh?.();
+        } catch (err) {
+          b.disabled = false;
+          toast(String(err), 'error');
+        }
+      });
+    },
+  });
+}
+
+// ------------------------------------------------------------------ copy from user (create)
+let copyPick, copyGroups = [];
+async function onCopyFrom(u) {
+  const el = $('#copy-summary');
+  copyGroups = [];
+  if (!u) { el.innerHTML = ''; return; }
+  el.innerHTML = '<div class="picker-msg"><span class="spinner sm"></span>Reading their details…</div>';
+  try {
+    const d = await invoke('get_user_details', { id: u.id });
+    if (copyPick.get()?.id !== u.id) return;
+    const x = d.user;
+    const filled = [];
+    const set = (name, v, label) => { if (v && fval(name).value.trim() !== v) { fval(name).value = v; filled.push(label); } };
+    set('jobTitle', x.jobTitle, 'job title'); set('department', x.department, 'department'); set('companyName', x.companyName, 'company');
+    set('officeLocation', x.officeLocation, 'office'); set('city', x.city, 'city'); set('country', x.country, 'country');
+    set('usageLocation', x.usageLocation, 'usage location');
+    if (d.manager) set('manager', d.manager.userPrincipalName, 'manager');
+    const dom = String(x.userPrincipalName).split('@')[1];
+    if (dom && [...fval('domain').options].some((o) => o.value === dom)) fval('domain').value = dom;
+    const direct = d.licenses.filter((l) => l.direct).map((l) => l.skuId);
+    if (direct.length) { singleSkus.set(direct); filled.push(`${direct.length} licence${direct.length > 1 ? 's' : ''}`); }
+    copyGroups = d.groups.map((g) => ({ ...g, include: !g.dynamic && !g.synced }));
+    const viaGroup = d.licenses.filter((l) => l.viaGroup && !l.direct).length;
+    el.innerHTML = `<div class="copy-box">
+      <div class="hint">${filled.length ? `Filled in ${esc(filled.join(', '))}.` : 'Nothing to fill in.'}${viaGroup ? ` ${viaGroup} licence${viaGroup > 1 ? 's come' : ' comes'} from groups and will follow the group memberships.` : ''}</div>
+      ${copyGroups.length ? `<div class="copy-groups"><b>Groups to copy</b> <span class="hint">(untick any you don't want)</span>
+        <div class="checklist">${copyGroups.map((g, i) => `<label class="check-row compact">
+          <span class="switch"><input type="checkbox" data-cg="${i}" ${g.include ? 'checked' : ''} ${g.dynamic || g.synced ? 'disabled' : ''} /><span class="track"></span></span>
+          <span class="txt"><b>${esc(g.displayName)}</b><span>${esc(g.kind)}${g.dynamic ? ' · dynamic: they\'ll join automatically if they match the rule' : g.synced ? ' · AD-synced: add them in Active Directory' : !g.manageable ? ' · added through Exchange Online' : ''}</span></span>
+        </label>`).join('')}</div></div>` : ''}
+    </div>`;
+  } catch (e) {
+    el.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  }
+}
+const copiedGroupOptions = () => ({
+  extraGroupIds: copyGroups.filter((g) => g.include && g.manageable).map((g) => g.id),
+  distributionListIds: copyGroups.filter((g) => g.include && !g.manageable && !g.dynamic && !g.synced).map((g) => g.id),
+});
+
+// ------------------------------------------------------------------ MFA (single user)
+const MFA_ICON = { password: 'key', authenticator: 'phone', phone: 'call', fido2: 'shield', whfb: 'lock', email: 'mail', softwareOath: 'clock', hardwareOath: 'key', tap: 'zap', platform: 'lock', certificate: 'badge', other: 'dot' };
+const PREF_LABEL = { push: 'Authenticator notification', oath: 'Authenticator code', sms: 'Text message', voiceMobile: 'Call to mobile', voiceAlternateMobile: 'Call to alternate mobile', voiceOffice: 'Call to office phone', fido2: 'Passkey / security key', none: 'Not set' };
+const PHONE_TYPES = { mobile: 'Mobile phone', alternateMobile: 'Alternate mobile', office: 'Office phone' };
+const PER_USER = {
+  disabled: ['Disabled', 'Not using legacy per-user MFA. MFA comes from Conditional Access or security defaults (recommended).'],
+  enabled: ['Enabled', "They'll be asked to register MFA at their next sign-in, then it becomes Enforced."],
+  enforced: ['Enforced', 'MFA is required on every sign-in through the legacy per-user setting.'],
+};
+const STRONG = (m) => !['password', 'email', 'tap'].includes(m.kind);
+const mfaCache = new Map();
+
+/** Which "preferred method" values make sense for the methods registered. */
+function prefOptions(methods) {
+  const out = [];
+  if (methods.some((m) => m.kind === 'authenticator')) out.push('push');
+  if (methods.some((m) => m.kind === 'softwareOath' || m.kind === 'authenticator')) out.push('oath');
+  if (methods.some((m) => m.kind === 'phone' && m.phoneType === 'mobile')) out.push('sms', 'voiceMobile');
+  if (methods.some((m) => m.kind === 'phone' && m.phoneType === 'alternateMobile')) out.push('voiceAlternateMobile');
+  if (methods.some((m) => m.kind === 'phone' && m.phoneType === 'office')) out.push('voiceOffice');
+  return out;
+}
+
+async function getMfa(id, fresh = false) {
+  if (!fresh && mfaCache.has(id)) return mfaCache.get(id);
+  const m = await invoke('get_mfa', { id });
+  mfaCache.set(id, m);
+  return m;
+}
+
+async function loadMfaSection(u, fresh = false) {
+  const el = () => (lookup.activeId === u.id ? $('#mfa-section') : null);
+  if (!el()) return;
+  try {
+    const m = await getMfa(u.id, fresh);
+    if (el()) el().innerHTML = renderMfa(u, m);
+  } catch (e) {
+    if (el()) el().innerHTML = `<h4>${icon('key', 'sm')}MFA &amp; sign-in methods</h4><span class="hint">Couldn't load sign-in methods: ${esc(e)}</span>`;
+  }
+}
+
+function renderMfa(u, m) {
+  const strong = m.methods.filter(STRONG);
+  const tap = m.methods.find((x) => x.kind === 'tap');
+  const p = m.preferences;
+  const prompted = p
+    ? (p.systemEnabled ? `${esc(PREF_LABEL[p.systemMethod] || p.systemMethod || 'Strongest available')} <span class="hint">(system-preferred)</span>` : esc(PREF_LABEL[p.userMethod] || p.userMethod || 'Not set'))
+    : '<span class="hint">Unknown</span>';
+  const perUser = m.perUserMfa ? PER_USER[m.perUserMfa]?.[0] || m.perUserMfa : null;
+  return `<h4>${icon('key', 'sm')}MFA &amp; sign-in methods <span class="count">${m.methods.length}</span><span class="spacer"></span>
+      <button class="btn sm ghost" data-mfa="tap">${icon('zap', 'sm')}Temporary Access Pass</button>
+      <button class="btn sm ghost" data-mfa="phone">${icon('call', 'sm')}Add phone</button>
+      <button class="btn sm ghost danger-soft" data-mfa="reset">${icon('refresh', 'sm')}Reset MFA</button></h4>
+    ${!strong.length && u.userType !== 'Guest' ? `<div class="alert warn" style="margin:0 0 12px">${icon('alert', 'sm')}<span>No MFA method registered, only ${m.methods.length ? esc(m.methods.map((x) => x.name).join(', ').toLowerCase()) : 'nothing'}. Issue a Temporary Access Pass so they can set one up.</span></div>` : ''}
+    <div class="method-list">${m.methods.map((x) => `<div class="method-row">
+        <div class="mi">${icon(MFA_ICON[x.kind] || 'dot', 'sm')}</div>
+        <div class="txt"><b>${esc(x.name)}</b><div>${esc(x.detail || '')}${x.created && fmtDate(x.created) ? `${x.detail ? ' · ' : ''}added ${esc(fmtDate(x.created))}` : ''}</div></div>
+        ${x.kind === 'phone' ? `<button class="btn sm ghost icon" title="Change number" data-mfa="phone" data-type="${esc(x.phoneType)}" data-number="${esc(x.detail.split(' · ')[0])}">${icon('edit', 'sm')}</button>` : ''}
+        ${x.removable ? `<button class="btn sm ghost icon" title="Remove" data-mfa="remove" data-mid="${esc(x.id)}" data-kind="${esc(x.kind)}" data-name="${esc(x.name)}">${icon('x', 'sm')}</button>` : ''}
+      </div>`).join('') || '<span class="hint">No methods registered</span>'}</div>
+    <dl class="kv" style="margin-top:14px">
+      <div><dt>Prompted with first</dt><dd>${prompted} ${p && prefOptions(m.methods).length ? `<button class="btn sm ghost link" data-mfa="pref">Change</button>` : ''}</dd></div>
+      <div><dt>Legacy per-user MFA</dt><dd>${perUser ? esc(perUser) : '<span class="hint">Unknown</span>'} ${perUser ? '<button class="btn sm ghost link" data-mfa="perUser">Change</button>' : ''}</dd></div>
+      ${tap ? `<div><dt>Temporary Access Pass</dt><dd>${esc(tap.detail)}</dd></div>` : ''}
+    </dl>`;
+}
+
+async function mfaAction(act, u, data = {}) {
+  try {
+    const m = await getMfa(u.id);
+    let changed = false;
+    if (act === 'tap') changed = await tapModal(u, m);
+    else if (act === 'reset') changed = await resetMfaModal(u, m);
+    else if (act === 'phone') changed = await phoneModal(u, data.type, data.number);
+    else if (act === 'pref') changed = await prefModal(u, m);
+    else if (act === 'perUser') changed = await perUserModal(u, m);
+    else if (act === 'remove') {
+      if (!(await confirmModal({
+        title: `Remove ${data.name}?`,
+        body: `<b>${esc(u.displayName)}</b> won't be able to use it to sign in or approve MFA. If it was their only MFA method they'll be asked to register again.`,
+        confirm: 'Remove', danger: true,
+      }))) return;
+      await invoke('remove_mfa_method', { id: u.id, methodId: data.mid, kind: data.kind, label: data.name });
+      toast(`Removed ${data.name}`, 'success');
+      changed = true;
+    }
+    if (changed) {
+      mfaCache.delete(u.id);
+      loadMfaSection(u, true);
+      if (si.pick?.get()?.id === u.id) loadHealth(si.pick.get());
+    }
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+function lifetimeText(mins) {
+  return mins >= 1440 && mins % 1440 === 0 ? `${mins / 1440} day${mins > 1440 ? 's' : ''}` : mins >= 60 && mins % 60 === 0 ? `${mins / 60} hour${mins > 60 ? 's' : ''}` : `${mins} minutes`;
+}
+
+/** Shows a freshly issued pass with copy buttons and instructions. */
+async function showTap(u, t) {
+  const until = new Date(new Date(t.start).getTime() + t.lifetimeMinutes * 60000);
+  await openModal({
+    title: 'Temporary Access Pass',
+    body: `<p>Give this to <b>${esc(u.displayName)}</b> securely. It won't be shown again.</p>
+      <div class="tap-code selectable">${esc(t.code)}</div>
+      <dl class="cred"><dt>Username</dt><dd class="selectable">${esc(u.userPrincipalName)}</dd><button class="btn sm ghost icon" data-c="${esc(u.userPrincipalName)}">${icon('copy', 'sm')}</button>
+        <dt>Valid until</dt><dd>${esc(fmtDate(until))}${t.usableOnce ? ' · one use' : ''}</dd><span></span></dl>
+      <div class="alert info">${icon('info', 'sm')}<span>They go to <b>aka.ms/mysecurityinfo</b>, sign in with their username and this pass instead of a password, then add the Authenticator app or a passkey.</span></div>`,
+    actions: [
+      { label: 'Copy pass', value: () => { copy(t.code); return undefined; } },
+      { label: 'Copy with instructions', value: () => { copy(`Username: ${u.userPrincipalName}\nTemporary Access Pass: ${t.code}\nValid until: ${fmtDate(until)}\n\nGo to https://aka.ms/mysecurityinfo, sign in with your username and this pass, then set up the Microsoft Authenticator app or a passkey.`); return undefined; } },
+      { label: 'Done', kind: 'primary', value: null },
+    ],
+    onMount: (m) => m.addEventListener('click', (e) => { const b = e.target.closest('[data-c]'); if (b) copy(b.dataset.c); }),
+  });
+}
+
+function tapFields(policy, prefix) {
+  const min = policy?.minLifetime || 10, max = policy?.maxLifetime || 480, def = policy?.defaultLifetime || 60;
+  const choices = [...new Set([60, 240, 480, 1440, 4320, def])].filter((x) => x >= min && x <= max).sort((a, b) => a - b);
+  return `<label class="field">Valid for
+      <select id="${prefix}-life">${choices.map((c) => `<option value="${c}" ${c === def ? 'selected' : ''}>${lifetimeText(c)}</option>`).join('')}</select></label>
+    <label class="switch"><input type="checkbox" id="${prefix}-once" ${policy?.usableOnce ? 'checked disabled' : ''} /><span class="track"></span>One-time use${policy?.usableOnce ? ' <span class="hint">(required by your policy)</span>' : ''}</label>`;
+}
+function tapPolicyWarning(policy) {
+  if (!policy) return `<div class="alert info">${icon('info', 'sm')}<span>Couldn't read your Temporary Access Pass policy. If issuing fails, check it's turned on in Entra → Protection → Authentication methods.</span></div>`;
+  if (!policy.enabled) return `<div class="alert warn" style="margin:0">${icon('alert', 'sm')}<span>Temporary Access Pass is turned off in your tenant, so this will fail. Turn it on in Entra → Protection → Authentication methods → Policies.</span></div>`;
+  return '';
+}
+
+async function tapModal(u, m) {
+  const existing = m.methods.find((x) => x.kind === 'tap');
+  const res = await openModal({
+    title: `Temporary Access Pass for ${u.displayName}`,
+    body: `<div class="stack">
+      <span class="hint">A time-limited pass they sign in with instead of a password and MFA, so they can register a new phone or passkey. Ideal for a lost or replaced phone, or a new starter.</span>
+      ${tapPolicyWarning(m.tapPolicy)}
+      ${existing ? `<div class="alert warn" style="margin:0">${icon('alert', 'sm')}<span>They already have a pass (${esc(existing.detail)}). Issuing a new one replaces it.</span></div>` : ''}
+      ${tapFields(m.tapPolicy, 'tp')}
+    </div>`,
+    actions: [{ label: 'Cancel', value: null }, { label: 'Issue pass', kind: 'primary', value: (el) => ({ life: +$('#tp-life', el).value, once: $('#tp-once', el).checked }) }],
+  });
+  if (!res) return false;
+  const t = await invoke('create_tap', { id: u.id, lifetimeMinutes: res.life, usableOnce: res.once, replace: !!existing });
+  await showTap(u, t);
+  return true;
+}
+
+async function resetMfaModal(u, m) {
+  const removable = m.methods.filter((x) => x.removable && x.kind !== 'tap');
+  if (!removable.length) {
+    toast('There are no MFA methods to remove', 'info');
+    return false;
+  }
+  const tapOk = m.tapPolicy?.enabled !== false;
+  const res = await openModal({
+    title: `Reset MFA for ${u.displayName}?`,
+    body: `<div class="stack">
+      <span class="hint">Removes the methods below, so next time they sign in they're asked to set up MFA again. Use this when they've lost or replaced their phone.</span>
+      <div class="checklist">${removable.map((x, i) => `<label class="check-row compact">
+        <span class="switch"><input type="checkbox" data-rm="${i}" ${x.kind === 'whfb' || x.kind === 'fido2' || x.kind === 'platform' ? '' : 'checked'} /><span class="track"></span></span>
+        <span class="txt"><b>${esc(x.name)}</b><span>${esc(x.detail || '')}</span></span></label>`).join('')}</div>
+      <label class="switch"><input type="checkbox" id="rm-revoke" checked /><span class="track"></span>Sign them out everywhere</label>
+      <label class="switch"><input type="checkbox" id="rm-tap" ${tapOk ? 'checked' : ''} /><span class="track"></span>Issue a Temporary Access Pass so they can register again</label>
+      <div id="rm-tap-opts" class="stack ${tapOk ? '' : 'hidden'}" style="margin:0 0 0 46px">${tapFields(m.tapPolicy, 'rmt')}</div>
+      <span class="hint">Passkeys and Windows Hello are left alone unless you tick them; they're tied to a device the user may still have.</span>
+    </div>`,
+    actions: [{ label: 'Cancel', value: null }, {
+      label: 'Reset MFA', kind: 'danger',
+      value: (el) => {
+        const picked = $$('[data-rm]', el).filter((c) => c.checked).map((c) => removable[+c.dataset.rm]);
+        if (!picked.length) { toast('Choose at least one method', 'error'); return undefined; }
+        return { picked, revoke: $('#rm-revoke', el).checked, tap: $('#rm-tap', el).checked, life: +($('#rmt-life', el)?.value || 60), once: !!$('#rmt-once', el)?.checked };
+      },
+    }],
+    onMount: (el) => $('#rm-tap', el).addEventListener('change', (e) => $('#rm-tap-opts', el).classList.toggle('hidden', !e.target.checked)),
+  });
+  if (!res) return false;
+  setBusy(true);
+  let results;
+  try {
+    results = await invoke('reset_mfa', { id: u.id, methods: res.picked.map((x) => ({ id: x.id, kind: x.kind, name: x.name })), revoke: res.revoke });
+  } finally {
+    setBusy(false);
+  }
+  const failed = results.filter((r) => !r.ok);
+  let tap = null, tapErr = '';
+  if (res.tap) {
+    try {
+      tap = await invoke('create_tap', { id: u.id, lifetimeMinutes: res.life, usableOnce: res.once, replace: true });
+    } catch (e) { tapErr = String(e); }
+  }
+  if (failed.length || tapErr) {
+    await openModal({
+      title: failed.length ? 'MFA reset finished with problems' : 'MFA reset',
+      body: `<div class="run-list" style="padding:0">${results.map((r) => `<div class="run-row ${r.ok ? 'ok' : 'err'}"><div class="st">${icon(r.ok ? 'check' : 'x', 'sm')}</div>
+        <div class="txt"><b>${esc(r.name)}</b><div>${esc(r.message)}</div></div></div>`).join('')}
+        ${tapErr ? `<div class="run-row err"><div class="st">${icon('x', 'sm')}</div><div class="txt"><b>Temporary Access Pass</b><div>${esc(tapErr)}</div></div></div>` : ''}</div>`,
+      actions: [{ label: 'Close', kind: 'primary', value: null }],
+    });
+  } else {
+    toast(`Reset MFA for ${u.displayName}`, 'success');
+  }
+  if (tap) await showTap(u, tap);
+  return true;
+}
+
+async function phoneModal(u, type = '', number = '') {
+  const res = await openModal({
+    title: type ? `Change ${PHONE_TYPES[type] || 'phone'}` : `Add a phone for ${u.displayName}`,
+    body: `<div class="stack">
+      <label class="field">Type<select id="ph-type" ${type ? 'disabled' : ''}>${Object.entries(PHONE_TYPES).map(([k, v]) => `<option value="${k}" ${k === type ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+      <label class="field">Number <span class="opt">with country code</span><input type="text" id="ph-num" value="${esc(number)}" placeholder="+61 412 345 678" spellcheck="false" autocomplete="off" /></label>
+      <span class="hint">Used for text message and phone call verification. Office phones can only receive calls.</span>
+    </div>`,
+    actions: [{ label: 'Cancel', value: null }, { label: 'Save', kind: 'primary', value: (el) => ({ type: $('#ph-type', el).value, number: $('#ph-num', el).value }) }],
+    onMount: (el) => setTimeout(() => $('#ph-num', el).focus(), 50),
+  });
+  if (!res) return false;
+  await invoke('set_phone_method', { id: u.id, phoneType: res.type, number: res.number });
+  toast(`${PHONE_TYPES[res.type]} saved`, 'success');
+  return true;
+}
+
+async function prefModal(u, m) {
+  const opts = prefOptions(m.methods);
+  const p = m.preferences || {};
+  const res = await openModal({
+    title: 'Method they\'re prompted with first',
+    body: `<div class="stack">
+      ${p.systemEnabled ? `<div class="alert info">${icon('info', 'sm')}<span>System-preferred MFA is on for this user, so Entra prompts with the strongest method they have. This setting only applies if that's turned off.</span></div>` : ''}
+      <label class="field">Preferred method<select id="pf-m">${opts.map((o) => `<option value="${o}" ${o === p.userMethod ? 'selected' : ''}>${PREF_LABEL[o]}</option>`).join('')}</select></label>
+      <span class="hint">They can still choose another method when signing in.</span>
+    </div>`,
+    actions: [{ label: 'Cancel', value: null }, { label: 'Save', kind: 'primary', value: (el) => $('#pf-m', el).value }],
+  });
+  if (!res) return false;
+  await invoke('set_preferred_method', { id: u.id, method: res });
+  toast(`Preferred method set to ${PREF_LABEL[res]}`, 'success');
+  return true;
+}
+
+async function perUserModal(u, m) {
+  const res = await openModal({
+    title: 'Legacy per-user MFA',
+    body: `<div class="stack">
+      <span class="hint">The old per-user MFA setting. Microsoft recommends leaving it <b>Disabled</b> and requiring MFA with Conditional Access instead; having both can cause extra or confusing prompts.</span>
+      <div class="checklist">${Object.entries(PER_USER).map(([k, [label, desc]]) => `<label class="check-row compact">
+        <span class="radio"><input type="radio" name="pu" value="${k}" ${k === m.perUserMfa ? 'checked' : ''} /></span>
+        <span class="txt"><b>${label}</b><span>${esc(desc)}</span></span></label>`).join('')}</div>
+    </div>`,
+    actions: [{ label: 'Cancel', value: null }, { label: 'Save', kind: 'primary', value: (el) => $('[name=pu]:checked', el)?.value || null }],
+  });
+  if (!res || res === m.perUserMfa) return false;
+  await invoke('set_per_user_mfa', { id: u.id, mfaState: res });
+  toast(`Per-user MFA set to ${PER_USER[res][0]}`, 'success');
+  return true;
+}
+
+// ------------------------------------------------------------------ devices (Intune)
+const devState = { seq: 0, activeId: null, detail: null, loaded: false, timer: null };
+const osOf = (d) => {
+  const o = String(d.operatingSystem || '').toLowerCase();
+  return o.includes('windows') ? 'windows' : o.includes('mac') ? 'macos' : /ios|ipad/.test(o) ? 'ios' : o.includes('android') ? 'android' : o.includes('linux') ? 'linux' : 'other';
+};
+const isMobile = (d) => ['ios', 'android'].includes(osOf(d));
+const COMPLIANCE = {
+  compliant: ['success', 'Compliant'], noncompliant: ['danger', 'Not compliant'], inGracePeriod: ['warn', 'In grace period'],
+  conflict: ['warn', 'Conflict'], error: ['danger', 'Error'], configManager: ['info', 'Config Manager'], unknown: ['', 'Unknown'],
+};
+const POLICY_STATE = {
+  compliant: ['success', 'Compliant'], nonCompliant: ['danger', 'Not compliant'], noncompliant: ['danger', 'Not compliant'], error: ['danger', 'Error'],
+  conflict: ['warn', 'Conflict'], notApplicable: ['', 'Not applicable'], notAssigned: ['', 'Not assigned'], remediated: ['success', 'Remediated'], unknown: ['', 'Pending'],
+};
+const compChip = (st) => { const [c, l] = COMPLIANCE[st] || ['', st || 'Unknown']; return `<span class="chip ${c}"><span class="d"></span>${esc(l)}</span>`; };
+const daysSince = (s) => (s && !isNaN(new Date(s)) ? Math.floor((Date.now() - new Date(s)) / 86400000) : null);
+function fmtBytes(n) {
+  if (!n) return '';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i >= 3 ? 0 : 1)} ${u[i]}`;
+}
+const OWNER = { company: 'Company-owned', personal: 'Personal' };
+const devIcon = (d) => (isMobile(d) ? 'phone' : 'laptop');
+
+/**
+ * Remote actions. os: platforms it applies to (omitted = all). menu: shown under "More".
+ * danger: needs a strong confirmation.
+ */
+const DEV_ACTIONS = [
+  { id: 'sync', label: 'Sync', icon: 'refresh' },
+  { id: 'reboot', label: 'Restart', icon: 'power', os: ['windows', 'macos', 'ios'], confirm: 'The device restarts straight away with no warning, so any unsaved work is lost.' },
+  { id: 'lock', label: 'Remote lock', icon: 'lock', os: ['ios', 'android'], confirm: 'Locks the screen. The user unlocks it with their passcode.' },
+  { id: 'defenderQuick', label: 'Quick scan', icon: 'shield', os: ['windows'] },
+  { id: 'primaryUser', label: 'Change primary user', icon: 'user' },
+  { id: 'retire', label: 'Retire', icon: 'userMinus', kind: 'danger-soft' },
+  { id: 'wipe', label: 'Wipe', icon: 'eraser', kind: 'danger-soft' },
+  { id: 'defenderFull', label: 'Full antivirus scan', icon: 'shield', os: ['windows'], menu: true },
+  { id: 'defenderSignatures', label: 'Update antivirus', icon: 'download', os: ['windows'], menu: true },
+  { id: 'rotateLaps', label: 'Rotate local admin password', icon: 'key', os: ['windows'], menu: true, confirm: 'Sets a new local administrator password next time the device checks in. The current one stops working.' },
+  { id: 'rotateBitlocker', label: 'Rotate BitLocker keys', icon: 'key', os: ['windows'], menu: true, confirm: 'Creates new BitLocker recovery keys next time the device checks in. Old keys stop working.' },
+  { id: 'freshStart', label: 'Fresh Start', icon: 'refresh', os: ['windows'], menu: true },
+  { id: 'delete', label: 'Delete from Intune', icon: 'trash', menu: true, danger: true },
+];
+const devActionsFor = (d) => DEV_ACTIONS.filter((a) => !a.os || a.os.includes(osOf(d)));
+
+function devEmpty() {
+  $('#dev-detail').innerHTML = emptyState('laptop', 'No device selected', 'Pick a device to see its compliance, recovery keys and remote actions.');
+}
+
+async function runDeviceSearch(q) {
+  const my = ++devState.seq;
+  devState.loaded = true;
+  $('#dev-spin').classList.remove('hidden');
+  if (!q) $('#dev-results').innerHTML = '<div class="empty"><div class="spinner"></div></div>';
+  try {
+    const list = await invoke('search_devices', { query: q });
+    if (my !== devState.seq) return;
+    renderDeviceList(list, q);
+    if (q && list.length === 1) selectDevice(list[0].id);
+  } catch (e) {
+    if (my === devState.seq) $('#dev-results').innerHTML = emptyState('alert', 'Search failed', String(e));
+  } finally {
+    if (my === devState.seq) $('#dev-spin').classList.add('hidden');
+  }
+}
+
+function renderDeviceList(list, q) {
+  const el = $('#dev-results');
+  if (!list.length) {
+    el.innerHTML = q
+      ? emptyState('search', 'No devices found', 'Try the start of the device name, the full serial number, or the user\'s name or email.')
+      : emptyState('check', 'No non-compliant devices', 'Every managed device is compliant. Search to find a specific one.');
+    return;
+  }
+  el.innerHTML = `${q ? '' : `<div class="list-caption">${icon('alert', 'sm')}Non-compliant devices <span class="count">${list.length}</span></div>`}
+    ${list.map((d) => {
+      const stale = daysSince(d.lastSyncDateTime);
+      return `<div class="result-item ${d.id === devState.activeId ? 'active' : ''}" data-dev="${esc(d.id)}">
+        <div class="dev-ico ${osOf(d)}">${icon(devIcon(d), 'sm')}</div>
+        <div class="meta"><b>${esc(d.deviceName)}</b><span>${esc(d.userDisplayName || d.userPrincipalName || 'No primary user')} · ${esc(d.operatingSystem)}</span></div>
+        <div class="tags">${d.complianceState !== 'compliant' ? compChip(d.complianceState) : ''}${stale !== null && stale > 30 ? `<span class="chip warn">${stale}d ago</span>` : ''}</div>
+      </div>`;
+    }).join('')}`;
+}
+
+async function selectDevice(id, { keepScroll = false } = {}) {
+  devState.activeId = id;
+  $$('#dev-results .result-item').forEach((r) => r.classList.toggle('active', r.dataset.dev === id));
+  const el = $('#dev-detail');
+  const scroll = el.scrollTop;
+  if (!keepScroll) el.innerHTML = '<div class="empty"><div class="spinner"></div></div>';
+  try {
+    const d = await invoke('get_device', { id });
+    if (devState.activeId !== id) return;
+    devState.detail = d;
+    renderDevice(d);
+    if (keepScroll) el.scrollTop = scroll;
+    loadDeviceGroups(d.device);
+    loadDeviceApps(d.device);
+  } catch (e) {
+    if (devState.activeId === id) el.innerHTML = emptyState('alert', "Couldn't load device", String(e));
+  }
+}
+
+function policyList(items, note, { onlyProblems = false } = {}) {
+  if (!items) return `<span class="hint">Not available${note ? ': ' + esc(note) : ''}</span>`;
+  if (!items.length) return '<span class="hint">No policies assigned</span>';
+  const bad = items.filter((p) => !['compliant', 'notApplicable', 'notAssigned', 'remediated', 'unknown'].includes(p.state));
+  const shown = onlyProblems ? bad : [...bad, ...items.filter((p) => !bad.includes(p))];
+  const okCount = items.length - bad.length;
+  return `${shown.length ? `<div class="policy-list">${shown.map((p) => {
+      const [c, l] = POLICY_STATE[p.state] || ['', p.state];
+      return `<div class="policy-row"><span class="chip ${c}">${esc(l)}</span><div style="min-width:0"><b>${esc(p.name || 'Unnamed policy')}</b>
+        ${p.settings.length ? `<ul class="setting-list">${p.settings.map((s) => `<li><b>${esc(friendlySetting(s.setting))}</b>${s.error ? ` · ${esc(s.error)}` : ''}${s.current != null && s.current !== '' ? ` <span class="hint">(currently ${esc(s.current)})</span>` : ''}</li>`).join('')}</ul>` : ''}
+      </div></div>`;
+    }).join('')}</div>` : ''}
+    ${onlyProblems && okCount ? `<div class="hint" style="margin-top:${shown.length ? 8 : 0}px">${okCount} ${okCount === 1 ? 'policy' : 'policies'} applied without problems.</div>` : ''}`;
+}
+/** "Windows10CompliancePolicy.BitLockerEnabled" -> "Bit locker enabled"; acronyms are kept. */
+function friendlySetting(s) {
+  const words = String(s || '').split('.').pop()
+    .replace(/BitLocker/g, 'Bitlocker').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2').split(' ').filter(Boolean);
+  return words.map((w, i) => (/^[A-Z0-9]{2,}$/.test(w) ? w : i === 0 ? w[0].toUpperCase() + w.slice(1) : w.toLowerCase())).join(' ').replace(/^Bitlocker|\bbitlocker/g, 'BitLocker').replace(/^Os\b|\bos\b/g, 'OS');
+}
+const ENROLMENT = {
+  windowsAzureADJoin: 'Entra join', windowsAutoEnrollment: 'Windows automatic enrolment', windowsCoManagement: 'Co-management', windowsBulkAzureDomainJoin: 'Provisioning package',
+  windowsAzureADJoinUsingDeviceAuth: 'Entra join (device auth)', windowsBulkUserless: 'Bulk, no user', userEnrollment: 'User enrolment', deviceEnrollmentManager: 'Device enrolment manager',
+  appleBulkWithUser: 'Apple automated (with user)', appleBulkWithoutUser: 'Apple automated (no user)', appleUserEnrollment: 'Apple User Enrolment',
+  appleUserEnrollmentWithServiceAccount: 'Apple User Enrolment', azureAdJoinUsingAzureVmExtension: 'Entra join (Azure VM)',
+  androidEnterpriseDedicatedDevice: 'Android dedicated', androidEnterpriseFullyManaged: 'Android fully managed', androidEnterpriseCorporateWorkProfile: 'Android corporate work profile',
+};
+const AGENT = {
+  mdm: 'Intune', eas: 'Exchange ActiveSync', easMdm: 'Intune + Exchange ActiveSync', configurationManagerClient: 'Configuration Manager',
+  configurationManagerClientMdm: 'Co-managed (Configuration Manager + Intune)', configurationManagerClientMdmEas: 'Co-managed + Exchange ActiveSync',
+  intuneClient: 'Intune PC agent', googleCloudDevicePolicyController: 'Google Cloud DPC', jamf: 'Jamf', microsoft365ManagedMdm: 'Microsoft 365 MDM',
+};
+const VOLUME = { operatingSystemVolume: 'Operating system drive', fixedDataVolume: 'Fixed data drive', removableDataVolume: 'Removable drive', 1: 'Operating system drive', 2: 'Fixed data drive', 3: 'Removable drive' };
+
+function renderDevice(x) {
+  const d = x.device;
+  const os = osOf(d);
+  const stale = daysSince(d.lastSyncDateTime);
+  const acts = devActionsFor(d);
+  const intune = `https://intune.microsoft.com/#view/Microsoft_Intune_Devices/DeviceSettingsMenuBlade/~/overview/mdmDeviceId/${encodeURIComponent(d.id)}`;
+  const chips = [
+    compChip(d.complianceState),
+    `<span class="chip">${esc(OWNER[d.managedDeviceOwnerType] || 'Unknown owner')}</span>`,
+    `<span class="chip">${esc(d.operatingSystem)} ${esc(d.osVersion || '')}</span>`,
+    d.isEncrypted === true ? `<span class="chip success">${icon('lock', 'sm')}Encrypted</span>` : d.isEncrypted === false ? '<span class="chip warn">Not encrypted</span>' : '',
+    d.jailBroken === 'True' ? '<span class="chip danger">Jailbroken / rooted</span>' : '',
+    d.autopilotEnrolled ? '<span class="chip info">Autopilot</span>' : '',
+  ].join('');
+  const storage = d.totalStorageSpaceInBytes ? `${fmtBytes(d.freeStorageSpaceInBytes)} free of ${fmtBytes(d.totalStorageSpaceInBytes)}` : '';
+  const lowDisk = d.totalStorageSpaceInBytes && d.freeStorageSpaceInBytes / d.totalStorageSpaceInBytes < 0.1;
+
+  $('#dev-detail').innerHTML = `
+  <div class="detail-top">
+    <div class="detail-head">
+      <div class="dev-ico lg ${os}">${icon(devIcon(d))}</div>
+      <div class="meta"><h2 class="selectable">${esc(d.deviceName)}</h2>
+        <div class="sub selectable">${esc([d.manufacturer, d.model].filter(Boolean).join(' '))}${d.serialNumber ? ' · ' + esc(d.serialNumber) : ''}</div>
+        <div class="chips">${chips}</div></div>
+      <div class="actions">
+        ${d.serialNumber ? `<button class="btn sm" data-copy="${esc(d.serialNumber)}" title="Copy serial number">${icon('copy', 'sm')}Serial</button>` : ''}
+        <button class="btn sm" data-open="${esc(intune)}" title="Open in the Intune admin center">${icon('external', 'sm')}Intune</button>
+      </div>
+    </div>
+    <div class="detail-actions">
+      ${acts.filter((a) => !a.menu && !a.kind).map((a) => `<button class="btn sm" data-dact="${a.id}">${icon(a.icon, 'sm')}${esc(a.label)}</button>`).join('')}
+      <div class="dropdown"><button class="btn sm" data-more title="More actions">${icon('more', 'sm')}More</button>
+        <div class="menu hidden">${acts.filter((a) => a.menu).map((a) => `<button data-dact="${a.id}" class="${a.danger ? 'danger' : ''}">${icon(a.icon, 'sm')}${esc(a.label)}</button>`).join('')}</div></div>
+      <span class="spacer"></span>
+      ${acts.filter((a) => a.kind).map((a) => `<button class="btn sm ${a.kind}" data-dact="${a.id}">${icon(a.icon, 'sm')}${esc(a.label)}</button>`).join('')}
+    </div>
+  </div>
+  <div class="detail-body">
+    ${stale !== null && stale >= 7 ? `<div class="alert warn" style="margin:14px 0 0">${icon('clock', 'sm')}<span>Last checked in ${stale} days ago. Remote actions wait until it next comes online.</span></div>` : ''}
+    ${d.complianceState === 'inGracePeriod' && d.complianceGracePeriodExpirationDateTime ? `<div class="alert warn" style="margin:14px 0 0">${icon('alert', 'sm')}<span>Becomes non-compliant on ${esc(fmtDate(d.complianceGracePeriodExpirationDateTime))} unless the issues below are fixed.</span></div>` : ''}
+    <div class="section"><h4>Overview</h4>${kvGrid([
+      ['Primary user', d.userId ? `<div class="person" data-user="${esc(d.userId)}">${avatar(d.userDisplayName, 'sm')}<div><b>${esc(d.userDisplayName)}</b><span>${esc(d.userPrincipalName)}</span></div></div>` : '<span class="hint">None</span>', true],
+      ['Last check-in', when(d.lastSyncDateTime), true], ['Enrolled', when(d.enrolledDateTime), true],
+      ['Ownership', OWNER[d.managedDeviceOwnerType] || d.managedDeviceOwnerType], ['Enrolment type', d.deviceEnrollmentType && d.deviceEnrollmentType !== 'unknown' ? ENROLMENT[d.deviceEnrollmentType] || friendlySetting(d.deviceEnrollmentType) : ''],
+      ['Managed by', AGENT[d.managementAgent] || friendlySetting(d.managementAgent)], ['Entra registration', friendlySetting(d.deviceRegistrationState)],
+      ['Storage', storage ? `${esc(storage)}${lowDisk ? ' <span class="chip warn">Low</span>' : ''}` : '', true],
+      ['Supervised', os === 'ios' ? (d.isSupervised ? 'Yes' : 'No') : ''], ['Security patch level', d.androidSecurityPatchLevel],
+      ['Phone number', d.phoneNumber], ['IMEI', d.imei], ['Wi-Fi MAC', d.wiFiMacAddress],
+      ['Email access', d.exchangeAccessState && d.exchangeAccessState !== 'none' ? friendlySetting(d.exchangeAccessState) : ''],
+      ['Intune device ID', `<span class="mono">${esc(d.id)}</span>`, true],
+      ['Entra device ID', d.azureADDeviceId && !/^0{8}-/.test(d.azureADDeviceId) ? `<span class="mono">${esc(d.azureADDeviceId)}</span>` : '', true],
+    ])}</div>
+    <div class="section"><h4>${icon('shield', 'sm')}Compliance <span class="count">${x.compliance?.length ?? 0}</span></h4>${policyList(x.compliance, x.complianceNote)}</div>
+    <div class="section"><h4>Configuration profiles <span class="count">${x.configuration?.length ?? 0}</span></h4>${policyList(x.configuration, x.configurationNote, { onlyProblems: true })}</div>
+    ${os === 'windows' ? `
+    <div class="section"><h4>${icon('lock', 'sm')}BitLocker recovery keys <span class="count">${x.bitlocker?.length ?? 0}</span></h4>
+      ${x.bitlocker ? (x.bitlocker.length ? `<div class="method-list">${x.bitlocker.map((k) => `<div class="method-row" data-key-row="${esc(k.id)}">
+          <div class="mi">${icon('key', 'sm')}</div>
+          <div class="txt"><b>${esc(VOLUME[k.volumeType] || friendlySetting(k.volumeType) || 'Drive')}</b><div>Key ID <span class="mono">${esc(k.id)}</span>${fmtDate(k.created) ? ` · backed up ${esc(fmtDate(k.created))}` : ''}</div>
+            <div class="secret hidden"></div></div>
+          <button class="btn sm" data-bitlocker="${esc(k.id)}">${icon('eye', 'sm')}Show key</button></div>`).join('')}</div>
+          <div class="hint" style="margin-top:8px">Viewing a key is recorded in the activity log.</div>`
+        : '<span class="hint">No recovery keys have been backed up to Entra for this device.</span>')
+      : `<span class="hint">Not available: ${esc(x.bitlockerNote || '')}</span>`}</div>
+    <div class="section"><h4>${icon('key', 'sm')}Local admin password (LAPS)</h4>
+      ${x.laps.available ? `<div class="method-row"><div class="mi">${icon('key', 'sm')}</div>
+          <div class="txt"><b>Password backed up${fmtDate(x.laps.lastBackup) ? ' ' + esc(fmtDate(x.laps.lastBackup)) : ''}</b><div>${fmtDate(x.laps.nextRotation) ? `Next rotation ${esc(fmtDate(x.laps.nextRotation))}` : 'Rotates on your LAPS policy schedule'}</div>
+            <div class="secret hidden" id="laps-secret"></div></div>
+          <button class="btn sm" data-laps>${icon('eye', 'sm')}Show password</button></div>
+          <div class="hint" style="margin-top:8px">Viewing the password is recorded in the activity log.</div>`
+        : `<span class="hint">No LAPS password is backed up for this device${x.laps.note ? ': ' + esc(x.laps.note) : '. Windows LAPS may not be configured for it.'}</span>`}</div>` : ''}
+    <div class="section" id="dev-groups"><h4>${icon('users', 'sm')}Groups</h4><div class="picker-msg"><span class="spinner sm"></span>Loading groups…</div></div>
+    <div class="section" id="dev-apps"><h4>${icon('sparkle', 'sm')}Apps</h4><div class="picker-msg"><span class="spinner sm"></span>Loading app status…</div></div>
+  </div>`;
+}
+
+async function loadDeviceGroups(d) {
+  const el = () => (devState.activeId === d.id ? $('#dev-groups') : null);
+  try {
+    const r = await invoke('device_groups', { aadDeviceId: d.azureADDeviceId || '' });
+    if (!el()) return;
+    devState.objectId = r.objectId;
+    el().innerHTML = `<h4>${icon('users', 'sm')}Groups <span class="count">${r.groups.length}</span><span class="spacer"></span>
+      <button class="btn sm ghost" data-gadd>${icon('plus', 'sm')}Add to group</button></h4>${groupRows(r.groups, r.objectId)}`;
+  } catch (e) {
+    devState.objectId = null;
+    if (el()) el().innerHTML = `<h4>${icon('users', 'sm')}Groups</h4><span class="hint">${esc(e)}</span>`;
+  }
+}
+
+const appStateChip = (s) => {
+  const t = String(s || '').toLowerCase();
+  const c = /fail|error/.test(t) ? 'danger' : /pend|progress|wait|download/.test(t) ? 'info' : /not installed|uninstalled|not applicable/.test(t) ? '' : /install/.test(t) ? 'success' : '';
+  return `<span class="chip ${c}">${esc(s || 'Unknown')}</span>`;
+};
+async function loadDeviceApps(d) {
+  const el = () => (devState.activeId === d.id ? $('#dev-apps') : null);
+  let r;
+  try { r = await invoke('device_apps', { deviceId: d.id, userId: d.userId || null }); } catch (e) {
+    if (el()) el().innerHTML = `<h4>${icon('sparkle', 'sm')}Apps</h4><span class="hint">${esc(e)}</span>`;
+    return;
+  }
+  if (!el()) return;
+  const managed = r.managed || [];
+  const failed = managed.filter((a) => /fail|error/i.test(a.state));
+  const order = (a) => (/fail|error/i.test(a.state) ? 0 : /pend|progress/i.test(a.state) ? 1 : 2);
+  el().innerHTML = `<h4>${icon('sparkle', 'sm')}Intune apps <span class="count">${managed.length}</span>
+      ${failed.length ? `<span class="chip danger">${failed.length} failed</span>` : ''}<span class="spacer"></span>
+      <button class="btn sm ghost" data-dapp="install">${icon('download', 'sm')}Install an app</button></h4>
+    ${r.managed === null ? `<span class="hint">Install status isn't available: ${esc(r.managedNote || '')}</span>`
+      : managed.length ? `<div class="table-wrap app-table"><table><thead><tr><th>App</th><th>Assignment</th><th>Status</th><th>Details</th></tr></thead><tbody>
+        ${[...managed].sort((a, b) => order(a) - order(b) || a.name.localeCompare(b.name)).map((a) => `<tr>
+          <td><b>${esc(a.name)}</b>${a.version ? `<div class="sub">${esc(a.version)}</div>` : ''}</td>
+          <td>${esc(a.intent || '—')}</td><td>${appStateChip(a.state)}</td>
+          <td class="msg">${esc(a.detail)}${a.error && a.error !== '0' && a.error !== '0x0' ? `<div class="sub mono">Error ${esc(a.error)}</div>` : ''}${fmtDate(a.updated) ? `<div class="sub">${esc(ago(a.updated))}</div>` : ''}</td></tr>`).join('')}
+        </tbody></table></div>
+        ${failed.length ? `<div class="hint" style="margin-top:8px">Failed installs retry on their own. <b>Sync</b> the device to make it check in now; if an app keeps failing, search the error code in the Intune admin center.</div>` : ''}`
+      : '<span class="hint">No Intune apps are targeted at this device or its user.</span>'}
+    <details class="installed"><summary>Installed software <span class="count">${r.installed ? r.installed.length : 0}</span></summary>
+      ${r.installed === null ? `<span class="hint">${esc(r.installedNote || 'Not available')}</span>`
+        : r.installed.length ? `<input type="text" class="mini-filter" placeholder="Filter software…" data-sw-filter style="margin:10px 0" />
+          <div class="sw-list">${r.installed.map((a) => `<div class="sw-row" data-sw="${esc((a.name + ' ' + a.publisher).toLowerCase())}"><span>${esc(a.name)}</span><span class="hint">${esc(a.version)}</span></div>`).join('')}</div>`
+        : '<span class="hint">The device hasn\'t reported any software yet. Windows and macOS report it every 24 hours.</span>'}
+    </details>`;
+}
+
+async function deviceAction(act) {
+  const x = devState.detail;
+  if (!x) return;
+  const d = x.device;
+  const a = DEV_ACTIONS.find((y) => y.id === act);
+  const name = `<b>${esc(d.deviceName)}</b>`;
+  let options = null;
+  try {
+    if (act === 'primaryUser') return primaryUserModal(d);
+    if (act === 'wipe') {
+      options = await wipeModal(d);
+      if (!options) return;
+    } else if (act === 'freshStart') {
+      const res = await openModal({
+        title: `Fresh Start ${d.deviceName}?`,
+        body: `<div class="stack"><span class="hint">Reinstalls Windows and removes apps the manufacturer added. The device stays enrolled in Intune.</span>
+          <label class="switch"><input type="checkbox" id="fs-keep" checked /><span class="track"></span>Keep the user's files</label></div>`,
+        actions: [{ label: 'Cancel', value: null }, { label: 'Fresh Start', kind: 'danger', value: (m) => ({ keepUserData: $('#fs-keep', m).checked }) }],
+      });
+      if (!res) return;
+      options = res;
+    } else if (act === 'retire') {
+      if (!(await confirmModal({
+        title: `Retire ${d.deviceName}?`,
+        body: `Removes company email, apps, data and settings from ${name} and stops managing it. ${d.managedDeviceOwnerType === 'personal' ? 'Their personal photos, apps and files stay.' : 'This is a company-owned device; consider <b>Wipe</b> if it is being returned.'}`,
+        confirm: 'Retire', danger: true,
+      }))) return;
+    } else if (act === 'delete') {
+      if (!(await confirmModal({
+        title: `Delete ${d.deviceName} from Intune?`,
+        body: `Removes the device record only; nothing happens on the device. If it's still enrolled it will reappear when it checks in. Use this to tidy up devices that are gone.`,
+        confirm: 'Delete record', danger: true,
+      }))) return;
+    } else if (a?.confirm) {
+      if (!(await confirmModal({ title: `${a.label}: ${d.deviceName}?`, body: esc(a.confirm), confirm: a.label, danger: act === 'reboot' }))) return;
+    }
+    const msg = await invoke('device_action', { id: d.id, action: act, options });
+    toast(msg, 'success');
+    if (act === 'delete') {
+      devState.activeId = null;
+      devState.detail = null;
+      devEmpty();
+      $(`#dev-results [data-dev="${CSS.escape(d.id)}"]`)?.remove();
+    }
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+async function wipeModal(d) {
+  const win = osOf(d) === 'windows';
+  return openModal({
+    title: `Wipe ${d.deviceName}?`,
+    body: `<div class="stack">
+      <div class="alert error" style="margin:0">${icon('alert', 'sm')}<div>Resets the device to factory settings${d.managedDeviceOwnerType === 'personal' ? '. <b>This is a personal device</b>; Retire removes only company data and is usually the right choice' : ''}. This can't be undone once the device receives it.</div></div>
+      <label class="switch"><input type="checkbox" id="wp-enrol" /><span class="track"></span>Keep enrolment state and user account${win ? '' : ' (Windows only)'}</label>
+      ${win ? '<label class="switch"><input type="checkbox" id="wp-user" /><span class="track"></span>Keep the user\'s files (Windows only)</label>' : ''}
+      <label class="field">Type the device name to confirm<input type="text" id="wp-name" placeholder="${esc(d.deviceName)}" spellcheck="false" autocomplete="off" /></label>
+    </div>`,
+    actions: [{ label: 'Cancel', value: null }, {
+      label: 'Wipe device', kind: 'danger',
+      value: (m) => {
+        if ($('#wp-name', m).value.trim().toLowerCase() !== String(d.deviceName).toLowerCase()) { toast('The device name doesn\'t match', 'error'); return undefined; }
+        return { keepEnrollmentData: $('#wp-enrol', m).checked, keepUserData: !!$('#wp-user', m)?.checked };
+      },
+    }],
+    onMount: (m) => setTimeout(() => $('#wp-name', m).focus(), 50),
+  });
+}
+
+async function primaryUserModal(d) {
+  let pick;
+  const res = await openModal({
+    title: `Primary user of ${d.deviceName}`,
+    body: `<div class="stack"><span class="hint">Currently ${d.userDisplayName ? `<b>${esc(d.userDisplayName)}</b> (${esc(d.userPrincipalName)})` : 'nobody'}. The primary user sees the device in Company Portal and is shown as its owner in Intune.</span>
+      <div id="pu-pick"></div></div>`,
+    actions: [{ label: 'Cancel', value: null }, { label: 'Change primary user', kind: 'primary', value: () => pick.get() || (toast('Choose a user', 'error'), undefined) }],
+    onMount: (m) => { pick = userPicker($('#pu-pick', m)); setTimeout(() => $('#pu-pick input', m)?.focus(), 50); },
+  });
+  if (!res) return;
+  try {
+    await invoke('set_primary_user', { id: d.id, userId: res.id });
+    toast(`Primary user set to ${res.displayName}`, 'success');
+    selectDevice(d.id, { keepScroll: true });
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+function showSecret(el, rows) {
+  el.innerHTML = rows.map(([label, value]) => `<div class="secret-row"><span class="hint">${esc(label)}</span><span class="mono selectable">${esc(value)}</span>
+    <button class="btn sm ghost icon" data-copy="${esc(value)}" title="Copy">${icon('copy', 'sm')}</button></div>`).join('');
+  el.classList.remove('hidden');
+}
+
+async function revealBitlocker(btn) {
+  const d = devState.detail.device;
+  btn.disabled = true;
+  try {
+    const key = await invoke('get_bitlocker_key', { deviceId: d.id, keyId: btn.dataset.bitlocker });
+    showSecret(btn.closest('.method-row').querySelector('.secret'), [['Recovery key', key]]);
+    btn.remove();
+  } catch (e) {
+    btn.disabled = false;
+    toast(String(e), 'error');
+  }
+}
+
+async function revealLaps(btn) {
+  const d = devState.detail.device;
+  btn.disabled = true;
+  try {
+    const c = await invoke('get_laps_password', { deviceId: d.id, aadDeviceId: d.azureADDeviceId });
+    showSecret($('#laps-secret'), [['Account', c.account], ['Password', c.password]]);
+    btn.remove();
+  } catch (e) {
+    btn.disabled = false;
+    toast(String(e), 'error');
+  }
+}
+
+/** Opens the Devices page on a specific device (from the user lookup). */
+function openDevice(id) {
+  showView('devices');
+  selectDevice(id);
+}
+
+async function loadUserDevices(u) {
+  const el = () => (lookup.activeId === u.id ? $('#devices-section') : null);
+  if (!el()) return;
+  try {
+    const list = await invoke('user_devices', { id: u.id });
+    if (!el()) return;
+    el().innerHTML = `<h4>${icon('laptop', 'sm')}Devices <span class="count">${list.length}</span></h4>
+      ${list.length ? `<div class="method-list">${list.map((d) => {
+        const stale = daysSince(d.lastSyncDateTime);
+        return `<div class="method-row clickable" data-device="${esc(d.id)}">
+          <div class="dev-ico ${osOf(d)}">${icon(devIcon(d), 'sm')}</div>
+          <div class="txt"><b>${esc(d.deviceName)}</b><div>${esc([d.manufacturer, d.model].filter(Boolean).join(' '))} · ${esc(d.operatingSystem)} ${esc(d.osVersion || '')} · ${esc(OWNER[d.managedDeviceOwnerType] || '')}${stale !== null ? ` · checked in ${esc(ago(d.lastSyncDateTime))}` : ''}</div></div>
+          ${compChip(d.complianceState)}</div>`;
+      }).join('')}</div>` : '<span class="hint">No Intune-managed devices</span>'}`;
+  } catch (e) {
+    if (el()) el().innerHTML = `<h4>${icon('laptop', 'sm')}Devices</h4><span class="hint">Couldn't load devices: ${esc(e)}</span>`;
+  }
+}
+
+function initDevices() {
+  devEmpty();
+  const q = $('#dev-q');
+  q.addEventListener('input', () => {
+    clearTimeout(devState.timer);
+    const v = q.value.trim();
+    if (v.length === 1) return;
+    devState.timer = setTimeout(() => runDeviceSearch(v), 400);
+  });
+  q.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { clearTimeout(devState.timer); runDeviceSearch(q.value.trim()); }
+  });
+  $('#dev-results').addEventListener('click', (e) => {
+    const r = e.target.closest('[data-dev]');
+    if (r) selectDevice(r.dataset.dev);
+  });
+  const detail = $('#dev-detail');
+  detail.addEventListener('click', (e) => {
+    const more = e.target.closest('[data-more]');
+    if (more) { e.stopPropagation(); more.nextElementSibling.classList.toggle('hidden'); return; }
+    const t = e.target.closest('[data-dact],[data-copy],[data-open],[data-user],[data-bitlocker],[data-laps]');
+    $$('.dropdown .menu', detail).forEach((m) => m.classList.add('hidden'));
+    if (!t) return;
+    if (t.dataset.dact) deviceAction(t.dataset.dact);
+    else if (t.dataset.copy) copy(t.dataset.copy);
+    else if (t.dataset.open) invoke('open_url', { url: t.dataset.open }).catch((err) => toast(String(err), 'error'));
+    else if (t.dataset.user) { showView('lookup'); selectUser(t.dataset.user); }
+    else if (t.dataset.bitlocker) revealBitlocker(t);
+    else if (t.hasAttribute('data-laps')) revealLaps(t);
+  });
+  document.addEventListener('click', () => $$('#dev-detail .dropdown .menu').forEach((m) => m.classList.add('hidden')));
+  detail.addEventListener('click', (e) => {
+    const d = devState.detail?.device;
+    if (!d) return;
+    const refresh = () => loadDeviceGroups(d);
+    const rm = e.target.closest('[data-gremove]');
+    if (rm) return removeFromGroup(rm.dataset.gremove, rm.dataset.gname, rm.dataset.member, d.deviceName, refresh);
+    if (e.target.closest('[data-gadd]')) {
+      if (!devState.objectId) return toast('This device isn\'t in Entra ID, so it can\'t be added to groups', 'error');
+      return addToGroupModal(devState.objectId, d.deviceName, refresh);
+    }
+    const g = e.target.closest('[data-group]');
+    if (g) return groupModal(g.dataset.group, refresh);
+    if (e.target.closest('[data-dapp=install]')) {
+      if (!devState.objectId) return toast('This device isn\'t in Entra ID, so apps can\'t be assigned to it', 'error');
+      return intuneInstallModal({ kind: 'device', id: devState.objectId, name: d.deviceName, refresh });
+    }
+  });
+  detail.addEventListener('input', (e) => {
+    if (!e.target.matches('[data-sw-filter]')) return;
+    const f = e.target.value.trim().toLowerCase();
+    $$('.sw-row', detail).forEach((r) => r.classList.toggle('hidden', f && !r.dataset.sw.includes(f)));
+  });
+  initAutopilot();
+}
+
+// ------------------------------------------------------------------ Autopilot
+const apState = { rows: [], loaded: false };
+const AP_STATE = { enrolled: ['success', 'Enrolled'], notContacted: ['', 'Not contacted'], failed: ['danger', 'Failed'], blocked: ['danger', 'Blocked'], pendingReset: ['info', 'Pending reset'], unknown: ['', 'Unknown'] };
+
+async function loadAutopilot() {
+  apState.loaded = true;
+  $('#ap-table').innerHTML = '<div class="empty"><div class="spinner"></div></div>';
+  try {
+    apState.rows = await invoke('list_autopilot');
+    drawAutopilot();
+  } catch (e) {
+    apState.rows = [];
+    $('#ap-table').innerHTML = emptyState('alert', "Couldn't load Autopilot devices", String(e));
+  }
+}
+
+function drawAutopilot() {
+  const f = $('#ap-filter').value.trim().toLowerCase();
+  const rows = apState.rows.filter((d) => !f || [d.serialNumber, d.model, d.manufacturer, d.groupTag, d.userPrincipalName, d.displayName, d.orderId].some((v) => String(v || '').toLowerCase().includes(f)));
+  $('#ap-count').textContent = apState.rows.length ? `${rows.length} of ${apState.rows.length}` : '';
+  if (!apState.rows.length) {
+    $('#ap-table').innerHTML = emptyState('zap', 'No Autopilot devices', 'Devices registered with Windows Autopilot appear here.');
+    return;
+  }
+  $('#ap-table').innerHTML = `<div class="table-wrap" style="max-height:calc(100vh - 230px)"><table><thead><tr>
+    <th>Serial number</th><th>Model</th><th>Group tag</th><th>Assigned user</th><th>State</th><th>Last contacted</th><th></th></tr></thead><tbody>
+    ${rows.slice(0, 1000).map((d) => {
+      const [c, l] = AP_STATE[d.enrollmentState] || ['', d.enrollmentState || 'Unknown'];
+      return `<tr>
+        <td class="mono">${esc(d.serialNumber)}${d.displayName ? `<div class="sub">${esc(d.displayName)}</div>` : ''}</td>
+        <td>${esc(d.model)}<div class="sub">${esc(d.manufacturer)}</div></td>
+        <td>${d.groupTag ? `<span class="chip accent">${esc(d.groupTag)}</span>` : '<span class="sub">—</span>'}</td>
+        <td>${esc(d.userPrincipalName) || '<span class="sub">—</span>'}</td>
+        <td><span class="chip ${c}">${esc(l)}</span></td>
+        <td>${fmtDate(d.lastContacted) ? `${esc(ago(d.lastContacted))}` : '<span class="sub">Never</span>'}</td>
+        <td style="white-space:nowrap;text-align:right">
+          ${d.managedDeviceId && !/^0{8}-/.test(d.managedDeviceId) ? `<button class="btn sm ghost icon" title="Open the Intune device" data-ap-open="${esc(d.managedDeviceId)}">${icon('laptop', 'sm')}</button>` : ''}
+          <button class="btn sm ghost icon" title="Edit group tag, user and name" data-ap-edit="${esc(d.id)}">${icon('edit', 'sm')}</button>
+          <button class="btn sm ghost icon" title="Remove from Autopilot" data-ap-del="${esc(d.id)}">${icon('trash', 'sm')}</button></td></tr>`;
+    }).join('')}</tbody></table></div>`;
+}
+
+async function editAutopilot(d) {
+  let pick;
+  const res = await openModal({
+    title: `Autopilot device ${d.serialNumber}`,
+    body: `<div class="stack">
+      <label class="field">Group tag <span class="opt">used by dynamic groups to pick a deployment profile</span><input type="text" id="ap-tag" value="${esc(d.groupTag)}" spellcheck="false" /></label>
+      <div class="field">Assigned user <span class="opt">pre-fills their name on the sign-in screen (user-driven mode)</span><div id="ap-user"></div></div>
+      <label class="field">Device name <span class="opt">optional; supports %SERIAL% and %RAND:x%</span><input type="text" id="ap-name" value="${esc(d.displayName)}" spellcheck="false" /></label>
+      <span class="hint">Changes reach the device next time it runs the out-of-box experience or syncs.</span>
+    </div>`,
+    actions: [{ label: 'Cancel', value: null }, { label: 'Save', kind: 'primary', value: (m) => ({ tag: $('#ap-tag', m).value, upn: pick.get()?.userPrincipalName || '', name: $('#ap-name', m).value }) }],
+    onMount: (m) => {
+      pick = userPicker($('#ap-user', m));
+      if (d.userPrincipalName) pick.set({ id: '', displayName: d.userPrincipalName, userPrincipalName: d.userPrincipalName });
+    },
+  });
+  if (!res) return;
+  try {
+    await invoke('update_autopilot', { id: d.id, groupTag: res.tag, userPrincipalName: res.upn, displayName: res.name });
+    toast('Autopilot device updated', 'success');
+    Object.assign(d, { groupTag: res.tag.trim(), userPrincipalName: res.upn, displayName: res.name.trim() });
+    drawAutopilot();
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+function initAutopilot() {
+  $('#dev-tabs').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-t]');
+    if (!b) return;
+    $$('#dev-tabs button').forEach((x) => x.classList.toggle('active', x === b));
+    const ap = b.dataset.t === 'autopilot';
+    $('#dev-managed').classList.toggle('hidden', ap);
+    $('#dev-autopilot').classList.toggle('hidden', !ap);
+    if (ap && !apState.loaded) loadAutopilot();
+  });
+  $('#ap-filter').addEventListener('input', drawAutopilot);
+  $('#ap-refresh').addEventListener('click', loadAutopilot);
+  $('#ap-table').addEventListener('click', async (e) => {
+    const ed = e.target.closest('[data-ap-edit]');
+    const del = e.target.closest('[data-ap-del]');
+    const op = e.target.closest('[data-ap-open]');
+    if (op) {
+      $('#dev-tabs [data-t=managed]').click();
+      return selectDevice(op.dataset.apOpen);
+    }
+    const id = ed?.dataset.apEdit || del?.dataset.apDel;
+    const d = id && apState.rows.find((x) => x.id === id);
+    if (!d) return;
+    if (ed) return editAutopilot(d);
+    if (!(await confirmModal({
+      title: `Remove ${d.serialNumber} from Autopilot?`,
+      body: 'The device will no longer get your Autopilot profile when it is reset. Do this for devices that are sold, scrapped or returned. If it\'s still enrolled, delete it from Intune first.',
+      confirm: 'Remove', danger: true,
+    }))) return;
+    try {
+      await invoke('delete_autopilot', { id: d.id, serial: d.serialNumber });
+      toast(`Removed ${d.serialNumber} from Autopilot`, 'success');
+      apState.rows = apState.rows.filter((x) => x !== d);
+      drawAutopilot();
+    } catch (err) {
+      toast(String(err), 'error');
+    }
+  });
+}
+
+// ------------------------------------------------------------------ overview
+const ov = { loaded: false, data: null };
+const SVC_STATUS = {
+  serviceOperational: ['success', 'Healthy'], investigating: ['warn', 'Investigating'], restoringService: ['warn', 'Restoring service'],
+  verifyingService: ['info', 'Verifying fix'], serviceRestored: ['success', 'Restored'], postIncidentReviewPublished: ['success', 'Review published'],
+  serviceDegradation: ['danger', 'Degraded'], serviceInterruption: ['danger', 'Interruption'], extendedRecovery: ['warn', 'Extended recovery'],
+  falsePositive: ['success', 'False positive'], investigationSuspended: ['', 'Investigation suspended'], resolved: ['success', 'Resolved'],
+  mitigated: ['info', 'Mitigated'], mitigatedExternal: ['info', 'Mitigated'], resolvedExternal: ['success', 'Resolved'], confirmed: ['warn', 'Confirmed'], reported: ['warn', 'Reported'],
+};
+const svcChip = (s) => { const [c, l] = SVC_STATUS[s] || ['', friendlySetting(s)]; return `<span class="chip ${c}"><span class="d"></span>${esc(l)}</span>`; };
+/** Message center and incident posts are HTML; show them as plain text. */
+function htmlToText(html) {
+  const doc = new DOMParser().parseFromString(String(html || '').replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|li|h\d)>/gi, '\n'), 'text/html');
+  return (doc.body.textContent || '').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+async function loadOverview() {
+  ov.loaded = true;
+  $('#ov-title').textContent = app.session?.tenantName ? `${app.session.tenantName}` : 'Overview';
+  const spin = '<div class="empty" style="padding:28px"><div class="spinner"></div></div>';
+  ['#ov-health', '#ov-licences', '#ov-roles', '#ov-inactive', '#ov-messages'].forEach((s) => ($(s).innerHTML = spin));
+  $('#ov-tiles').innerHTML = '';
+  const [h, t] = await Promise.allSettled([invoke('service_health'), invoke('tenant_overview')]);
+  renderHealth(h.status === 'fulfilled' ? h.value : null, h.reason);
+  renderTenant(t.status === 'fulfilled' ? t.value : null, t.reason);
+  renderMessages(h.status === 'fulfilled' ? h.value : null);
+}
+
+function renderHealth(h, err) {
+  const el = $('#ov-health');
+  if (!h) { el.innerHTML = `<div class="card card-pad" style="margin-bottom:18px">${emptyState('alert', "Couldn't load service health", String(err))}</div>`; return; }
+  const bad = h.services.filter((s) => s.status !== 'serviceOperational');
+  const incidents = h.issues.filter((i) => i.classification === 'incident');
+  const sorted = [...bad, ...h.services.filter((s) => s.status === 'serviceOperational')];
+  el.innerHTML = `<div class="card results" style="margin-bottom:18px">
+    <div class="results-head"><h3>Microsoft 365 service health</h3>
+      ${bad.length ? `<span class="chip danger"><span class="d"></span>${bad.length} service${bad.length > 1 ? 's' : ''} affected</span>` : '<span class="chip success"><span class="d"></span>All services healthy</span>'}
+      ${incidents.length ? `<span class="chip warn">${incidents.length} open incident${incidents.length > 1 ? 's' : ''}</span>` : ''}
+      <span class="spacer"></span><button class="btn sm ghost" data-open="https://admin.microsoft.com/#/servicehealth">${icon('external', 'sm')}Admin center</button></div>
+    <div class="svc-grid">${sorted.map((s) => `<div class="svc ${s.status === 'serviceOperational' ? '' : 'bad'}"><span>${esc(s.service)}</span>${svcChip(s.status)}</div>`).join('')}</div>
+    ${h.issues.length ? `<div class="issue-list">${h.issues.map((i) => `<div class="issue" data-issue="${esc(i.id)}">
+        <span class="chip ${i.classification === 'incident' ? 'danger' : 'info'}">${i.classification === 'incident' ? 'Incident' : 'Advisory'}</span>
+        <div class="txt"><b>${esc(i.title)}</b><div class="hint">${esc(i.service)}${i.feature ? ' · ' + esc(i.feature) : ''} · ${esc(i.id)} · updated ${esc(ago(i.updated))}</div></div>
+        ${svcChip(i.status)}</div>`).join('')}</div>`
+      : '<div class="si-note ok">' + icon('check', 'sm') + '<span>No open incidents or advisories.</span></div>'}
+  </div>`;
+}
+
+async function issueModal(id) {
+  try {
+    const i = await invoke('service_issue', { id });
+    await openModal({
+      title: i.title,
+      wide: true,
+      body: `<div class="stack">
+        <div class="chip-row"><span class="chip ${i.classification === 'incident' ? 'danger' : 'info'}">${i.classification === 'incident' ? 'Incident' : 'Advisory'}</span>${svcChip(i.status)}<span class="chip">${esc(i.service)}</span><span class="chip mono">${esc(i.id)}</span></div>
+        ${i.impact ? `<p style="margin:0">${esc(i.impact)}</p>` : ''}
+        <div class="hint">Started ${esc(fmtDate(i.start))}${i.end ? ` · ended ${esc(fmtDate(i.end))}` : ''}</div>
+        <div class="posts">${i.posts.map((p) => `<div class="post"><div class="hint">${esc(fmtDate(p.time))}</div><div class="post-body">${esc(htmlToText(p.content))}</div></div>`).join('')}</div>
+      </div>`,
+      actions: [{ label: 'Copy for client', value: () => { copy(`${i.title} (${i.id})\nService: ${i.service}\nStatus: ${SVC_STATUS[i.status]?.[1] || i.status}\n\n${i.impact}\n\nLatest update:\n${htmlToText(i.posts[0]?.content)}`); return undefined; } }, { label: 'Close', kind: 'primary', value: null }],
+    });
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+function renderTenant(t, err) {
+  if (!t) {
+    ['#ov-licences', '#ov-roles', '#ov-inactive'].forEach((s) => ($(s).innerHTML = ''));
+    $('#ov-licences').innerHTML = emptyState('alert', "Couldn't load the tenant overview", String(err));
+    return;
+  }
+  ov.data = t;
+  const unused = t.licences.reduce((n, l) => n + l.unused, 0);
+  const licensedInactive = t.inactive.filter((u) => u.licences && u.enabled !== false).length;
+  const ga = t.roles.find((r) => r.name === 'Global Administrator');
+  const gaCount = ga ? ga.members.length : 0;
+  const sc = t.secureScore;
+  const pct = sc && sc.max ? Math.round((sc.current / sc.max) * 100) : null;
+  const avgPct = sc && sc.max && sc.average != null ? Math.round((sc.average / sc.max) * 100) : null;
+  const tile = (label, value, sub, cls = '') => `<div class="card tile ${cls}"><span class="hint">${label}</span><b>${value}</b><span class="hint">${sub}</span></div>`;
+  $('#ov-tiles').innerHTML = [
+    tile('Users', t.users ?? '—', t.guests != null ? `${t.guests} guest${t.guests === 1 ? '' : 's'}` : ''),
+    tile('Secure Score', pct != null ? `${pct}%` : '—', sc ? `${Math.round(sc.current)} of ${Math.round(sc.max)}${avgPct != null ? ` · average ${avgPct}%` : ''}` : esc(t.secureScoreNote ? 'Not available' : ''), pct != null && pct < 40 ? 'warn' : ''),
+    tile('Unused licences', unused, unused ? 'Seats paid for but not assigned' : 'Every seat is in use', unused ? 'warn' : ''),
+    tile('Inactive 90+ days', t.inactive.length, licensedInactive ? `${licensedInactive} still licensed` : 'None still licensed', licensedInactive ? 'warn' : ''),
+    tile('Global admins', gaCount, gaCount > 4 ? 'Microsoft recommends fewer than 5' : gaCount < 2 ? 'Have at least 2 (break-glass)' : 'Within recommended range', gaCount > 4 || gaCount < 2 ? 'warn' : ''),
+  ].join('');
+
+  $('#ov-licences').innerHTML = `<div class="results-head"><h3>Licences</h3><span class="spacer"></span><button class="btn sm ghost" data-goto="licenses">Manage</button></div>
+    ${t.licences.length ? `<div class="lic-list">${[...t.licences].sort((a, b) => b.unused - a.unused).map((l) => {
+      const pctUsed = l.enabled ? Math.min(100, (l.consumed / l.enabled) * 100) : 100;
+      return `<div class="lic-row"><div class="txt"><b>${esc(skuName(l.skuPartNumber))}</b><div class="hint">${l.consumed} of ${l.enabled} assigned${l.status && l.status !== 'Enabled' ? ` · <span class="chip warn">${esc(l.status)}</span>` : ''}</div>
+        <span class="mini-bar"><i style="width:${pctUsed}%"></i></span></div>
+        ${l.unused ? `<span class="chip warn">${l.unused} unused</span>` : '<span class="chip success">Fully used</span>'}</div>`;
+    }).join('')}</div>` : `<div class="card-pad hint">${esc(t.licencesNote || 'No licences')}</div>`}`;
+
+  $('#ov-roles').innerHTML = `<div class="results-head"><h3>Admin roles</h3><span class="hint">Active assignments; PIM-eligible admins aren't shown</span></div>
+    ${t.roles.length ? `<div class="lic-list">${t.roles.map((r) => `<div class="role-row"><b>${esc(r.name)} <span class="count">${r.members.length}</span></b>
+      <div class="chip-row">${r.members.map((m) => `<span class="chip ${m.userPrincipalName ? 'clickable' : ''}" ${m.userPrincipalName ? `data-user="${esc(m.id)}"` : ''}>${esc(m.displayName)}</span>`).join('')}</div></div>`).join('')}</div>`
+      : `<div class="card-pad hint">${esc(t.rolesNote || 'No admin roles assigned')}</div>`}`;
+
+  $('#ov-inactive').innerHTML = `<div class="results-head"><h3>Accounts inactive for 90+ days</h3>
+      <span class="hint">Candidates to block, offboard or unlicense. Accounts that have never signed in aren't included.</span></div>
+    ${t.inactiveNote ? `<div class="card-pad hint">Not available: ${esc(t.inactiveNote)} (needs Entra ID P1)</div>`
+      : t.inactive.length ? `<div class="table-wrap" style="max-height:420px"><table><thead><tr><th>User</th><th>Last sign-in</th><th>Status</th><th>Licences</th></tr></thead><tbody>
+        ${t.inactive.map((u) => `<tr class="clickable" data-user="${esc(u.id)}"><td>${esc(u.displayName)}<div class="sub">${esc(u.userPrincipalName)}</div></td>
+          <td>${esc(fmtDate(u.lastSignIn))}<div class="sub">${esc(ago(u.lastSignIn))}</div></td>
+          <td>${u.enabled === false ? '<span class="chip danger">Blocked</span>' : '<span class="chip">Enabled</span>'}${u.guest ? ' <span class="chip accent">Guest</span>' : ''}</td>
+          <td>${u.licences ? `<span class="chip ${u.enabled !== false ? 'warn' : ''}">${u.licences}</span>` : '<span class="sub">None</span>'}</td></tr>`).join('')}
+        </tbody></table></div>` : '<div class="si-note ok">' + icon('check', 'sm') + '<span>Everyone has signed in within the last 90 days.</span></div>'}`;
+}
+
+function renderMessages(h) {
+  const el = $('#ov-messages');
+  if (!h) { el.innerHTML = ''; return; }
+  el.innerHTML = `<div class="results-head"><h3>Message center</h3><span class="hint">Upcoming changes from Microsoft</span></div>
+    ${h.messagesNote ? `<div class="card-pad hint">Not available: ${esc(h.messagesNote)}</div>`
+      : h.messages.length ? `<div class="msg-list">${h.messages.map((m) => `<details class="msg-item"><summary>
+          <div class="txt"><b>${esc(m.title)}</b><div class="hint">${esc(m.id)} · ${esc((m.services || []).join(', '))} · ${esc(ago(m.updated))}</div></div>
+          ${m.major ? '<span class="chip warn">Major change</span>' : ''}${m.actionBy ? `<span class="chip danger">Act by ${esc(new Date(m.actionBy).toLocaleDateString())}</span>` : ''}
+          <span class="chip">${esc(friendlySetting(m.category))}</span></summary>
+          <div class="post-body">${esc(htmlToText(m.body))}</div></details>`).join('')}</div>`
+      : '<div class="card-pad hint">No recent messages.</div>'}`;
+}
+
+// Users report (access reviews). key: field in the report row; header: CSV column name.
+const REPORT_COLUMNS = [
+  { key: 'userPrincipalName', header: 'UserPrincipalName', label: 'Username (UPN)', on: true },
+  { key: 'lastSignIn', header: 'LastSignInDate', label: 'Last sign-in (interactive)', on: true, date: true },
+  { key: 'mailboxType', header: 'MailboxType', label: 'Mailbox type (UserMailbox, SharedMailbox…)', on: true, exchange: true },
+  { key: 'displayName', header: 'DisplayName', label: 'Display name' },
+  { key: 'enabled', header: 'Enabled', label: 'Sign-in enabled' },
+  { key: 'userType', header: 'AccountType', label: 'Member or guest' },
+  { key: 'licensed', header: 'Licensed', label: 'Has a licence' },
+  { key: 'created', header: 'WhenCreated', label: 'Created', date: true },
+  { key: 'lastAnySignIn', header: 'LastActivityDate', label: 'Last sign-in incl. background apps', date: true },
+  { key: 'synced', header: 'SyncedFromAD', label: 'Synced from Active Directory' },
+  { key: 'samAccountName', header: 'SamAccountName', label: 'AD username (synced accounts)' },
+];
+/** "2026-11-20 14:05" in local time; blank when there's no date. */
+function reportDate(v) {
+  const d = new Date(v);
+  if (!v || isNaN(d) || d.getFullYear() < 1990) return '';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+async function exportUsersModal() {
+  await openModal({
+    title: 'Export users report',
+    body: `<div class="stack">
+      <span class="hint">Every account in <b>${esc(app.session?.tenantName || 'this tenant')}</b> as a CSV, for access reviews. Only names, dates and status are included.</span>
+      <div class="checklist report-cols">${REPORT_COLUMNS.map((c, i) => `<label class="check-row compact">
+        <span class="switch"><input type="checkbox" data-col="${i}" ${c.on ? 'checked' : ''} /><span class="track"></span></span>
+        <span class="txt"><b>${esc(c.header)}</b><span>${esc(c.label)}${c.exchange ? ' · needs an Exchange admin role' : ''}</span></span></label>`).join('')}</div>
+      <label class="switch"><input type="checkbox" id="ur-guests" checked /><span class="track"></span>Include guest accounts</label>
+      <span class="hint">Dates are in your local time. Last sign-in needs Entra ID P1 or P2 and is blank for accounts that have never signed in. Large tenants can take a minute.</span>
+      <div id="ur-status"></div>
+    </div>`,
+    actions: [
+      { label: 'Cancel', value: null },
+      {
+        label: 'Export CSV', kind: 'primary',
+        value: (m) => {
+          const cols = $$('[data-col]', m).filter((c) => c.checked).map((c) => REPORT_COLUMNS[+c.dataset.col]);
+          if (!cols.length) { toast('Choose at least one column', 'error'); return undefined; }
+          runUsersReport(m, cols, $('#ur-guests', m).checked);
+          return undefined;
+        },
+      },
+    ],
+  });
+}
+
+async function runUsersReport(m, cols, guests) {
+  const status = $('#ur-status', m);
+  const btn = $('.btn.primary', m);
+  btn.disabled = true;
+  status.innerHTML = `<div class="picker-msg"><span class="spinner sm"></span>${cols.some((c) => c.exchange) ? 'Reading accounts and mailboxes (Exchange Online may ask you to sign in)…' : 'Reading accounts…'}</div>`;
+  try {
+    const r = await invoke('users_report', { includeMailboxes: cols.some((c) => c.exchange) });
+    const rows = r.rows.filter((u) => guests || u.userType !== 'Guest');
+    const notes = [r.signInNote, r.mailboxNote].filter(Boolean);
+    const value = (c, u) => {
+      const v = u[c.key];
+      if (c.date) return reportDate(v);
+      if (typeof v === 'boolean') return v ? 'True' : 'False';
+      return v ?? '';
+    };
+    const tenant = slug(app.session?.tenantName || 'tenant');
+    const saved = await saveCsv(`${tenant}-m365-users-${stamp()}.csv`, cols.map((c) => c.header), rows.map((u) => cols.map((c) => csvCell(value(c, u)))));
+    const counts = cols.some((c) => c.exchange) && !r.mailboxNote
+      ? ` · ${rows.filter((u) => u.mailboxType === 'UserMailbox').length} user mailboxes, ${rows.filter((u) => u.mailboxType === 'SharedMailbox').length} shared`
+      : '';
+    status.innerHTML = `${notes.map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${rows.length} accounts${counts}. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+  } catch (e) {
+    status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function initOverview() {
+  $('#ov-refresh').addEventListener('click', loadOverview);
+  $('#ov-export-users').addEventListener('click', exportUsersModal);
+  $('#view-overview').addEventListener('click', (e) => {
+    const t = e.target.closest('[data-issue],[data-user],[data-open],[data-goto]');
+    if (!t) return;
+    if (t.dataset.issue) issueModal(t.dataset.issue);
+    else if (t.dataset.user) { showView('lookup'); selectUser(t.dataset.user); }
+    else if (t.dataset.open) invoke('open_url', { url: t.dataset.open }).catch((err) => toast(String(err), 'error'));
+    else if (t.dataset.goto) showView(t.dataset.goto);
+  });
+}
+
+// ------------------------------------------------------------------ recycle bin
+const rb = { data: null, kind: 'user', loaded: false };
+async function loadRecycle() {
+  rb.loaded = true;
+  $('#rb-table').innerHTML = '<div class="empty"><div class="spinner"></div></div>';
+  try {
+    rb.data = await invoke('list_deleted');
+    drawRecycle();
+  } catch (e) {
+    rb.data = null;
+    $('#rb-table').innerHTML = emptyState('alert', "Couldn't load the recycle bin", String(e));
+  }
+}
+function drawRecycle() {
+  if (!rb.data) return;
+  const f = $('#rb-filter').value.trim().toLowerCase();
+  const all = rb.kind === 'user' ? rb.data.users : rb.data.groups;
+  const rows = all.filter((x) => !f || [x.displayName, x.detail, x.extra].some((v) => String(v || '').toLowerCase().includes(f)))
+    .sort((a, b) => String(b.deleted).localeCompare(String(a.deleted)));
+  $$('#rb-kind button').forEach((b) => { b.textContent = `${b.dataset.k === 'user' ? 'Users' : 'Groups'} (${(b.dataset.k === 'user' ? rb.data.users : rb.data.groups).length})`; });
+  if (!all.length) {
+    $('#rb-table').innerHTML = emptyState('trash', rb.kind === 'user' ? 'No deleted users' : 'No deleted groups', 'Anything deleted in the last 30 days shows up here.');
+    return;
+  }
+  $('#rb-table').innerHTML = `<div class="table-wrap" style="max-height:calc(100vh - 240px)"><table><thead><tr>
+    <th>Name</th><th>${rb.kind === 'user' ? 'Job title' : 'Type'}</th><th>Deleted</th><th>Restorable for</th><th></th></tr></thead><tbody>
+    ${rows.map((x) => {
+      const left = 30 - (daysSince(x.deleted) ?? 0);
+      return `<tr><td><b>${esc(x.displayName)}</b><div class="sub">${esc(x.detail)}</div></td><td>${esc(x.extra) || '<span class="sub">—</span>'}</td>
+        <td>${esc(fmtDate(x.deleted))}<div class="sub">${esc(ago(x.deleted))}</div></td>
+        <td><span class="chip ${left <= 5 ? 'warn' : ''}">${Math.max(0, left)} day${left === 1 ? '' : 's'}</span></td>
+        <td style="white-space:nowrap;text-align:right"><button class="btn sm primary" data-rb-restore="${esc(x.id)}">${icon('refresh', 'sm')}Restore</button>
+          <button class="btn sm ghost icon" title="Delete permanently" data-rb-purge="${esc(x.id)}">${icon('trash', 'sm')}</button></td></tr>`;
+    }).join('')}</tbody></table></div>
+    ${!rows.length ? '<div class="hint" style="padding:16px">Nothing matches the filter.</div>' : ''}`;
+}
+function initRecycle() {
+  $('#rb-refresh').addEventListener('click', loadRecycle);
+  $('#rb-filter').addEventListener('input', drawRecycle);
+  $('#rb-kind').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-k]');
+    if (!b) return;
+    rb.kind = b.dataset.k;
+    $$('#rb-kind button').forEach((x) => x.classList.toggle('active', x === b));
+    drawRecycle();
+  });
+  $('#rb-table').addEventListener('click', async (e) => {
+    const r = e.target.closest('[data-rb-restore]');
+    const p = e.target.closest('[data-rb-purge]');
+    const id = r?.dataset.rbRestore || p?.dataset.rbPurge;
+    if (!id) return;
+    const x = [...rb.data.users, ...rb.data.groups].find((y) => y.id === id);
+    const label = `${x.displayName}${x.detail ? ` (${x.detail})` : ''}`;
+    try {
+      if (r) {
+        if (!(await confirmModal({ title: `Restore ${x.displayName}?`, body: x.kind === 'user' ? 'Brings back the account with its licences, group memberships, mailbox and OneDrive. Sign-in is restored as it was before deletion.' : 'Brings back the group with its members, mailbox, files and Team.', confirm: 'Restore' }))) return;
+        r.disabled = true;
+        toast(await invoke('restore_deleted', { id, label }), 'success');
+      } else {
+        if (!(await confirmModal({ title: `Permanently delete ${x.displayName}?`, body: 'This can\'t be undone. The account or group and its data are gone for good, and the name and address become free to reuse.', confirm: 'Delete permanently', danger: true }))) return;
+        await invoke('purge_deleted', { id, label });
+        toast(`Permanently deleted ${x.displayName}`, 'success');
+      }
+      rb.data.users = rb.data.users.filter((y) => y.id !== id);
+      rb.data.groups = rb.data.groups.filter((y) => y.id !== id);
+      drawRecycle();
+    } catch (err) {
+      if (r) r.disabled = false;
+      toast(String(err), 'error');
+    }
+  });
+}
+
+// ------------------------------------------------------------------ mailbox manager (Exchange)
+const gb = (b) => (b == null ? '' : b >= 1073741824 ? `${(b / 1073741824).toFixed(1).replace(/\.0$/, '')} GB` : fmtBytes(b));
+const exoWait = (text = 'Connecting to Exchange Online…') => `<div class="picker-msg" style="padding:24px 4px"><span class="spinner sm"></span>${esc(text)}</div>`;
+const CAL_LEVELS = [
+  ['AvailabilityOnly', 'Free/busy only'], ['LimitedDetails', 'Free/busy, subject and location'], ['Reviewer', 'Can view all details'],
+  ['Author', 'Can view and create; edit own'], ['Editor', 'Can view, create and edit everything'], ['Owner', 'Full control'], ['None', 'No access'],
+];
+
+/** Mailbox size/archive, permissions and forwarding/rules in one dialog. identity = UPN or primary SMTP address. */
+async function mailboxModal(identity, title, tab = 'storage') {
+  const cache = {};
+  const load = (k, fn) => (cache[k] ||= fn().catch((e) => { delete cache[k]; throw e; }));
+  const mbx = () => load('mbx', () => invoke('get_mailbox', { identity }));
+  const perms = () => load('perms', () => invoke('mailbox_permissions', { identity }));
+  const rules = () => load('rules', () => invoke('inbox_rules', { identity }));
+  let m, current = tab;
+
+  async function show(t) {
+    current = t;
+    $$('#mbx-tabs button', m).forEach((b) => b.classList.toggle('active', b.dataset.mt === t));
+    const el = $('#mbx-body', m);
+    el.innerHTML = exoWait();
+    try {
+      el.innerHTML = t === 'storage' ? storageTab(await mbx()) : t === 'permissions' ? permsTab(await perms()) : rulesTab(await mbx(), await rules());
+    } catch (e) {
+      el.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+    }
+  }
+  const refresh = (...keys) => { keys.forEach((k) => delete cache[k]); return show(current); };
+
+  function storageTab(x) {
+    const used = x.size?.bytes, limit = x.quotas.prohibitSendReceive.bytes;
+    const pct = used != null && limit ? Math.min(100, Math.round((used / limit) * 100)) : null;
+    const lvl = pct >= 95 ? 'bad' : pct >= 85 ? 'warn' : '';
+    const a = x.archive;
+    const apct = a.size?.bytes != null && a.quota.bytes ? Math.min(100, Math.round((a.size.bytes / a.quota.bytes) * 100)) : null;
+    return `<div class="stack">
+      <div class="usage ${lvl}"><div class="usage-top"><b>${used != null ? esc(gb(used)) : 'Unknown'}</b><span class="hint">of ${limit ? esc(gb(limit)) : 'unlimited'}${pct != null ? ` · ${pct}% full` : ''}${x.size?.items != null ? ` · ${Number(x.size.items).toLocaleString()} items` : ''}</span></div>
+        <div class="usage-bar"><i style="width:${pct ?? 0}%"></i></div></div>
+      ${pct >= 85 ? `<div class="alert warn" style="margin:0">${icon('alert', 'sm')}<div><b>This mailbox is nearly full.</b> At 100% it stops sending and receiving.
+        ${a.enabled ? 'The archive is on: <b>Apply retention now</b> moves older mail into it (how old depends on the retention policy).' : 'Turn on the <b>archive</b>, then <b>Apply retention now</b> to move older mail out of the mailbox.'}
+        Emptying Deleted Items also helps${x.size?.deleted ? ` (recoverable items use ${esc(gb(x.size.deleted))})` : ''}.</div></div>` : ''}
+      ${kvGrid([
+        ['Type', friendlySetting(x.type)], ['Primary address', x.primarySmtp], ['Aliases', x.aliases.join(', ')],
+        ['Last signed in', x.size?.lastLogon ? when(x.size.lastLogon) : '', true],
+        ['Warning at', x.quotas.warning.bytes ? gb(x.quotas.warning.bytes) : x.quotas.warning.raw],
+        ['Stops sending at', x.quotas.prohibitSend.bytes ? gb(x.quotas.prohibitSend.bytes) : x.quotas.prohibitSend.raw],
+        ['Retention policy', x.retentionPolicy], ['Litigation hold', x.litigationHold === true ? 'On' : x.litigationHold === false ? 'Off' : ''],
+        ['Hidden from address list', x.hidden === true ? 'Yes' : ''],
+      ])}
+      <div class="arch-card">
+        <div class="txt"><b>${icon('inbox', 'sm')}Online archive</b>
+          <div class="hint">${a.enabled ? `On${a.autoExpanding ? ', auto-expanding' : ''} · ${a.size?.bytes != null ? `${esc(gb(a.size.bytes))} used` : 'size unknown'}${a.quota.bytes ? ` of ${esc(gb(a.quota.bytes))}${apct != null ? ` (${apct}%)` : ''}` : ''}` : 'Off. The archive gives extra space (usually 50 GB to 1.5 TB depending on licence) that Outlook shows as "Online Archive".'}</div></div>
+        <div class="acts">
+          ${!a.enabled ? `<button class="btn sm primary" data-st="enableArchive">${icon('plus', 'sm')}Turn on archive</button>` : ''}
+          ${a.enabled && !a.autoExpanding ? `<button class="btn sm" data-st="autoExpand">${icon('zap', 'sm')}Auto-expanding</button>` : ''}
+          ${a.enabled ? `<button class="btn sm" data-st="processNow">${icon('refresh', 'sm')}Apply retention now</button>` : ''}
+          <button class="btn sm" data-st="setQuota">${icon('edit', 'sm')}Change quota</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  const permList = (kind, label, items, hint) => `<div class="perm-block"><div class="perm-head"><b>${label}</b> <span class="count">${items.length}</span>
+      <span class="hint">${hint}</span><span class="spacer"></span><button class="btn sm ghost" data-padd="${kind}">${icon('plus', 'sm')}Add</button></div>
+    ${items.length ? `<div class="chip-row">${items.map((p) => `<span class="chip perm">${esc(p.user)}<button title="Remove" data-prm="${kind}" data-user="${esc(p.user)}">${icon('x', 'sm')}</button></span>`).join('')}</div>` : '<span class="hint">Nobody</span>'}
+    <div class="padd-slot" data-slot="${kind}"></div></div>`;
+
+  function permsTab(p) {
+    return `<div class="stack">
+      ${permList('fullAccess', 'Full Access', p.fullAccess, 'open the mailbox and read everything')}
+      ${permList('sendAs', 'Send As', p.sendAs, 'send mail that looks like it came from this mailbox')}
+      ${permList('sendOnBehalf', 'Send on Behalf', p.sendOnBehalf, 'send mail shown as "X on behalf of Y"')}
+      <div class="perm-block"><div class="perm-head"><b>${icon('clock', 'sm')}Calendar</b> <span class="count">${p.calendar.length}</span>
+        <span class="hint">${esc(p.calendarFolder.split(':\\').pop())}</span><span class="spacer"></span><button class="btn sm ghost" data-padd="calendar">${icon('plus', 'sm')}Share calendar</button></div>
+        ${p.calendarNote ? `<span class="hint">Couldn't read calendar permissions: ${esc(p.calendarNote)}</span>` : `<div class="cal-list">${p.calendar.map((c) => {
+          const special = /^(default|anonymous)$/i.test(c.user);
+          const rights = c.rights.split(', ')[0];
+          return `<div class="cal-row"><div class="txt"><b>${esc(special ? (c.user.toLowerCase() === 'default' ? 'Everyone in the organisation' : 'Anonymous (external)') : c.user)}</b>${c.flags ? `<span class="chip info">${esc(c.flags)}</span>` : ''}</div>
+            <select data-cal-user="${esc(c.user)}">${CAL_LEVELS.map(([v, l]) => `<option value="${v}" ${v === rights ? 'selected' : ''}>${l}</option>`).join('')}${CAL_LEVELS.some(([v]) => v === rights) ? '' : `<option selected value="${esc(rights)}">${esc(rights)}</option>`}</select>
+            ${special ? '<span style="width:30px"></span>' : `<button class="btn sm ghost icon" title="Remove" data-cal-rm="${esc(c.user)}">${icon('x', 'sm')}</button>`}</div>`;
+        }).join('')}</div>`}
+        <div class="padd-slot" data-slot="calendar"></div></div>
+      <span class="hint">Outlook can take up to an hour to show a newly shared mailbox. Full Access mailboxes appear in Outlook automatically when "Add to their Outlook" is ticked.</span>
+    </div>`;
+  }
+
+  function rulesTab(x, list) {
+    const f = x.forwarding;
+    const fwd = f.smtp || f.address;
+    const sus = list.filter((r) => r.suspicious).length;
+    const fdom = String(f.smtp || '').split('@')[1]?.toLowerCase();
+    const outside = fdom && app.domains.length && !app.domains.some((d) => d.toLowerCase() === fdom);
+    return `<div class="stack">
+      <div class="arch-card ${fwd ? 'warnish' : ''}"><div class="txt"><b>${icon('arrow', 'sm')}Mailbox forwarding${outside ? '<span class="chip danger">Outside your organisation</span>' : ''}</b>
+        <div class="hint">${fwd ? `All mail is forwarded to <b>${esc(fwd)}</b>${f.keepCopy ? ', and a copy is kept in the mailbox' : '. <b>No copy is kept in the mailbox.</b>'}` : 'Off'}</div></div>
+        <div class="acts">${fwd ? `<button class="btn sm danger-soft" data-fwd="off">${icon('x', 'sm')}Turn off</button>` : ''}<button class="btn sm" data-fwd="set">${icon('edit', 'sm')}${fwd ? 'Change' : 'Set up forwarding'}</button></div></div>
+      <div class="perm-head"><b>Inbox rules</b> <span class="count">${list.length}</span>
+        ${sus ? `<span class="chip danger">${sus} suspicious</span>` : list.length ? '<span class="chip success">Nothing suspicious</span>' : ''}</div>
+      ${list.length ? `<div class="rule-list">${[...list].sort((a, b) => (b.suspicious - a.suspicious) || (a.priority - b.priority)).map((r) => `<div class="rule ${r.suspicious ? 'bad' : r.flags.length ? 'warnish' : ''}">
+          <div class="rule-head"><b>${esc(r.name || '(no name)')}</b>${r.enabled ? '<span class="chip success">On</span>' : '<span class="chip">Off</span>'}
+            ${r.flags.map((fl) => `<span class="chip ${r.suspicious ? 'danger' : 'warn'}">${esc(fl)}</span>`).join('')}<span class="spacer"></span>
+            <button class="btn sm ghost" data-rule="${r.enabled ? 'disable' : 'enable'}" data-rid="${esc(r.id)}" data-rname="${esc(r.name)}">${r.enabled ? 'Turn off' : 'Turn on'}</button>
+            <button class="btn sm ghost icon" title="Delete rule" data-rule="remove" data-rid="${esc(r.id)}" data-rname="${esc(r.name)}">${icon('trash', 'sm')}</button></div>
+          ${r.description ? `<div class="rule-desc">${esc(r.description.trim())}</div>` : ''}</div>`).join('')}</div>`
+        : '<span class="hint">No inbox rules.</span>'}
+      ${sus ? `<div class="alert warn" style="margin:0">${icon('shield', 'sm')}<div>Rules that forward mail outside, delete it, or hide it are a common sign of a <b>compromised account</b>. If the user didn't create them: delete the rule, reset their password, revoke their sessions and check their sign-in logs.</div></div>` : ''}
+    </div>`;
+  }
+
+  // --- actions
+  async function storageAction(act) {
+    if (act === 'setQuota') {
+      const cur = cache.mbx ? (await mbx()).quotas.prohibitSendReceive.bytes : null;
+      const val = await openModal({
+        title: 'Mailbox quota',
+        body: `<div class="stack"><label class="field">Mailbox size limit (GB)<input type="number" id="q-gb" min="1" max="100" step="1" value="${cur ? Math.round(cur / 1073741824) : 50}" /></label>
+          <span class="hint">Warnings start at 98% and sending stops at 99%. Most licences allow up to 50 GB (100 GB for E3/E5). You can't go above what the licence allows.</span></div>`,
+        actions: [{ label: 'Cancel', value: null }, { label: 'Save', kind: 'primary', value: (mm) => +$('#q-gb', mm).value }],
+      });
+      if (!val) return;
+      toast(await invoke('mailbox_storage_action', { identity, action: act, quotaGb: val }), 'success');
+    } else {
+      if (act === 'autoExpand' && !(await confirmModal({ title: 'Turn on auto-expanding archive?', body: "Lets the archive grow past its normal limit, up to 1.5 TB. <b>This can't be turned off again.</b> It needs an E3/E5 or Exchange Online Plan 2 licence (or the Archiving add-on).", confirm: 'Turn on' }))) return;
+      toast(await invoke('mailbox_storage_action', { identity, action: act, quotaGb: null }), 'success');
+    }
+    refresh('mbx');
+  }
+
+  function openAdder(kind) {
+    $$('.padd-slot', m).forEach((s) => (s.innerHTML = ''));
+    const slot = $(`[data-slot=${kind}]`, m);
+    slot.innerHTML = `<div class="gm-add stack"><div class="pa-pick"></div>
+      ${kind === 'fullAccess' ? '<label class="switch"><input type="checkbox" class="pa-auto" checked /><span class="track"></span>Add to their Outlook automatically</label>' : ''}
+      ${kind === 'calendar' ? `<div class="row" style="gap:10px;justify-content:flex-start;margin:0"><select class="pa-level" style="width:auto">${CAL_LEVELS.filter(([v]) => v !== 'None').map(([v, l]) => `<option value="${v}" ${v === 'Reviewer' ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <label class="switch"><input type="checkbox" class="pa-delegate" /><span class="track"></span>Delegate (receives meeting requests; Editor only)</label></div>` : ''}
+      <div class="row" style="justify-content:flex-end;gap:8px;margin:0"><button class="btn sm" data-pcancel>Cancel</button><button class="btn sm primary" data-pconfirm="${kind}">Add</button></div></div>`;
+    slot._pick = userPicker($('.pa-pick', slot));
+    setTimeout(() => $('.pa-pick input', slot)?.focus(), 30);
+  }
+
+  async function onClick(e) {
+    const t = e.target.closest('[data-mt],[data-st],[data-padd],[data-pcancel],[data-pconfirm],[data-prm],[data-cal-rm],[data-fwd],[data-rule]');
+    if (!t) return;
+    try {
+      if (t.dataset.mt) return show(t.dataset.mt);
+      if (t.dataset.st) return await storageAction(t.dataset.st);
+      if (t.dataset.padd) return openAdder(t.dataset.padd);
+      if (t.hasAttribute('data-pcancel')) { t.closest('.padd-slot').innerHTML = ''; return; }
+      if (t.dataset.pconfirm) {
+        const kind = t.dataset.pconfirm;
+        const slot = t.closest('.padd-slot');
+        const u = slot._pick.get();
+        if (!u) return toast('Choose a user', 'error');
+        t.disabled = true;
+        if (kind === 'calendar') {
+          toast(await invoke('set_calendar_permission', { folder: (await perms()).calendarFolder, user: u.userPrincipalName, rights: $('.pa-level', slot).value, delegate: $('.pa-delegate', slot).checked }), 'success');
+        } else {
+          toast(await invoke('set_mailbox_permission', { identity, kind, user: u.userPrincipalName, add: true, autoMapping: $('.pa-auto', slot)?.checked ?? true }), 'success');
+        }
+        return refresh('perms');
+      }
+      if (t.dataset.prm) {
+        if (!(await confirmModal({ title: 'Remove permission?', body: `Removes <b>${esc(t.dataset.user)}</b>'s ${t.dataset.prm === 'fullAccess' ? 'Full Access' : t.dataset.prm === 'sendAs' ? 'Send As' : 'Send on Behalf'} permission on <b>${esc(title)}</b>.`, confirm: 'Remove', danger: true }))) return;
+        toast(await invoke('set_mailbox_permission', { identity, kind: t.dataset.prm, user: t.dataset.user, add: false, autoMapping: null }), 'success');
+        return refresh('perms');
+      }
+      if (t.dataset.calRm) {
+        if (!(await confirmModal({ title: 'Stop sharing calendar?', body: `<b>${esc(t.dataset.calRm)}</b> will no longer see this calendar.`, confirm: 'Remove', danger: true }))) return;
+        toast(await invoke('set_calendar_permission', { folder: (await perms()).calendarFolder, user: t.dataset.calRm, rights: null, delegate: null }), 'success');
+        return refresh('perms');
+      }
+      if (t.dataset.fwd === 'off') {
+        if (!(await confirmModal({ title: 'Turn off forwarding?', body: 'Mail will stay in this mailbox only.', confirm: 'Turn off' }))) return;
+        toast(await invoke('set_forwarding', { identity, to: '', keepCopy: false }), 'success');
+        return refresh('mbx');
+      }
+      if (t.dataset.fwd === 'set') {
+        const x = await mbx();
+        const res = await openModal({
+          title: 'Forward this mailbox',
+          body: `<div class="stack"><label class="field">Forward all mail to<input type="text" id="fw-to" spellcheck="false" value="${esc(x.forwarding.smtp)}" placeholder="manager@contoso.com" /></label>
+            <label class="switch"><input type="checkbox" id="fw-keep" ${x.forwarding.keepCopy === false && (x.forwarding.smtp || x.forwarding.address) ? '' : 'checked'} /><span class="track"></span>Keep a copy in this mailbox</label>
+            <span class="hint">Forwarding to an address outside your organisation is blocked by default by Microsoft's outbound spam policy unless an admin allows it.</span></div>`,
+          actions: [{ label: 'Cancel', value: null }, { label: 'Save', kind: 'primary', value: (mm) => ({ to: $('#fw-to', mm).value, keep: $('#fw-keep', mm).checked }) }],
+        });
+        if (!res) return;
+        toast(await invoke('set_forwarding', { identity, to: res.to, keepCopy: res.keep }), 'success');
+        return refresh('mbx');
+      }
+      if (t.dataset.rule) {
+        const act = t.dataset.rule;
+        if (act === 'remove' && !(await confirmModal({ title: 'Delete inbox rule?', body: `Deletes <b>${esc(t.dataset.rname)}</b> from <b>${esc(title)}</b>. This can't be undone; turn it off instead if you want to keep it for investigation.`, confirm: 'Delete', danger: true }))) return;
+        t.disabled = true;
+        await invoke('inbox_rule_action', { identity, ruleId: t.dataset.rid, action: act, name: t.dataset.rname });
+        toast(act === 'remove' ? 'Rule deleted' : act === 'disable' ? 'Rule turned off' : 'Rule turned on', 'success');
+        return refresh('rules');
+      }
+    } catch (err) {
+      t.disabled = false;
+      toast(String(err), 'error');
+    }
+  }
+  async function onChange(e) {
+    const s = e.target.closest('[data-cal-user]');
+    if (!s) return;
+    try {
+      toast(await invoke('set_calendar_permission', { folder: (await perms()).calendarFolder, user: s.dataset.calUser, rights: s.value, delegate: null }), 'success');
+      refresh('perms');
+    } catch (err) {
+      toast(String(err), 'error');
+    }
+  }
+
+  await openModal({
+    title: `${title}`,
+    wide: true,
+    body: `<div class="mbx"><div class="seg sm" id="mbx-tabs">
+        <button data-mt="storage">${icon('inbox', 'sm')}Size &amp; archive</button>
+        <button data-mt="permissions">${icon('users', 'sm')}Permissions</button>
+        <button data-mt="rules">${icon('shield', 'sm')}Forwarding &amp; rules</button></div>
+      <div class="hint mbx-id">${esc(identity)}</div>
+      <div id="mbx-body" class="mbx-body"></div></div>`,
+    actions: [{ label: 'Close', kind: 'primary', value: null }],
+    onMount: (el) => {
+      m = el;
+      m.addEventListener('click', onClick);
+      m.addEventListener('change', onChange);
+      show(current);
+    },
+  });
+}
+
+// ------------------------------------------------------------------ message trace
+const mt = { rows: [], seq: 0 };
+const MT_STATUS = { Delivered: 'success', Resolved: 'success', Failed: 'danger', Quarantined: 'warn', FilteredAsSpam: 'warn', Pending: 'info', Expanded: 'info', GettingStatus: 'info' };
+const MT_EXPLAIN = {
+  Delivered: 'Delivered to the mailbox. If they can\'t see it, check their Junk folder, inbox rules (Forwarding & rules on their lookup page) and Focused/Other tabs.',
+  Failed: 'Delivery failed. The events below show why; the sender should have received a bounce (NDR).',
+  Quarantined: 'Held in quarantine. Release it from the Microsoft Defender portal (security.microsoft.com/quarantine) if it\'s safe.',
+  FilteredAsSpam: 'Marked as spam and delivered to Junk Email (or quarantined, depending on your policy).',
+  Pending: 'Delivery is still being attempted, usually because the receiving server is temporarily unavailable. Exchange keeps retrying for up to 24 hours.',
+  Expanded: 'Sent to a distribution list, which was expanded into its members. Search for the individual recipients to see each delivery.',
+  GettingStatus: 'Exchange is still processing this message. Try again in a few minutes.',
+};
+const mtChip = (s) => `<span class="chip ${MT_STATUS[s] || ''}"><span class="d"></span>${esc(friendlySetting(s) || 'Unknown')}</span>`;
+
+function traceWindow() {
+  const b = $('#mt-range .active')?.dataset.h;
+  if (b === 'custom') {
+    const s = new Date($('#mt-start').value), e = new Date($('#mt-end').value);
+    if (isNaN(s) || isNaN(e)) throw new Error('Choose a start and end date');
+    if (e <= s) throw new Error('The end must be after the start');
+    if (e - s > 10 * 86400000) throw new Error('A search can cover up to 10 days');
+    if (Date.now() - s > 90 * 86400000) throw new Error('Exchange only keeps 90 days of message trace');
+    return [s, e];
+  }
+  const e = new Date();
+  return [new Date(e - +b * 3600000), e];
+}
+
+async function runTrace() {
+  const sender = $('#mt-sender').value.trim(), recipient = $('#mt-recipient').value.trim();
+  if (!sender && !recipient) return toast('Enter a sender or a recipient', 'error');
+  let win;
+  try { win = traceWindow(); } catch (e) { return toast(e.message, 'error'); }
+  const my = ++mt.seq;
+  $('#mt-results').innerHTML = exoWait('Searching mail flow… this can take up to a minute.');
+  try {
+    const rows = await invoke('message_trace', { sender, recipient, start: win[0].toISOString(), end: win[1].toISOString(), status: $('#mt-status').value || null, subject: $('#mt-subject').value.trim() || null });
+    if (my !== mt.seq) return;
+    mt.rows = rows;
+    drawTrace();
+  } catch (e) {
+    if (my === mt.seq) $('#mt-results').innerHTML = emptyState('alert', 'Message trace failed', String(e));
+  }
+}
+
+function drawTrace() {
+  const el = $('#mt-results');
+  if (!mt.rows.length) { el.innerHTML = emptyState('mail', 'No messages found', 'Nothing matched in that time range. Check the addresses, widen the range, or wait a few minutes for very recent mail.'); return; }
+  const counts = {};
+  mt.rows.forEach((r) => (counts[r.status] = (counts[r.status] || 0) + 1));
+  el.innerHTML = `<div class="results-head"><h3>${mt.rows.length} message${mt.rows.length === 1 ? '' : 's'}</h3>
+      <div class="stat-row">${Object.entries(counts).map(([k, n]) => `<span class="chip ${MT_STATUS[k] || ''}">${n} ${esc(friendlySetting(k).toLowerCase())}</span>`).join('')}</div></div>
+    <div class="table-wrap" style="max-height:calc(100vh - 360px)"><table class="clickable"><thead><tr><th>Received</th><th>From</th><th>To</th><th>Subject</th><th>Status</th></tr></thead><tbody>
+    ${mt.rows.map((r, i) => `<tr data-i="${i}"><td style="white-space:nowrap">${esc(fmtDate(r.received))}<div class="sub">${esc(ago(r.received))}</div></td>
+      <td>${esc(r.sender)}</td><td>${esc(r.recipient)}</td><td>${esc(r.subject) || '<span class="sub">(no subject)</span>'}</td><td>${mtChip(r.status)}</td></tr>`).join('')}
+    </tbody></table></div>`;
+}
+
+async function traceDetail(r) {
+  let events = null, err = '';
+  const body = () => `<div class="stack">
+    <div class="explain ${MT_STATUS[r.status] === 'success' ? 'success' : MT_STATUS[r.status] === 'danger' ? 'fail' : 'interrupt'}">
+      <h4>${mtChip(r.status)}${esc(r.subject || '(no subject)')}</h4>
+      <p>${esc(MT_EXPLAIN[r.status] || '')}</p></div>
+    ${kvGrid([['From', r.sender], ['To', r.recipient], ['Received', fmtDate(r.received)], ['Sending IP', r.fromIp], ['Size', r.size ? fmtBytes(r.size) : ''],
+      ['Message ID', `<span class="mono">${esc(r.messageId)}</span>`, true]])}
+    <div class="section" style="padding-top:6px"><h4>What happened</h4>
+      ${events === null ? (err ? `<span class="hint">${esc(err)}</span>` : exoWait('Loading delivery events…'))
+        : events.length ? `<div class="timeline">${events.map((e) => `<div class="ev ${/fail|drop|reject/i.test(e.event) ? 'bad' : /spam|quarantin|junk/i.test(e.event + e.detail) ? 'warn' : ''}"><div class="hint">${esc(fmtDate(e.date))}</div>
+            <b>${esc(e.event)}</b>${e.action ? ` <span class="chip">${esc(e.action)}</span>` : ''}<div class="ev-detail">${esc(e.detail)}</div></div>`).join('')}</div>`
+        : '<span class="hint">No delivery events were returned.</span>'}</div></div>`;
+  await openModal({
+    title: 'Message details',
+    wide: true,
+    body: `<div id="td-body">${body()}</div>`,
+    actions: [
+      { label: 'Copy for ticket', value: () => { copy([`Message trace: ${r.subject}`, `From: ${r.sender}`, `To: ${r.recipient}`, `Received: ${fmtDate(r.received)}`, `Status: ${r.status}`, MT_EXPLAIN[r.status] || '', `Message ID: ${r.messageId}`, '', ...(events || []).map((e) => `${fmtDate(e.date)}  ${e.event}  ${e.detail}`)].join('\n'), 'Summary copied'); return undefined; } },
+      { label: 'Close', kind: 'primary', value: null },
+    ],
+    onMount: async (m) => {
+      try { events = await invoke('message_trace_detail', { traceId: r.traceId, recipient: r.recipient }); } catch (e) { err = String(e); }
+      if ($('#td-body', m)) $('#td-body', m).innerHTML = body();
+    },
+  });
+}
+
+function openTrace({ sender = '', recipient = '' } = {}) {
+  showView('trace');
+  $('#mt-sender').value = sender;
+  $('#mt-recipient').value = recipient;
+  runTrace();
+}
+
+function initTrace() {
+  const pad = (n) => String(n).padStart(2, '0');
+  const local = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  $('#mt-start').value = local(new Date(Date.now() - 86400000));
+  $('#mt-end').value = local(new Date());
+  $('#mt-range').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-h]');
+    if (!b) return;
+    $$('#mt-range button').forEach((x) => x.classList.toggle('active', x === b));
+    $('#mt-custom').classList.toggle('hidden', b.dataset.h !== 'custom');
+  });
+  $('#mt-run').addEventListener('click', runTrace);
+  ['#mt-sender', '#mt-recipient', '#mt-subject'].forEach((s) => $(s).addEventListener('keydown', (e) => { if (e.key === 'Enter') runTrace(); }));
+  $('#mt-results').addEventListener('click', (e) => { const tr = e.target.closest('tr[data-i]'); if (tr) traceDetail(mt.rows[+tr.dataset.i]); });
+  $('#mt-export').addEventListener('click', () => {
+    if (!mt.rows.length) return toast('Run a search first', 'error');
+    saveCsv(`message-trace-${stamp()}.csv`, ['received', 'sender', 'recipient', 'subject', 'status', 'messageId', 'fromIp'],
+      mt.rows.map((r) => [r.received, r.sender, r.recipient, r.subject, r.status, r.messageId, r.fromIp].map((v) => csvCell(v))));
+  });
+}
+
+// ------------------------------------------------------------------ shared mailboxes
+const sm = { rows: [], loaded: false };
+async function loadShared() {
+  sm.loaded = true;
+  $('#sm-table').innerHTML = exoWait();
+  try {
+    sm.rows = await invoke('list_shared_mailboxes');
+    drawShared();
+  } catch (e) {
+    sm.loaded = false;
+    $('#sm-table').innerHTML = emptyState('alert', "Couldn't load shared mailboxes", String(e));
+  }
+}
+function drawShared() {
+  const f = $('#sm-filter').value.trim().toLowerCase();
+  const rows = sm.rows.filter((r) => !f || [r.displayName, r.primarySmtp, r.alias].some((v) => String(v).toLowerCase().includes(f)));
+  $('#sm-count').textContent = sm.rows.length ? `${rows.length} of ${sm.rows.length}` : '';
+  if (!sm.rows.length) { $('#sm-table').innerHTML = emptyState('inbox', 'No shared mailboxes', 'Create one for a team address like sales@ or accounts@.'); return; }
+  $('#sm-table').innerHTML = `<div class="table-wrap" style="max-height:calc(100vh - 230px)"><table class="clickable"><thead><tr><th>Name</th><th>Address</th><th>Created</th><th></th></tr></thead><tbody>
+    ${rows.map((r) => `<tr data-smtp="${esc(r.primarySmtp)}" data-name="${esc(r.displayName)}"><td><b>${esc(r.displayName)}</b></td><td class="mono">${esc(r.primarySmtp)}</td>
+      <td>${esc(fmtDate(r.created))}</td><td>${r.hidden ? '<span class="chip">Hidden from address list</span>' : ''}</td></tr>`).join('')}
+    </tbody></table></div>`;
+}
+async function newSharedModal() {
+  if (!app.domains.length) await loadDomains();
+  const members = [];
+  let pick;
+  const drawMembers = (m) => {
+    $('#ns-members', m).innerHTML = members.map((u, i) => `<span class="chip perm">${esc(u.displayName)}<button data-nsrm="${i}">${icon('x', 'sm')}</button></span>`).join('') || '<span class="hint">Nobody yet</span>';
+  };
+  const res = await openModal({
+    title: 'New shared mailbox',
+    body: `<div class="stack">
+      <label class="field">Name<input type="text" id="ns-name" placeholder="Sales" /></label>
+      <label class="field">Address<div class="input-group"><input type="text" id="ns-alias" placeholder="sales" spellcheck="false" /><span class="addon">@</span>
+        <select id="ns-domain">${app.domains.map((d) => `<option>${esc(d)}</option>`).join('')}</select></div></label>
+      <div class="field">People who can use it <span class="opt">Full Access</span><div id="ns-pick"></div><div class="chip-row" id="ns-members" style="margin-top:8px"></div></div>
+      <label class="switch"><input type="checkbox" id="ns-sendas" checked /><span class="track"></span>They can also send as this address</label>
+      <span class="hint">Shared mailboxes don't need a licence up to 50 GB. It appears in their Outlook automatically within an hour.</span></div>`,
+    actions: [{ label: 'Cancel', value: null }, {
+      label: 'Create', kind: 'primary',
+      value: (m) => {
+        const name = $('#ns-name', m).value.trim(), alias = $('#ns-alias', m).value.trim();
+        if (!name || !alias) { toast('Enter a name and address', 'error'); return undefined; }
+        return { name, address: `${alias}@${$('#ns-domain', m).value}`, sendAs: $('#ns-sendas', m).checked };
+      },
+    }],
+    onMount: (m) => {
+      drawMembers(m);
+      $('#ns-name', m).addEventListener('input', (e) => { const a = $('#ns-alias', m); if (!a.dataset.touched) a.value = deaccent(e.target.value).toLowerCase().replace(/[^a-z0-9._-]+/g, ''); });
+      $('#ns-alias', m).addEventListener('input', (e) => (e.target.dataset.touched = '1'));
+      pick = userPicker($('#ns-pick', m), {
+        onChange: (u) => {
+          if (!u) return;
+          if (!members.some((x) => x.id === u.id)) members.push(u);
+          drawMembers(m);
+          setTimeout(() => pick.clear(), 0);
+        },
+      });
+      m.addEventListener('click', (e) => { const b = e.target.closest('[data-nsrm]'); if (b) { members.splice(+b.dataset.nsrm, 1); drawMembers(m); } });
+      setTimeout(() => $('#ns-name', m).focus(), 50);
+    },
+  });
+  if (!res) return;
+  setBusy(true);
+  toast('Creating the shared mailbox…', 'info');
+  try {
+    const msg = await invoke('create_shared_mailbox', { displayName: res.name, address: res.address, members: members.map((u) => u.userPrincipalName), sendAs: res.sendAs });
+    toast(msg, /couldn't/.test(msg) ? 'error' : 'success');
+    loadShared();
+  } catch (e) {
+    toast(String(e), 'error');
+  } finally {
+    setBusy(false);
+  }
+}
+function initShared() {
+  $('#sm-refresh').addEventListener('click', loadShared);
+  $('#sm-new').addEventListener('click', newSharedModal);
+  $('#sm-filter').addEventListener('input', drawShared);
+  $('#sm-table').addEventListener('click', (e) => { const tr = e.target.closest('tr[data-smtp]'); if (tr) mailboxModal(tr.dataset.smtp, tr.dataset.name, 'permissions'); });
+}
+
+// ------------------------------------------------------------------ Entra audit log
+const ea = { rows: [], target: null, by: null, seq: 0 };
+const EA_ACTIVITIES = [
+  'Add member to group', 'Remove member from group', 'Add owner to group', 'Remove owner from group', 'Add group', 'Delete group', 'Update group',
+  'Add user', 'Delete user', 'Update user', 'Restore user', 'Hard Delete user', 'Reset user password', 'Change user password', 'Disable account', 'Enable account',
+  'Change user license', 'Update user principal name', 'Add member to role', 'Remove member from role', 'Add eligible member to role',
+  'Add app role assignment grant to user', 'Remove app role assignment from user', 'Consent to application', 'Add service principal',
+  'User registered security info', 'User deleted security info', 'Admin registered security info', 'Admin deleted security info',
+  'Add device', 'Delete device', 'Update device', 'Add registered owner to device', 'Update conditional access policy', 'Add conditional access policy',
+  'Invite external user', 'Redeem external user invite', 'Update policy',
+];
+/** Audit values are JSON-encoded strings like '["Sales"]'; show them plainly. */
+function auditValue(v) {
+  if (v == null || v === '') return '';
+  try {
+    const p = JSON.parse(v);
+    if (Array.isArray(p)) return p.map((x) => (typeof x === 'object' ? JSON.stringify(x) : String(x))).join(', ');
+    if (typeof p === 'object') return JSON.stringify(p);
+    return String(p);
+  } catch { return String(v).replace(/^"|"$/g, ''); }
+}
+async function runEntraAudit() {
+  const days = +($('#ea-range .active')?.dataset.d || 7);
+  const my = ++ea.seq;
+  $('#ea-results').innerHTML = '<div class="empty"><div class="spinner"></div><p>Searching the audit log…</p></div>';
+  try {
+    const rows = await invoke('search_directory_audit', { query: { days, targetId: ea.target?.id || null, initiatorId: ea.by?.id || null, activity: $('#ea-activity').value.trim() || null, category: $('#ea-category').value || null } });
+    if (my !== ea.seq) return;
+    ea.rows = rows;
+    $('#ea-filter-bar').classList.toggle('hidden', !rows.length);
+    drawEntraAudit();
+  } catch (e) {
+    if (my === ea.seq) $('#ea-results').innerHTML = emptyState('alert', 'Search failed', String(e));
+  }
+}
+function changeSummary(r) {
+  const mods = r.targets.flatMap((t) => t.modified.filter((m) => m.name && !/^Included Updated Properties$/i.test(m.name)));
+  return mods.slice(0, 2).map((m) => {
+    const o = auditValue(m.old), n = auditValue(m.new);
+    return `${m.name}: ${o ? o.slice(0, 40) + ' → ' : ''}${n.slice(0, 50) || '(removed)'}`;
+  }).join(' · ') + (mods.length > 2 ? ` · +${mods.length - 2} more` : '');
+}
+function drawEntraAudit() {
+  const el = $('#ea-results');
+  if (!ea.rows.length) { el.innerHTML = emptyState('file', 'No audit entries found', 'Nothing matched. Widen the date range, remove a filter, or check the exact activity name.'); return; }
+  const f = $('#ea-filter').value.trim().toLowerCase();
+  const rows = ea.rows.map((r, i) => [r, i]).filter(([r]) => !f || [r.activity, r.by.name, ...r.targets.map((t) => t.name), changeSummary(r)].some((v) => String(v).toLowerCase().includes(f)));
+  el.innerHTML = `<div class="results-head"><h3>${rows.length} change${rows.length === 1 ? '' : 's'}</h3>${ea.rows.length >= 2000 ? '<span class="hint">Showing the newest 2,000; narrow the search to see more.</span>' : ''}</div>
+    <div class="table-wrap" style="max-height:calc(100vh - 380px)"><table class="clickable"><thead><tr><th>When</th><th>Activity</th><th>Done by</th><th>Changed</th><th>Details</th></tr></thead><tbody>
+    ${rows.slice(0, 1000).map(([r, i]) => `<tr data-i="${i}"><td style="white-space:nowrap">${esc(fmtDate(r.time))}<div class="sub">${esc(ago(r.time))}</div></td>
+      <td><b>${esc(r.activity)}</b>${r.result && r.result !== 'success' ? ` <span class="chip danger">${esc(r.result)}</span>` : ''}<div class="sub">${esc(friendlySetting(r.category))}</div></td>
+      <td>${esc(r.by.name || '—')}${r.by.kind === 'app' ? '<div class="sub">App</div>' : r.by.ip ? `<div class="sub mono">${esc(r.by.ip)}</div>` : ''}</td>
+      <td>${r.targets.map((t) => `<div>${esc(t.name || t.id)}<span class="sub"> · ${esc(t.type)}</span></div>`).join('')}</td>
+      <td class="msg">${esc(changeSummary(r))}</td></tr>`).join('')}
+    </tbody></table></div>`;
+}
+function entraAuditDetail(r) {
+  openModal({
+    title: r.activity,
+    wide: true,
+    body: `<div class="stack">
+      ${kvGrid([['When', fmtDate(r.time)], ['Done by', r.by.name], ['From IP', r.by.ip], ['Result', r.result + (r.reason ? ` · ${r.reason}` : '')], ['Category', friendlySetting(r.category)], ['Service', r.service], ['Correlation ID', `<span class="mono">${esc(r.correlationId)}</span>`, true]])}
+      ${r.targets.map((t) => `<div class="section" style="padding-top:6px"><h4>${esc(t.type)}: ${esc(t.name || t.id)}</h4>
+        ${t.modified.length ? `<div class="table-wrap" style="max-height:300px;border:1px solid var(--border);border-radius:10px"><table><thead><tr><th>Property</th><th>Before</th><th>After</th></tr></thead><tbody>
+          ${t.modified.map((m) => `<tr><td><b>${esc(m.name)}</b></td><td class="msg">${esc(auditValue(m.old)) || '<span class="sub">—</span>'}</td><td class="msg">${esc(auditValue(m.new)) || '<span class="sub">—</span>'}</td></tr>`).join('')}
+          </tbody></table></div>` : '<span class="hint">No property changes recorded</span>'}</div>`).join('')}
+      ${r.details.length ? `<div class="section" style="padding-top:6px"><h4>Additional details</h4>${kvGrid(r.details.map((d) => [d.key, d.value]))}</div>` : ''}
+    </div>`,
+    actions: [{ label: 'Close', kind: 'primary', value: null }],
+  });
+}
+function initEntraAudit() {
+  $('#ea-activities').innerHTML = EA_ACTIVITIES.map((a) => `<option value="${esc(a)}"></option>`).join('');
+  picker($('#ea-target'), {
+    placeholder: 'Search users or groups…',
+    search: async (q) => {
+      const [u, g] = await Promise.all([invoke('search_users', { query: q }).catch(() => []), invoke('search_groups', { query: q }).catch(() => [])]);
+      return [...u.slice(0, 10).map((x) => ({ ...x, _k: 'user' })), ...g.slice(0, 10).map((x) => ({ ...x, _k: 'group' }))];
+    },
+    option: (x) => `${x._k === 'user' ? avatar(x.displayName, 'sm') : `<div class="avatar sm" style="background:var(--accent-soft);color:var(--accent)">${icon('users', 'sm')}</div>`}
+      <div class="name"><b>${esc(x.displayName)}</b><span>${esc(x._k === 'user' ? x.userPrincipalName : x.mail || x.kind)}</span></div>`,
+    selected: (x) => `<div class="picked">${x._k === 'user' ? avatar(x.displayName) : `<div class="gi">${icon('users')}</div>`}<div class="name"><b>${esc(x.displayName)}</b><span>${esc(x._k === 'user' ? x.userPrincipalName : 'Group')}</span></div>
+      <button class="btn sm ghost icon" data-clear>${icon('x', 'sm')}</button></div>`,
+    onChange: (x) => (ea.target = x),
+  });
+  userPicker($('#ea-by'), { placeholder: 'Who made the change…', onChange: (x) => (ea.by = x) });
+  $('#ea-range').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-d]');
+    if (b) $$('#ea-range button').forEach((x) => x.classList.toggle('active', x === b));
+  });
+  $('#ea-run').addEventListener('click', runEntraAudit);
+  $('#ea-activity').addEventListener('keydown', (e) => { if (e.key === 'Enter') runEntraAudit(); });
+  $('#ea-filter').addEventListener('input', drawEntraAudit);
+  $('#ea-results').addEventListener('click', (e) => { const tr = e.target.closest('tr[data-i]'); if (tr) entraAuditDetail(ea.rows[+tr.dataset.i]); });
+  $('#ea-export').addEventListener('click', () => {
+    if (!ea.rows.length) return toast('Run a search first', 'error');
+    saveCsv(`entra-audit-${stamp()}.csv`, ['time', 'activity', 'result', 'doneBy', 'ip', 'targets', 'changes', 'correlationId'],
+      ea.rows.map((r) => [r.time, r.activity, r.result, r.by.name, r.by.ip, r.targets.map((t) => t.name || t.id).join('; '), changeSummary(r), r.correlationId].map((v) => csvCell(v))));
+  });
+}
+
+// ------------------------------------------------------------------ settings & updates
+async function checkForUpdate(manual = false) {
+  let r;
+  try { r = await invoke('check_update'); } catch (e) { if (manual) toast(String(e), 'error'); return null; }
+  const el = $('#update-banner');
+  if (r.available) {
+    el.innerHTML = `<div class="txt"><b>${icon('download', 'sm')}Update available</b><span>v${esc(r.version)} · you have v${esc(r.current)}</span></div>
+      <button class="btn sm primary" data-install>Install</button>`;
+    el.classList.remove('hidden');
+  } else if (!el.dataset.installing) {
+    el.classList.add('hidden');
+  }
+  if (manual) {
+    if (r.error) toast(r.quiet ? "Couldn't reach GitHub to check for updates" : r.error, 'error');
+    else if (r.available) toast(`Version ${r.version} is available`, 'success');
+    else toast(`You're up to date (v${r.current})`, 'success');
+  }
+  return r;
+}
+
+async function installUpdate() {
+  if (!(await confirmModal({ title: 'Install the update?', body: 'Tenant Toolkit downloads the new version from GitHub, checks its signature, then closes, installs it and reopens. Unfinished work in the app is lost; saved sign-ins are kept.', confirm: 'Install and restart' }))) return;
+  const el = $('#update-banner');
+  el.dataset.installing = '1';
+  el.innerHTML = `<div class="txt"><b>${icon('download', 'sm')}Downloading update…</b><span class="mini-bar" style="width:100%;margin-top:6px"><i id="upd-bar" style="width:0%"></i></span></div>`;
+  try {
+    await invoke('install_update');
+  } catch (e) {
+    delete el.dataset.installing;
+    toast(String(e), 'error');
+    checkForUpdate();
+  }
+}
+
+async function settingsModal() {
+  const ver = await invoke('app_version').catch(() => '');
+  await openModal({
+    title: 'Settings',
+    body: `<div class="stack">
+      <div><b>Tenant Toolkit v${esc(ver)}</b></div>
+      <span class="hint">Updates come from the project's GitHub releases. The app checks when it starts and every few hours, and shows <b>Update available</b> in the sidebar when there's a new version. Each update is signed, and the app refuses any download whose signature doesn't match.</span>
+      <div id="st-status" class="hint"></div>
+    </div>`,
+    actions: [
+      { label: 'Release notes', value: () => { invoke('open_url', { url: 'https://github.com/JSKable/tenant-toolkit/releases' }).catch((e) => toast(String(e), 'error')); return undefined; } },
+      {
+        label: 'Check for updates',
+        value: (m) => {
+          $('#st-status', m).innerHTML = '<span class="spinner sm"></span> Checking GitHub…';
+          checkForUpdate(true).then((r) => { if ($('#st-status', m)) $('#st-status', m).textContent = !r ? '' : r.available ? `Version ${r.version} is available: use the Install button in the sidebar.` : r.error ? "Couldn't check right now." : 'You have the latest version.'; });
+          return undefined;
+        },
+      },
+      { label: 'Close', kind: 'primary', value: null },
+    ],
+  });
+}
+
+function initUpdates() {
+  $('#settings-btn').addEventListener('click', settingsModal);
+  $('#update-banner').addEventListener('click', (e) => { if (e.target.closest('[data-install]')) installUpdate(); });
+  listen('update-progress', (e) => {
+    const { done, total } = e.payload || {};
+    const bar = $('#upd-bar');
+    if (bar && total) bar.style.width = `${Math.min(100, Math.round((done / total) * 100))}%`;
+  });
+  setTimeout(() => checkForUpdate(), 4000);
+  setInterval(() => checkForUpdate(), 4 * 3600 * 1000);
+}
+
+// ------------------------------------------------------------------ group membership (bulk add / remove)
+let groupPick, groupMode = 'add';
+function updateGroupCount() {
+  $('#group-count').textContent = parseIdentifiers($('#group-users').value).length;
+}
+function setGroupMode(mode) {
+  groupMode = mode;
+  const adding = mode === 'add';
+  $$('#group-mode button').forEach((x) => x.classList.toggle('active', x.dataset.mode === mode));
+  $('#group-users-title').textContent = adding ? 'Users to add' : 'Users to remove';
+  $('#group-run span').textContent = adding ? 'Add to group' : 'Remove from group';
+  $('#group-run').classList.toggle('primary', adding);
+  $('#group-run').classList.toggle('danger', !adding);
+  $('#group-run svg').innerHTML = ICONS[adding ? 'users' : 'userMinus'];
+  $('#view-group .action-bar .hint').textContent = adding
+    ? "Validate checks each user exists and whether they're already a member, without changing anything."
+    : "Validate checks each user exists and whether they're actually a member, without changing anything.";
+  $('#group-results').innerHTML = '';
+}
+async function runGroup(dry) {
+  const g = groupPick.get();
+  if (!g) return toast('Choose a group first', 'error');
+  if (!g.manageable) return toast(g.reason, 'error');
+  const users = parseIdentifiers($('#group-users').value);
+  if (!users.length) return toast('Add at least one user', 'error');
+  const adding = groupMode === 'add';
+  const n = `<b>${users.length}</b> user${users.length > 1 ? 's' : ''}`;
+  if (!dry && !(await confirmModal(adding
+    ? { title: 'Add members?', body: `Add up to ${n} to <b>${esc(g.displayName)}</b>. People who are already members are skipped.`, confirm: 'Add members' }
+    : { title: 'Remove members?', body: `Remove up to ${n} from <b>${esc(g.displayName)}</b>. They lose any access, apps, licences or policies that come from this group. People who aren't members are skipped.`, confirm: 'Remove members', danger: true }))) return;
+  setBusy(true);
+  $('#group-results').innerHTML = '';
+  startProgress('#group-progress', 'Starting');
+  try {
+    const rows = await invoke(adding ? 'bulk_add_to_group' : 'bulk_remove_from_group', { groupId: g.id, users, dryRun: dry });
+    renderResults($('#group-results'), rows, {
+      title: dry ? 'Validation' : adding ? `Added to ${g.displayName}` : `Removed from ${g.displayName}`,
+      fileName: `group-${adding ? 'add' : 'remove'}-${slug(g.displayName)}-${stamp()}.csv`,
+      columns: USER_COLUMNS,
+    });
+    summarise(rows, adding ? 'added' : 'removed');
+  } catch (e) {
+    toast(String(e), 'error');
+  } finally {
+    endProgress();
+    setBusy(false);
+  }
+}
+
+// ------------------------------------------------------------------ invite guests
+let inviteGroupPick;
+function parseInvites(text) {
+  const out = [];
+  const seen = new Set();
+  for (let line of text.split(/\r?\n/)) {
+    line = line.trim();
+    if (!line) continue;
+    let email, name = '';
+    const m = line.match(/^(.*)<\s*([^>]+)\s*>\s*,?\s*$/);
+    if (m) {
+      email = m[2].trim();
+      name = m[1].replace(/[",]/g, '').trim();
+    } else {
+      const parts = line.split(/[,\t;]/).map((s) => s.trim().replace(/^"|"$/g, ''));
+      const ei = parts.findIndex((p) => p.includes('@'));
+      if (ei < 0) {
+        if (/e-?mail/i.test(line)) continue; // header row
+        email = parts[0];
+      } else {
+        email = parts[ei];
+        name = parts.filter((p, i) => i !== ei && p).join(' ');
+      }
+    }
+    if (seen.has(email.toLowerCase())) continue;
+    seen.add(email.toLowerCase());
+    out.push({ email, displayName: name, valid: emailRe.test(email) });
+  }
+  return out;
+}
+function updateInviteCount() {
+  const rows = parseInvites($('#invite-list').value);
+  $('#invite-count').textContent = rows.length;
+  const bad = rows.filter((r) => !r.valid).length;
+  $('#invite-invalid').innerHTML = bad ? `<b style="color:var(--danger)">${bad}</b> invalid` : '';
+}
+async function importInviteCsv() {
+  const f = await pickFile();
+  if (!f) return;
+  const { headers, items } = csvObjects(f.text);
+  const ecol = ['email', 'emailaddress', 'mail', 'inviteduseremailaddress', 'invitedemail', 'emailaddresstoinvite'].find((c) => headers.includes(c));
+  const ncol = ['displayname', 'name', 'fullname', 'inviteduserdisplayname'].find((c) => headers.includes(c));
+  let lines;
+  if (ecol) {
+    lines = items.filter((r) => r[ecol]).map((r) => {
+      const name = ncol ? r[ncol] : [r.firstname || r.givenname, r.lastname || r.surname].filter(Boolean).join(' ');
+      return name ? `${r[ecol]}, ${name.replace(/,/g, ' ')}` : r[ecol];
+    });
+  } else {
+    lines = f.text.split(/\r?\n/).filter((l) => l.includes('@'));
+  }
+  const ta = $('#invite-list');
+  ta.value = (ta.value.trim() ? ta.value.trim() + '\n' : '') + lines.join('\n');
+  updateInviteCount();
+  toast(`Imported ${lines.length} guests from ${f.name}`, 'success');
+}
+async function runInvite(dry) {
+  const rows = parseInvites($('#invite-list').value).map(({ email, displayName }) => ({ email, displayName }));
+  if (!rows.length) return toast('Add at least one email address', 'error');
+  const g = inviteGroupPick.get();
+  if (g && !g.manageable) return toast(`Group: ${g.reason}`, 'error');
+  const send = $('#invite-send').checked;
+  if (!dry && !(await confirmModal({
+    title: 'Send invitations?',
+    body: `Invite <b>${rows.length}</b> guest${rows.length > 1 ? 's' : ''}${send ? ' and email them an invitation' : ' without sending emails'}${g ? `, then add them to <b>${esc(g.displayName)}</b>` : ''}.`,
+    confirm: 'Send invitations',
+  }))) return;
+  setBusy(true);
+  $('#invite-results').innerHTML = '';
+  startProgress('#invite-progress', 'Starting');
+  try {
+    const res = await invoke('bulk_invite', {
+      rows,
+      options: {
+        redirectUrl: $('#invite-redirect').value.trim(),
+        sendEmail: send,
+        message: $('#invite-msg').value,
+        groupId: g?.id ?? null,
+        skipExisting: $('#invite-skip').checked,
+        dryRun: dry,
+      },
+    });
+    renderResults($('#invite-results'), res, {
+      title: dry ? 'Validation' : 'Invitations',
+      fileName: `guest-invites-${stamp()}.csv`,
+      columns: [
+        { key: 'input', label: 'Email', render: (r) => `<span class="mono">${esc(r.input)}</span>` },
+        { key: 'displayName', label: 'Name' },
+        { key: 'redeemUrl', label: 'Redemption link', raw: true, render: (r) => (r.redeemUrl ? copyCell(r.redeemUrl, 'Copy link') : '<span class="sub">—</span>') },
+        { key: 'objectId', exportOnly: true },
+      ],
+    });
+    summarise(res, 'invited');
+  } catch (e) {
+    toast(String(e), 'error');
+  } finally {
+    endProgress();
+    setBusy(false);
+  }
+}
+
+// ------------------------------------------------------------------ create: single
+let singleGroupPick, singleSkus;
+const form = () => $('#single-form');
+const fval = (name) => form().elements[name];
+
+function deaccent(s) {
+  return s.normalize('NFD').replace(/[̀-ͯ]/g, '');
+}
+function autoFill() {
+  const g = fval('givenName').value.trim();
+  const s = fval('surname').value.trim();
+  if (fval('displayName').dataset.touched !== '1') fval('displayName').value = [g, s].filter(Boolean).join(' ');
+  if (fval('alias').dataset.touched !== '1') {
+    fval('alias').value = deaccent([g, s].filter(Boolean).join('.')).toLowerCase().replace(/[^a-z0-9._-]/g, '');
+  }
+}
+function collectSingle() {
+  const el = form().elements;
+  const alias = el.alias.value.trim();
+  const upn = alias.includes('@') ? alias : `${alias}@${el.domain.value}`;
+  return {
+    givenName: el.givenName.value.trim(),
+    surname: el.surname.value.trim(),
+    displayName: el.displayName.value.trim(),
+    userPrincipalName: alias ? upn : '',
+    password: el.password.value,
+    forceChangePassword: el.forceChangePassword.checked,
+    accountEnabled: el.accountEnabled.checked,
+    usageLocation: el.usageLocation.value.trim(),
+    jobTitle: el.jobTitle.value.trim(),
+    department: el.department.value.trim(),
+    companyName: el.companyName.value.trim(),
+    officeLocation: el.officeLocation.value.trim(),
+    employeeId: el.employeeId.value.trim(),
+    mobilePhone: el.mobilePhone.value.trim(),
+    city: el.city.value.trim(),
+    country: el.country.value.trim(),
+    manager: el.manager.value.trim(),
+  };
+}
+function resetSingle() {
+  const domain = fval('domain').value;
+  form().reset();
+  fval('domain').value = domain;
+  fval('displayName').dataset.touched = '';
+  fval('alias').dataset.touched = '';
+  fval('password').type = 'password';
+  $('#single-tap-life').classList.add('hidden');
+  copyPick.clear();
+  copyGroups = [];
+  $('#copy-summary').innerHTML = '';
+  singleGroupPick.clear();
+  singleSkus.clear();
+  $('#single-result').innerHTML = '';
+  fval('givenName').focus();
+}
+async function runSingle(dry) {
+  const u = collectSingle();
+  if (!u.userPrincipalName) return toast('Enter a username', 'error');
+  const g = singleGroupPick.get();
+  if (g && !g.manageable) return toast(`Group: ${g.reason}`, 'error');
+  setBusy(true);
+  const out = $('#single-result');
+  out.innerHTML = '';
+  try {
+    const [r] = await invoke('create_users', { rows: [u], options: { groupId: g?.id ?? null, licenseSkuIds: singleSkus.get(), dryRun: dry, ...copiedGroupOptions() } });
+    if (r.status === 'failed') {
+      out.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(r.message)}</div></div>`;
+    } else if (dry) {
+      out.innerHTML = `<div class="alert info">${icon('check', 'sm')}<div><b>${esc(u.userPrincipalName)}</b> is available and everything looks valid.</div></div>`;
+    } else {
+      let tap = null, tapErr = '';
+      if ($('#single-tap').checked) {
+        out.innerHTML = `<div class="card card-pad"><div class="picker-msg"><span class="spinner sm"></span>Account created. Issuing the Temporary Access Pass…</div></div>`;
+        try {
+          tap = await invoke('create_tap', { id: r.objectId, lifetimeMinutes: +$('#single-tap-life').value, usableOnce: false, replace: false });
+        } catch (e) { tapErr = String(e); }
+      }
+      const tapUntil = tap ? fmtDate(new Date(new Date(tap.start).getTime() + tap.lifetimeMinutes * 60000)) : '';
+      const creds = `Username: ${r.userPrincipalName}\nPassword: ${r.password}`
+        + (tap ? `\nTemporary Access Pass: ${tap.code} (valid until ${tapUntil})\n\nSet up MFA at https://aka.ms/mysecurityinfo using the pass.` : '');
+      out.innerHTML = `<div class="card success-card">
+        <div class="ok">${icon('check', 'lg')}</div>
+        <div style="flex:1;min-width:0">
+          <h3>${esc(r.displayName)} was created</h3>
+          <div class="hint">${esc(r.message)}</div>
+          <dl class="cred">
+            <dt>Username</dt><dd class="selectable">${esc(r.userPrincipalName)}</dd><button class="btn sm ghost icon" data-copy="${esc(r.userPrincipalName)}">${icon('copy', 'sm')}</button>
+            <dt>Password</dt><dd class="selectable">${esc(r.password)}</dd><button class="btn sm ghost icon" data-copy="${esc(r.password)}">${icon('copy', 'sm')}</button>
+            ${tap ? `<dt>Access Pass</dt><dd class="selectable">${esc(tap.code)}<div class="hint">Valid until ${esc(tapUntil)}</div></dd><button class="btn sm ghost icon" data-copy="${esc(tap.code)}">${icon('copy', 'sm')}</button>` : ''}
+          </dl>
+          ${tapErr ? `<div class="alert warn" style="margin:0 0 12px">${icon('alert', 'sm')}<span>The account was created but the Temporary Access Pass wasn't: ${esc(tapErr)}</span></div>` : ''}
+          <div style="display:flex;gap:8px">
+            <button class="btn primary sm" data-copy="${esc(creds)}">${icon('copy', 'sm')}Copy credentials</button>
+            <button class="btn sm" data-lookup="${esc(r.objectId)}">${icon('search', 'sm')}View user</button>
+            <button class="btn sm" data-another>${icon('userPlus', 'sm')}Create another</button>
+          </div>
+        </div></div>`;
+      toast(`Created ${r.userPrincipalName}`, 'success');
+      loadSkus();
+    }
+  } catch (e) {
+    out.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    setBusy(false);
+  }
+}
+
+// ------------------------------------------------------------------ create: bulk
+let bulkGroupPick, bulkSkus;
+let bulkRows = [];
+const BULK_MAP = {
+  displayname: 'displayName', name: 'displayName', fullname: 'displayName',
+  givenname: 'givenName', firstname: 'givenName', first: 'givenName',
+  surname: 'surname', lastname: 'surname', last: 'surname', familyname: 'surname',
+  userprincipalname: 'userPrincipalName', upn: 'userPrincipalName', username: 'userPrincipalName', signinname: 'userPrincipalName',
+  mailnickname: 'mailNickname', alias: 'mailNickname',
+  password: 'password', initialpassword: 'password',
+  forcechangepassword: 'forceChangePassword', forcepasswordchange: 'forceChangePassword', mustchangepassword: 'forceChangePassword',
+  accountenabled: 'accountEnabled', enabled: 'accountEnabled', blocksignin: '!accountEnabled',
+  usagelocation: 'usageLocation', jobtitle: 'jobTitle', title: 'jobTitle', department: 'department', dept: 'department',
+  officelocation: 'officeLocation', office: 'officeLocation', companyname: 'companyName', company: 'companyName',
+  mobilephone: 'mobilePhone', mobile: 'mobilePhone', employeeid: 'employeeId', city: 'city', country: 'country',
+  manager: 'manager', managerupn: 'manager', manageremail: 'manager',
+};
+const parseBool = (v) => (/^(true|yes|y|1)$/i.test(v) ? true : /^(false|no|n|0)$/i.test(v) ? false : null);
+
+function loadBulkCsv(name, text) {
+  const { headers, items } = csvObjects(text);
+  if (!headers.some((h) => BULK_MAP[h] === 'userPrincipalName')) {
+    toast('The CSV needs a userPrincipalName (or username) column', 'error');
+    return;
+  }
+  bulkRows = items.map((r) => {
+    const u = {};
+    for (const [h, v] of Object.entries(r)) {
+      const key = BULK_MAP[h];
+      if (!key || v === '') continue;
+      if (key === 'forceChangePassword' || key === 'accountEnabled') u[key] = parseBool(v);
+      else if (key === '!accountEnabled') { const b = parseBool(v); u.accountEnabled = b === null ? null : !b; }
+      else if (!u[key]) u[key] = v;
+    }
+    return u;
+  });
+  const ignored = headers.filter((h) => h && !BULK_MAP[h]);
+  $('#bulk-file-info').innerHTML = `<span>${icon('file', 'sm')} <b>${esc(name)}</b></span><span><b>${bulkRows.length}</b> rows</span>`
+    + (ignored.length ? `<span>Ignored columns: ${esc(ignored.join(', '))}</span>` : '');
+  renderBulkPreview();
+  $('#bulk-results').innerHTML = '';
+}
+function bulkPrepared() {
+  const domain = $('#bulk-domain').value;
+  const usage = $('#bulk-usage').value.trim().toUpperCase();
+  const force = $('#bulk-force').checked;
+  return bulkRows.map((u) => ({
+    ...u,
+    userPrincipalName: u.userPrincipalName && !u.userPrincipalName.includes('@') && domain ? `${u.userPrincipalName}@${domain}` : u.userPrincipalName || '',
+    usageLocation: u.usageLocation || usage,
+    forceChangePassword: u.forceChangePassword ?? force,
+  }));
+}
+function renderBulkPreview() {
+  const el = $('#bulk-preview');
+  if (!bulkRows.length) { el.innerHTML = ''; return; }
+  const rows = bulkPrepared();
+  const shown = rows.slice(0, 8);
+  el.innerHTML = `<div class="card results" style="margin-top:18px">
+    <div class="results-head"><h3>Preview</h3><span class="hint">${shown.length < rows.length ? `First ${shown.length} of ${rows.length} rows` : `${rows.length} rows`}</span></div>
+    <div class="table-wrap"><table><thead><tr><th>Name</th><th>UPN</th><th>Job title</th><th>Department</th><th>Manager</th><th>Password</th></tr></thead><tbody>
+    ${shown.map((u) => `<tr><td>${esc(u.displayName || [u.givenName, u.surname].filter(Boolean).join(' '))}</td><td class="mono">${esc(u.userPrincipalName)}</td>
+      <td>${esc(u.jobTitle)}</td><td>${esc(u.department)}</td><td>${esc(u.manager)}</td>
+      <td>${u.password ? '<span class="chip">Provided</span>' : '<span class="chip accent">Generated</span>'}</td></tr>`).join('')}
+    </tbody></table></div></div>`;
+}
+async function bulkTemplate() {
+  const d = $('#bulk-domain').value || 'contoso.com';
+  const header = ['displayName', 'givenName', 'surname', 'userPrincipalName', 'password', 'usageLocation', 'jobTitle', 'department', 'officeLocation', 'companyName', 'mobilePhone', 'employeeId', 'city', 'country', 'manager', 'forceChangePassword', 'accountEnabled'];
+  const lines = [
+    ['Adele Vance', 'Adele', 'Vance', `adele.vance@${d}`, '', 'AU', 'Retail Manager', 'Retail', 'Sydney', '', '', 'E1001', 'Sydney', 'Australia', '', 'true', 'true'],
+    ['Lee Gu', 'Lee', 'Gu', 'lee.gu', '', 'AU', 'Director', 'Operations', 'Melbourne', '', '', 'E1002', 'Melbourne', 'Australia', `adele.vance@${d}`, 'true', 'true'],
+  ].map((r) => r.map((c) => csvCell(c)));
+  saveCsv('create-users-template.csv', header, lines);
+}
+async function runBulk(dry) {
+  if (!bulkRows.length) return toast('Upload a CSV first', 'error');
+  const g = bulkGroupPick.get();
+  if (g && !g.manageable) return toast(`Group: ${g.reason}`, 'error');
+  const rows = bulkPrepared();
+  const lic = bulkSkus.get();
+  if (!dry && !(await confirmModal({
+    title: 'Create accounts?',
+    body: `Create <b>${rows.length}</b> account${rows.length > 1 ? 's' : ''}${g ? ` and add them to <b>${esc(g.displayName)}</b>` : ''}${lic.length ? `, assigning <b>${lic.length}</b> licence${lic.length > 1 ? 's' : ''} each` : ''}. Rows that fail validation are skipped.`,
+    confirm: 'Create accounts',
+  }))) return;
+  setBusy(true);
+  $('#bulk-results').innerHTML = '';
+  startProgress('#bulk-progress', 'Validating');
+  try {
+    const res = await invoke('create_users', { rows, options: { groupId: g?.id ?? null, licenseSkuIds: lic, dryRun: dry } });
+    renderResults($('#bulk-results'), res, {
+      title: dry ? 'Validation' : 'Created accounts',
+      fileName: `new-accounts-${stamp()}.csv`,
+      columns: [
+        { key: 'userPrincipalName', label: 'User', render: (r) => `${esc(r.displayName)}<div class="sub mono">${esc(r.userPrincipalName || r.input)}</div>` },
+        { key: 'displayName', exportOnly: true },
+        { key: 'password', label: 'Password', raw: true, render: (r) => (r.password ? copyCell(r.password, '••••••••••') : '<span class="sub">—</span>') },
+        { key: 'objectId', exportOnly: true },
+      ],
+    });
+    summarise(res, 'created');
+    if (!dry && res.some((r) => r.status === 'success')) {
+      toast('Export the results to keep the generated passwords', 'info');
+      loadSkus();
+    }
+  } catch (e) {
+    toast(String(e), 'error');
+  } finally {
+    endProgress();
+    setBusy(false);
+  }
+}
+
+// ------------------------------------------------------------------ licences (bulk)
+let licSkus, licMode = 'add';
+function updateLicCount() {
+  $('#lic-count').textContent = parseIdentifiers($('#lic-users').value).length;
+}
+async function runLicenses(dry) {
+  const skus = licSkus.get();
+  if (!skus.length) return toast('Choose at least one licence', 'error');
+  const users = parseIdentifiers($('#lic-users').value);
+  if (!users.length) return toast('Add at least one user', 'error');
+  const names = app.skus.filter((k) => skus.includes(k.skuId)).map((k) => esc(skuName(k.skuPartNumber))).join(', ');
+  const adding = licMode === 'add';
+  if (!dry && !(await confirmModal({
+    title: adding ? 'Assign licences?' : 'Remove licences?',
+    body: `${adding ? 'Assign' : 'Remove'} <b>${names}</b> ${adding ? 'to' : 'from'} up to <b>${users.length}</b> user${users.length > 1 ? 's' : ''}.`,
+    confirm: adding ? 'Assign' : 'Remove', danger: !adding,
+  }))) return;
+  setBusy(true);
+  $('#lic-results').innerHTML = '';
+  startProgress('#lic-progress', 'Starting');
+  try {
+    const rows = await invoke('bulk_licenses', { users, add: adding ? skus : [], remove: adding ? [] : skus, dryRun: dry });
+    renderResults($('#lic-results'), rows, { title: dry ? 'Validation' : 'Licence changes', fileName: `licences-${stamp()}.csv`, columns: USER_COLUMNS });
+    summarise(rows, 'updated');
+    if (!dry) loadSkus();
+  } catch (e) {
+    toast(String(e), 'error');
+  } finally {
+    endProgress();
+    setBusy(false);
+  }
+}
+
+// ------------------------------------------------------------------ offboarding
+let offPick;
+const OFF_STEPS = [
+  { id: 'block', title: 'Block sign-in', desc: 'Stops new sign-ins straight away.', on: true },
+  { id: 'revoke', title: 'Sign out everywhere', desc: 'Revokes sessions and refresh tokens on every device and app.', on: true },
+  { id: 'resetPassword', title: 'Reset password', desc: 'Sets a random password that nobody knows.', on: true },
+  { id: 'retireDevices', title: 'Retire personal devices', desc: 'Removes company email, apps and data from their own phones and PCs in Intune. Company-owned devices are listed but left for you to reassign or wipe.', on: true },
+  { id: 'removeMfa', title: 'Remove MFA methods', desc: 'Deletes their phones, Authenticator app and passkeys, so nothing on their devices can approve a sign-in.', on: true },
+  { id: 'autoReply', title: 'Set an automatic reply', desc: 'An out-of-office reply for internal and external senders.', on: false, exo: true },
+  { id: 'convertShared', title: 'Convert to shared mailbox', desc: 'Keeps the mailbox without a licence (up to 50 GB). Runs before licences are removed.', on: true, exo: true },
+  { id: 'hideGal', title: 'Hide from address lists', desc: 'Removes them from the global address list.', on: true, exo: true },
+  { id: 'removeGroups', title: 'Remove from all groups', desc: 'Security, Microsoft 365 and distribution groups. Dynamic and AD-synced groups are skipped.', on: true },
+  { id: 'removeLicenses', title: 'Remove licences', desc: 'Removes directly assigned licences and frees the seats.', on: true },
+];
+function renderOffSteps() {
+  $('#off-steps').innerHTML = OFF_STEPS.map((s) => `<label class="check-row">
+      <span class="switch"><input type="checkbox" data-step="${s.id}" ${s.on ? 'checked' : ''} /><span class="track"></span></span>
+      <span class="txt"><b>${esc(s.title)}${s.exo ? '<span class="chip info">Exchange</span>' : ''}</b><span>${esc(s.desc)}</span></span>
+    </label>`).join('');
+  syncOoo();
+}
+function syncOoo() {
+  const on = $('#off-steps [data-step=autoReply]').checked;
+  $('#off-ooo').classList.toggle('hidden', !on);
+}
+async function onOffUser(u) {
+  const el = $('#off-summary');
+  $('#off-results').innerHTML = '';
+  if (!u) { el.innerHTML = ''; return; }
+  el.innerHTML = '<div class="picker-msg"><span class="spinner sm"></span>Loading details…</div>';
+  try {
+    const d = await invoke('get_user_details', { id: u.id });
+    if (offPick.get()?.id !== u.id) return;
+    const x = d.user;
+    el.innerHTML = `<div class="summary-card">${avatar(x.displayName, 'lg')}
+      <div class="meta"><b>${esc(x.displayName)}</b><div class="hint">${esc(x.jobTitle || '')}${x.department ? ' · ' + esc(x.department) : ''}</div>
+        <div class="chip-row">
+          ${x.accountEnabled ? '<span class="chip success">Enabled</span>' : '<span class="chip danger">Blocked</span>'}
+          <span class="chip">${d.groups.length} groups</span>
+          <span class="chip">${d.licenses.length} licences</span>
+          ${d.roles.length ? `<span class="chip warn">${icon('shield', 'sm')}${d.roles.length} admin role${d.roles.length > 1 ? 's' : ''}</span>` : ''}
+          ${d.manager ? `<span class="chip">Manager: ${esc(d.manager.displayName)}</span>` : ''}
+        </div></div></div>
+      ${x.onPremisesSyncEnabled ? `<div class="alert warn">${icon('alert', 'sm')}<span>This account is synced from on-premises AD. Blocking and password reset must be done in Active Directory; those steps will fail here.</span></div>` : ''}
+      ${d.roles.length ? `<div class="alert warn">${icon('shield', 'sm')}<span>Holds admin roles: ${esc(d.roles.join(', '))}. Remove these in Entra too.</span></div>` : ''}`;
+  } catch (e) {
+    el.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  }
+}
+async function runOffboard() {
+  const u = offPick.get();
+  if (!u) return toast('Choose the user to offboard', 'error');
+  const steps = OFF_STEPS.filter((s) => $(`#off-steps [data-step=${s.id}]`).checked);
+  if (!steps.length) return toast('Choose at least one step', 'error');
+  const options = { internalMessage: $('#off-msg-int').value, externalMessage: $('#off-msg-ext').value };
+  if (steps.some((s) => s.id === 'autoReply') && !options.internalMessage.trim()) return toast('Enter the automatic reply message', 'error');
+  if (!(await confirmModal({
+    title: `Offboard ${u.displayName}?`,
+    body: `These steps will run in order:<br>${steps.map((s) => `• ${esc(s.title)}`).join('<br>')}`,
+    confirm: 'Start offboarding', danger: true,
+  }))) return;
+
+  setBusy(true);
+  const out = $('#off-results');
+  out.innerHTML = `<div class="card results"><div class="results-head"><h3>Offboarding ${esc(u.displayName)}</h3><span class="spacer"></span>
+    <button class="btn sm hidden" data-export>${icon('download', 'sm')}Export report</button></div>
+    <div class="run-list">${steps.map((s) => `<div class="run-row" data-run="${s.id}"><div class="st">${icon('dot', 'sm')}</div>
+      <div class="txt"><b>${esc(s.title)}</b><div>Waiting</div></div></div>`).join('')}</div></div>`;
+  out.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  const report = [];
+  for (const s of steps) {
+    const row = $(`[data-run=${s.id}]`, out);
+    row.querySelector('.st').innerHTML = '<span class="spinner sm"></span>';
+    row.querySelector('.txt div').textContent = s.exo ? 'Running (Exchange Online may ask you to sign in in your browser)…' : 'Running…';
+    try {
+      const msg = await invoke('offboard_step', { id: u.id, step: s.id, options });
+      row.classList.add('ok');
+      row.querySelector('.st').innerHTML = icon('check', 'sm');
+      row.querySelector('.txt div').textContent = msg;
+      report.push(['success', s.title, msg]);
+    } catch (e) {
+      row.classList.add('err');
+      row.querySelector('.st').innerHTML = icon('x', 'sm');
+      row.querySelector('.txt div').textContent = String(e);
+      report.push(['failed', s.title, String(e)]);
+    }
+  }
+  setBusy(false);
+  const failed = report.filter((r) => r[0] === 'failed').length;
+  toast(failed ? `Offboarding finished with ${failed} failed step${failed > 1 ? 's' : ''}` : `Offboarded ${u.displayName}`, failed ? 'error' : 'success');
+  const exp = $('[data-export]', out);
+  exp.classList.remove('hidden');
+  exp.addEventListener('click', () => saveCsv(`offboard-${slug(u.userPrincipalName)}-${stamp()}.csv`, ['user', 'step', 'outcome', 'detail'],
+    report.map(([o, t, m]) => [csvCell(u.userPrincipalName), csvCell(t), csvCell(o), csvCell(m)])));
+}
+
+// ------------------------------------------------------------------ sign-in logs
+/**
+ * Plain-English meaning of common Entra sign-in error codes (AADSTS…).
+ * kind: 'fail' = the sign-in failed; 'interrupt' = an expected extra step (MFA prompt,
+ * "Stay signed in?") that normally carries on by itself; 'info' = harmless.
+ * action: a fix the app can do from here.
+ */
+const SIGNIN_CODES = {
+  50126: { kind: 'fail', title: 'Wrong username or password', fix: "The password (or username) was wrong. If they've forgotten it, reset it. Lots of these from IP addresses you don't recognise usually means someone else is guessing the password.", action: 'reset' },
+  50053: { kind: 'fail', title: 'Account temporarily locked', fix: "Smart lockout kicked in after too many wrong passwords, or sign-ins came from an IP address Microsoft knows is malicious. The lock clears by itself after a short wait (it gets longer with repeat lockouts). Self-service password reset also unlocks it. If the attempts aren't from the user, someone else is trying their password." },
+  50057: { kind: 'fail', title: 'Sign-in is blocked on the account', fix: 'The account is disabled. Unblock it if they should have access. For accounts synced from AD, enable them in Active Directory.', action: 'unblock' },
+  50055: { kind: 'fail', title: 'Password has expired', fix: "Their password is past the tenant's expiry period. Reset it, or have them change it through self-service password reset.", action: 'reset' },
+  50144: { kind: 'fail', title: 'Active Directory password expired', fix: 'Their on-premises AD password has expired. Change it in Active Directory (or through self-service reset if password writeback is set up).' },
+  50056: { kind: 'fail', title: 'No password set', fix: "The account has no password stored in Entra. Set one with a password reset, or check they're meant to sign in another way (for example passwordless).", action: 'reset' },
+  50135: { kind: 'fail', title: 'Password change required because of risk', fix: "Identity Protection wants a secure password change. They can do it through self-service password reset. If they can't, reset the password and dismiss the user's risk.", action: 'reset' },
+  50034: { kind: 'fail', title: "Account doesn't exist in this tenant", fix: "No account matches the username they typed. Check for typos or an old email address, or whether the account was deleted. Guests need to sign in to the tenant they were invited to." },
+  51004: { kind: 'fail', title: "Account isn't in the directory", fix: "The account they used isn't in this tenant. Check the username, or invite them as a guest." },
+  50020: { kind: 'fail', title: "Account isn't a member or guest of this tenant", fix: "They signed in with an account from another organisation that hasn't been invited here, or with a different account than the one that was invited. Invite them as a guest, or ask them to use the invited address." },
+  90072: { kind: 'fail', title: 'External account not added to this tenant', fix: 'The account needs to be invited as a guest before it can sign in here.' },
+  16003: { kind: 'fail', title: "Account hasn't been added to this tenant", fix: "They're signed in to a personal or other organisation's account that isn't a guest here. Invite them, or have them sign out and use the invited account." },
+  50059: { kind: 'fail', title: "Couldn't work out which tenant to use", fix: 'They need to sign in with their full email address, or the app needs the tenant name or ID.' },
+  50128: { kind: 'fail', title: 'Invalid domain name', fix: "The domain in the username isn't recognised. Check for a typo in the part after the @." },
+  50064: { kind: 'fail', title: 'Credentials couldn\'t be validated', fix: 'Usually a wrong password or a temporary service problem. Ask them to try again; if it keeps happening, reset the password.', action: 'reset' },
+
+  500121: { kind: 'fail', title: 'MFA wasn\'t completed', fix: "The MFA prompt was denied, timed out or wasn't answered. Check they're approving on the right phone and that its time is correct. If they've lost or replaced their phone, reset their MFA so they can register again.", action: 'resetMfa' },
+  50158: { kind: 'fail', title: 'External security check failed', fix: 'A third-party MFA provider or other external check wasn\'t completed.' },
+  50088: { kind: 'fail', title: 'MFA call or text limit reached', fix: 'Too many MFA phone calls or texts in a short time. Wait a while, or switch them to the Authenticator app.' },
+  50087: { kind: 'fail', title: 'Temporary MFA service error', fix: 'A temporary problem with the MFA service. Try again in a few minutes.' },
+  50076: { kind: 'interrupt', title: 'Asked for MFA', fix: "Normal: they were asked for MFA because of a policy or the location they signed in from. It's only a problem if there's no successful sign-in straight after; then look for a 500121." },
+  50074: { kind: 'interrupt', title: 'Asked for MFA', fix: "Normal: strong authentication was required. It's only a problem if there's no successful sign-in straight after." },
+  50079: { kind: 'interrupt', title: 'Asked to register MFA', fix: "They were sent to set up MFA. If they get stuck, check they have a phone they can use and that no policy blocks registration from where they are, or give them a Temporary Access Pass.", action: 'tap' },
+  50072: { kind: 'interrupt', title: 'Asked to register MFA', fix: 'They were asked to enrol a second factor. If they never finish, help them register or issue a Temporary Access Pass.', action: 'tap' },
+  53004: { kind: 'fail', title: "Can't set up MFA right now", fix: 'MFA registration was blocked, usually because the sign-in looked risky or a Conditional Access policy only allows registration from trusted locations. Check the user\'s risk, or have them register from the office.', action: 'dismissRisk' },
+
+  53000: { kind: 'fail', title: "Device isn't compliant", fix: 'Conditional Access requires a compliant, Intune-managed device. Enrol the device, or check why it\'s non-compliant in Intune.' },
+  53001: { kind: 'fail', title: 'Device must be domain-joined', fix: 'Conditional Access requires a hybrid-joined (company) device. They\'re probably on a personal device.' },
+  53002: { kind: 'fail', title: 'App not approved', fix: 'Conditional Access only allows approved apps, for example Outlook instead of the phone\'s built-in mail app.' },
+  53003: { kind: 'fail', title: 'Blocked by Conditional Access', fix: 'A Conditional Access policy blocked this sign-in. The policy is listed in the details below; common reasons are the country they\'re in, the device platform, or a legacy app.' },
+  530032: { kind: 'fail', title: 'Blocked by a security policy', fix: 'A tenant security policy blocked the sign-in, often because of user or sign-in risk. Check the account health and the user\'s risk.', action: 'dismissRisk' },
+  53011: { kind: 'fail', title: 'Blocked because of risk in their home tenant', fix: 'Their home organisation flagged the account as risky. They need to sort it out with their own IT team.' },
+  50097: { kind: 'interrupt', title: 'Device authentication required', fix: 'The device was asked to prove its identity. Usually carries on by itself.' },
+  50129: { kind: 'interrupt', title: 'Device needs to be registered', fix: 'The device must be workplace-joined (registered) to access this.' },
+  50155: { kind: 'fail', title: 'Device authentication failed', fix: 'The device record may have been deleted or disabled in Entra. Re-register the device.' },
+  135011: { kind: 'fail', title: 'Device is disabled', fix: 'The device used is disabled in Entra. Re-enable it under Devices if it should have access.' },
+  1002016: { kind: 'fail', title: 'Outdated TLS version', fix: 'The device or app uses TLS 1.0 or 1.1, which Microsoft no longer accepts. Update the app or operating system.' },
+
+  50105: { kind: 'fail', title: "Not assigned to this app", fix: 'The app requires users to be assigned. Add the user or one of their groups under Enterprise apps → the app → Users and groups.' },
+  65001: { kind: 'fail', title: 'App needs consent', fix: "The app hasn't been granted permission. An admin needs to grant consent for it in Enterprise apps." },
+  90094: { kind: 'fail', title: 'Admin consent required', fix: 'The app asked for permissions that need an admin to approve.' },
+  700016: { kind: 'fail', title: "App doesn't exist in this tenant", fix: "The app ID isn't found here. The app may not be installed, or it's set up for a different tenant." },
+  500014: { kind: 'fail', title: 'App is disabled', fix: 'The app is turned off for sign-in. Check Enterprise apps → the app → Properties → Enabled for users to sign in.' },
+  500011: { kind: 'fail', title: 'Resource not found in this tenant', fix: 'The service the app is calling isn\'t set up in this tenant. Usually an app configuration problem.' },
+  50011: { kind: 'fail', title: 'Redirect URL mismatch', fix: 'The app is misconfigured: its reply URL doesn\'t match its registration. The app owner needs to fix it.' },
+  50194: { kind: 'fail', title: "App isn't multi-tenant", fix: "The app is only set up for its own tenant. The app owner needs to change it." },
+  7000218: { kind: 'fail', title: 'App needs a secret or certificate', fix: 'The app is set up as confidential but didn\'t send credentials. The app owner needs to allow public client flows or fix its configuration.' },
+  50196: { kind: 'fail', title: 'Sign-in loop detected', fix: 'The app sent too many sign-in requests in a row. Usually a misbehaving app; clearing its cache or reinstalling it helps.' },
+  50000: { kind: 'fail', title: 'Temporary sign-in service problem', fix: 'A transient problem on Microsoft\'s side. Try again.' },
+
+  50140: { kind: 'info', title: '"Stay signed in?" prompt', fix: 'Harmless: they were asked whether to stay signed in.' },
+  50199: { kind: 'info', title: 'Confirmation prompt', fix: 'Harmless: a security confirmation was shown.' },
+  16000: { kind: 'info', title: 'Account picker shown', fix: 'Harmless: they were asked to choose an account.' },
+  16001: { kind: 'info', title: 'Account picker shown', fix: 'Harmless: they were asked to choose an account.' },
+  50058: { kind: 'info', title: 'Silent sign-in found no session', fix: 'Harmless: an app tried to sign in silently and fell back to asking the user.' },
+  50125: { kind: 'interrupt', title: 'Interrupted for password reset or registration', fix: 'They were sent to reset their password or register security info.' },
+  50133: { kind: 'interrupt', title: 'Session expired after a password change', fix: 'Their password changed, so they have to sign in again.' },
+  50173: { kind: 'interrupt', title: 'Fresh sign-in needed', fix: 'Their password changed or sessions were revoked, so apps holding old tokens must sign in again. Normal after a reset.' },
+  50132: { kind: 'interrupt', title: 'Session no longer valid', fix: 'The session was revoked or the password changed. They need to sign in again.' },
+  70044: { kind: 'interrupt', title: 'Session expired', fix: 'The sign-in session expired. They need to sign in again.' },
+  700082: { kind: 'interrupt', title: 'Signed out after inactivity', fix: "The app hadn't been used for a long time, so its sign-in expired. They need to sign in again." },
+  50089: { kind: 'interrupt', title: 'Took too long to sign in', fix: 'The sign-in page was left open too long. Try again.' },
+  81010: { kind: 'info', title: 'Seamless SSO failed', fix: 'Automatic Windows sign-in didn\'t work (Kerberos ticket expired or invalid), so they were asked for a password instead. Usually harmless.' },
+  81012: { kind: 'info', title: 'Seamless SSO used a different account', fix: 'The Windows account signed in to the PC differs from the one they tried to use.' },
+};
+const SI_KIND = { success: ['success', 'Success'], fail: ['danger', 'Failed'], interrupt: ['info', 'Interrupted'], info: ['', 'Info'] };
+const SI_ACTION = { unblock: ['unlock', 'Unblock sign-in'], reset: ['key', 'Reset password'], revoke: ['zap', 'Revoke sessions'], dismissRisk: ['shield', 'Dismiss risk'], resetMfa: ['refresh', 'Reset MFA'], tap: ['zap', 'Temporary Access Pass'] };
+const errorUrl = (code) => `https://login.microsoftonline.com/error?code=${encodeURIComponent(code)}`;
+
+function explainCode(code, reason = '') {
+  const c = Number(code) || 0;
+  if (!c) return { code: 0, kind: 'success', title: 'Signed in', fix: '' };
+  const k = SIGNIN_CODES[c];
+  if (k) return { code: c, ...k };
+  return { code: c, kind: 'fail', title: reason || `Error ${c}`, fix: "This code isn't in the built-in list. Microsoft's error page has the official description.", unknown: true };
+}
+/** "info" codes (account picker, KMSI) are shown as interruptions in the filter. */
+const siKind = (ex) => (ex.kind === 'info' ? 'interrupt' : ex.kind);
+
+function explainCard(ex, { userId = '', reason = '' } = {}) {
+  const [cls, label] = SI_KIND[ex.kind] || SI_KIND.fail;
+  const act = ex.action && userId && SI_ACTION[ex.action];
+  return `<div class="explain ${ex.kind}">
+    <h4><span class="chip ${cls}"><span class="d"></span>${label}</span>${esc(ex.title)}${ex.code ? `<span class="mono hint">AADSTS${ex.code}</span>` : ''}</h4>
+    ${ex.fix ? `<p>${esc(ex.fix)}</p>` : ''}
+    ${reason && reason !== ex.title ? `<p class="hint" style="margin-top:6px">Microsoft says: ${esc(reason)}</p>` : ''}
+    ${ex.code || act ? `<div class="acts">
+      ${act ? `<button class="btn sm primary" data-si-act="${ex.action}" data-uid="${esc(userId)}">${icon(act[0], 'sm')}${act[1]}</button>` : ''}
+      ${ex.code ? `<button class="btn sm ghost" data-open="${esc(errorUrl(ex.code))}">${icon('external', 'sm')}Microsoft's description</button>` : ''}
+    </div>` : ''}
+  </div>`;
+}
+
+const si = { pick: null, days: 7, rows: [], status: 'all', seq: 0, everyone: true, loaded: false, note: null, limit: 0 };
+
+async function loadSignIns() {
+  const my = ++si.seq;
+  si.loaded = true;
+  const u = si.pick.get();
+  si.everyone = !u;
+  $('#si-summary').innerHTML = '';
+  $('#si-table').innerHTML = '<div class="empty"><div class="spinner"></div><p>Loading sign-ins. Microsoft can take a few seconds to search the logs.</p></div>';
+  if (u) loadHealth(u); else $('#si-health').innerHTML = '';
+  try {
+    const res = await invoke('get_sign_ins', {
+      query: { userId: u?.id || null, days: si.days, failuresOnly: $('#si-failures').checked, includeNonInteractive: $('#si-background').checked, limit: u ? 500 : 1000 },
+    });
+    if (my !== si.seq) return;
+    si.rows = res.records.map((r) => ({ ...r, ex: explainCode(r.errorCode, r.failureReason) }));
+    si.note = res.note;
+    si.limit = res.limit;
+    drawSummary();
+    drawSignIns();
+  } catch (e) {
+    if (my !== si.seq) return;
+    si.rows = [];
+    $('#si-table').innerHTML = emptyState('alert', "Couldn't load sign-in logs", String(e));
+  }
+}
+
+const HEALTH_ORDER = { bad: 0, warn: 1, unknown: 2, ok: 3, info: 4 };
+const HEALTH_ICON = { ok: 'check', bad: 'x', warn: 'alert', info: 'info', unknown: 'help' };
+async function loadHealth(u) {
+  const el = $('#si-health');
+  el.innerHTML = '<div class="card card-pad"><div class="picker-msg"><span class="spinner sm"></span>Checking the account…</div></div>';
+  try {
+    const h = await invoke('sign_in_health', { id: u.id });
+    if (si.pick.get()?.id !== u.id) return;
+    const checks = [...h.checks].sort((a, b) => HEALTH_ORDER[a.level] - HEALTH_ORDER[b.level]);
+    const bad = checks.filter((c) => c.level === 'bad').length;
+    const warn = checks.filter((c) => c.level === 'warn').length;
+    el.innerHTML = `<div class="card results">
+      <div class="results-head"><h3>Account health check</h3>
+        ${bad ? `<span class="chip danger"><span class="d"></span>${bad} problem${bad > 1 ? 's' : ''}</span>` : ''}
+        ${warn ? `<span class="chip warn"><span class="d"></span>${warn} warning${warn > 1 ? 's' : ''}</span>` : ''}
+        ${!bad && !warn ? '<span class="chip success"><span class="d"></span>Nothing wrong with the account</span>' : ''}
+        <span class="spacer"></span>
+        <button class="btn sm" data-si-act="reset" data-uid="${esc(u.id)}">${icon('key', 'sm')}Reset password</button>
+        <button class="btn sm" data-si-act="revoke" data-uid="${esc(u.id)}">${icon('zap', 'sm')}Revoke sessions</button>
+        <button class="btn sm" data-si-act="resetMfa" data-uid="${esc(u.id)}">${icon('refresh', 'sm')}Reset MFA</button>
+        <button class="btn sm" data-si-act="tap" data-uid="${esc(u.id)}">${icon('zap', 'sm')}Temporary Access Pass</button>
+        <button class="btn sm ghost" data-lookup="${esc(u.id)}">${icon('user', 'sm')}Open in lookup</button>
+      </div>
+      <div class="health-list">${checks.map((c) => `<div class="health-row ${c.level}"><div class="st">${icon(HEALTH_ICON[c.level] || 'info', 'sm')}</div>
+        <div class="txt"><b>${esc(c.title)}</b>${c.detail ? `<div>${esc(c.detail)}</div>` : ''}</div>
+        ${c.action && SI_ACTION[c.action] && (c.level === 'bad' || c.level === 'warn') ? `<button class="btn sm primary" data-si-act="${c.action}" data-uid="${esc(u.id)}">${icon(SI_ACTION[c.action][0], 'sm')}${SI_ACTION[c.action][1]}</button>` : ''}
+      </div>`).join('')}</div></div>`;
+  } catch (e) {
+    if (si.pick.get()?.id === u.id) el.innerHTML = `<div class="alert error" style="margin:0 0 18px">${icon('alert', 'sm')}<div>Couldn't run the health check: ${esc(e)}</div></div>`;
+  }
+}
+
+/** Groups failures by error code and spots a few common patterns. */
+function drawSummary() {
+  const el = $('#si-summary');
+  const rows = si.rows;
+  if (!rows.length) { el.innerHTML = ''; return; }
+  const fails = rows.filter((r) => r.ex.kind === 'fail');
+  const ok = rows.filter((r) => r.ex.kind === 'success');
+  const byCode = new Map();
+  for (const r of fails) {
+    const g = byCode.get(r.errorCode) || { ex: r.ex, reason: r.failureReason, count: 0, last: r.time, users: new Set(), ips: new Set(), countries: new Set(), userId: r.userId };
+    g.count++;
+    g.users.add(r.upn);
+    if (r.ip) g.ips.add(r.ip);
+    if (r.location) g.countries.add(r.location.split(', ').pop());
+    byCode.set(r.errorCode, g);
+  }
+  const groups = [...byCode.values()].sort((a, b) => b.count - a.count).slice(0, 6);
+
+  const notes = [];
+  if (!si.everyone) {
+    if (!ok.length && fails.length && !$('#si-failures').checked) notes.push(['warn', `No successful sign-ins in the last ${si.days === 1 ? '24 hours' : si.days + ' days'}, only failures.`]);
+    const latest = rows[0];
+    if (latest && latest.ex.kind === 'success') notes.push(['ok', `Their most recent attempt (${ago(latest.time)}) succeeded, so the problem may already be fixed or limited to one app or device.`]);
+    const pw = byCode.get(50126);
+    if (pw && (pw.ips.size >= 4 || pw.countries.size >= 3)) notes.push(['bad', `Wrong-password attempts came from ${pw.ips.size} IP addresses in ${pw.countries.size} countries. That looks like someone else trying their password, not just the user forgetting it.`]);
+    const mfa = rows.filter((r) => r.errorCode === 50074 || r.errorCode === 50076).length;
+    if (mfa >= 3 && !ok.length) notes.push(['warn', 'They keep getting the MFA prompt without a successful sign-in afterwards, so they\'re probably stuck at the MFA step.']);
+  }
+  if (si.note) notes.push(['warn', si.note]);
+  if (rows.length >= si.limit) notes.push(['info', `Showing the newest ${si.limit} events. Narrow the time range to see further back.`]);
+
+  el.innerHTML = `<div class="card results">
+    <div class="results-head"><h3>${si.everyone ? "What's failing across the tenant" : "What's going wrong"}</h3>
+      <div class="stat-row"><span class="chip">${rows.length} event${rows.length === 1 ? '' : 's'}</span>
+        ${fails.length ? `<span class="chip danger"><span class="d"></span>${fails.length} failed</span>` : ''}
+        ${ok.length ? `<span class="chip success"><span class="d"></span>${ok.length} succeeded</span>` : ''}</div></div>
+    ${notes.map(([lvl, t]) => `<div class="si-note ${lvl}">${icon(HEALTH_ICON[lvl] || 'info', 'sm')}<span>${esc(t)}</span></div>`).join('')}
+    ${groups.length ? groups.map((g) => `<div class="problem">
+        <div class="pcount">${g.count}<small>time${g.count > 1 ? 's' : ''}</small></div>
+        <div class="txt"><b>${esc(g.ex.title)}</b> <span class="mono hint">AADSTS${g.ex.code}</span>
+          <div class="hint">Last ${esc(ago(g.last))}${si.everyone ? ` · ${g.users.size} user${g.users.size > 1 ? 's' : ''}` : ''}${g.ips.size ? ` · ${g.ips.size} IP address${g.ips.size > 1 ? 'es' : ''}` : ''}</div>
+          <div class="fix">${esc(g.ex.fix)}</div></div>
+        <div class="acts">
+          ${!si.everyone && g.ex.action && SI_ACTION[g.ex.action] ? `<button class="btn sm primary" data-si-act="${g.ex.action}" data-uid="${esc(g.userId)}">${icon(SI_ACTION[g.ex.action][0], 'sm')}${SI_ACTION[g.ex.action][1]}</button>` : ''}
+          <button class="btn sm ghost" data-filter-code="${g.ex.code}">Show these</button>
+        </div></div>`).join('')
+      : `<div class="si-note ok">${icon('check', 'sm')}<span>No failed sign-ins in this period.</span></div>`}
+  </div>`;
+}
+
+function siFiltered() {
+  const f = $('#si-filter').value.trim().toLowerCase();
+  return si.rows
+    .map((r, i) => [r, i])
+    .filter(([r]) => (si.status === 'all' || siKind(r.ex) === si.status)
+      && (!f || [r.user, r.upn, r.app, r.resource, r.ip, r.location, r.device.os, r.device.browser, r.device.name, r.clientApp, r.errorCode, r.failureReason, r.ex.title]
+        .some((v) => String(v ?? '').toLowerCase().includes(f))));
+}
+
+const CA_CHIP = { success: ['success', 'Passed'], failure: ['danger', 'Blocked'], notApplied: ['', 'None applied'] };
+function drawSignIns() {
+  const el = $('#si-table');
+  if (!si.rows.length) {
+    el.innerHTML = emptyState('activity', 'No sign-ins found', si.everyone
+      ? 'Nothing matched in this period.'
+      : "No attempts were recorded in this period. If they say they tried, check they're typing the right username, or include background sign-ins.");
+    return;
+  }
+  const rows = siFiltered();
+  const shown = rows.slice(0, 1000);
+  el.innerHTML = `<div class="table-wrap" style="max-height:calc(100vh - 200px)"><table class="clickable"><thead><tr>
+    <th>When</th>${si.everyone ? '<th>User</th>' : ''}<th>Result</th><th>App</th><th>What happened</th><th>Location / IP</th><th>Device</th><th>Conditional Access</th></tr></thead><tbody>
+    ${shown.map(([r, i]) => {
+      const [kc, kl] = SI_KIND[r.ex.kind] || SI_KIND.fail;
+      const ca = CA_CHIP[r.ca] || ['', r.ca || '—'];
+      const dev = [r.device.os, r.device.browser].filter(Boolean).join(' · ');
+      return `<tr data-i="${i}">
+        <td style="white-space:nowrap">${esc(fmtDate(r.time))}<div class="sub">${esc(ago(r.time))}${r.interactive ? '' : ' · background'}</div></td>
+        ${si.everyone ? `<td>${esc(r.user)}<div class="sub">${esc(r.upn)}</div></td>` : ''}
+        <td><span class="chip ${kc}"><span class="d"></span>${kl}</span></td>
+        <td>${esc(r.app)}${r.resource && r.resource !== r.app ? `<div class="sub">${esc(r.resource)}</div>` : ''}</td>
+        <td>${r.ex.kind === 'success'
+          ? `Signed in${r.authRequirement === 'multiFactorAuthentication' ? '<div class="sub">with MFA</div>' : ''}`
+          : `<b>${esc(r.ex.title)}</b><div class="sub mono">${r.errorCode}</div>`}</td>
+        <td>${esc(r.location || '—')}<div class="sub mono">${esc(r.ip)}</div></td>
+        <td>${esc(dev || '—')}<div class="sub">${r.device.compliant === true ? 'Compliant' : r.device.managed === true ? 'Managed' : r.device.name ? esc(r.device.name) : ''}</div></td>
+        <td>${ca[1] === '—' ? '<span class="sub">—</span>' : `<span class="chip ${ca[0]}">${esc(ca[1])}</span>`}</td></tr>`;
+    }).join('')}
+    </tbody></table></div>
+    ${rows.length > shown.length ? `<div class="hint" style="padding:12px 16px">Showing ${shown.length} of ${rows.length}. Export to see everything.</div>` : ''}
+    ${!rows.length ? '<div class="hint" style="padding:16px">No sign-ins match the filter.</div>' : ''}`;
+}
+
+const yesNo = (v) => (v === true ? 'Yes' : v === false ? 'No' : '');
+function ticketText(r) {
+  return [
+    `Sign-in ${r.ex.kind === 'success' ? 'succeeded' : 'problem'}: ${r.user} (${r.upn})`,
+    `Time: ${fmtDate(r.time)} (${r.time})`,
+    `App: ${r.app}${r.resource ? ' → ' + r.resource : ''}`,
+    `Result: ${r.errorCode ? `AADSTS${r.errorCode} - ${r.ex.title}` : 'Success'}`,
+    r.failureReason ? `Microsoft's reason: ${r.failureReason}` : '',
+    r.ex.fix ? `Likely fix: ${r.ex.fix}` : '',
+    `IP / location: ${r.ip} ${r.location ? '(' + r.location + ')' : ''}`,
+    `Device: ${[r.device.os, r.device.browser, r.device.name].filter(Boolean).join(', ')}`,
+    `Conditional Access: ${r.ca}${r.policies.filter((p) => p.result === 'failure').map((p) => ` - blocked by "${p.name}"`).join('')}`,
+    `Correlation ID: ${r.correlationId}`,
+    `Request ID: ${r.id}`,
+  ].filter(Boolean).join('\n');
+}
+
+const POLICY_CHIP = { success: ['success', 'Applied'], failure: ['danger', 'Blocked'], reportOnlySuccess: ['info', 'Report-only: pass'], reportOnlyFailure: ['warn', 'Report-only: would block'], reportOnlyInterrupted: ['info', 'Report-only: interrupted'], notApplied: ['', 'Not applied'] };
+function signInDetail(r) {
+  const applied = r.policies.filter((p) => p.result && p.result !== 'notEnabled' && p.result !== 'notApplied');
+  const notApplied = r.policies.filter((p) => p.result === 'notApplied').length;
+  const risky = r.risk.level && r.risk.level !== 'none' && r.risk.level !== 'hidden';
+  const grants = (p) => [...(p.grant || []), ...(p.session || [])].filter(Boolean).join(', ');
+  openModal({
+    title: `Sign-in ${fmtDate(r.time)}`,
+    wide: true,
+    body: `<div class="stack si-detail">
+      ${explainCard(r.ex, { userId: r.userId, reason: r.failureReason })}
+      <div class="section"><h4>Sign-in</h4>${kvGrid([
+        ['User', `${esc(r.user)}<div class="hint">${esc(r.upn)}</div>`, true], ['App', r.app], ['Resource', r.resource !== r.app ? r.resource : ''],
+        ['Client', r.clientApp], ['Type', r.interactive ? 'Interactive (the user signed in)' : 'Background (an app refreshed its sign-in)'],
+        ['MFA', r.authRequirement === 'multiFactorAuthentication' ? 'Required' : r.authRequirement === 'singleFactorAuthentication' ? 'Not required' : ''],
+        ['IP address', `<span class="mono">${esc(r.ip)}</span>`, true], ['Location', r.location],
+        ['Additional details', r.additionalDetails],
+      ])}</div>
+      <div class="section"><h4>Device</h4>${kvGrid([
+        ['Name', r.device.name], ['Operating system', r.device.os], ['Browser', r.device.browser],
+        ['Join type', r.device.trustType], ['Compliant', yesNo(r.device.compliant)], ['Managed', yesNo(r.device.managed)],
+      ])}</div>
+      ${r.authDetails.length ? `<div class="section"><h4>Authentication steps</h4><div class="policy-list">${r.authDetails.map((a) => `<div class="policy-row">
+        <span class="chip ${a.succeeded === true ? 'success' : a.succeeded === false ? 'danger' : ''}">${a.succeeded === true ? 'OK' : a.succeeded === false ? 'Failed' : '—'}</span>
+        <div><b>${esc(a.method || 'Unknown method')}</b><div class="hint">${esc(a.detail)}</div></div></div>`).join('')}</div></div>` : ''}
+      ${risky ? `<div class="section"><h4>${icon('shield', 'sm')}Risk</h4>${kvGrid([['Risk during sign-in', r.risk.level], ['State', r.risk.state], ['Detail', r.risk.detail !== 'none' ? r.risk.detail : '']])}</div>` : ''}
+      <div class="section"><h4>Conditional Access <span class="count">${applied.length}</span></h4>
+        ${applied.length ? `<div class="policy-list">${applied.map((p) => {
+          const [c, l] = POLICY_CHIP[p.result] || ['', p.result];
+          return `<div class="policy-row"><span class="chip ${c}">${esc(l)}</span><div><b>${esc(p.name)}</b>${grants(p) ? `<div class="hint">Requires: ${esc(grants(p))}</div>` : ''}</div></div>`;
+        }).join('')}</div>` : '<span class="hint">No policies applied to this sign-in.</span>'}
+        ${notApplied ? `<div class="hint" style="margin-top:8px">${notApplied} other polic${notApplied > 1 ? 'ies' : 'y'} didn't apply.</div>` : ''}</div>
+      <div class="section"><h4>IDs for Microsoft support</h4>${kvGrid([
+        ['Correlation ID', copyCell(r.correlationId), true], ['Request ID', copyCell(r.id), true],
+      ])}</div>
+    </div>`,
+    actions: [
+      { label: 'Copy JSON', value: () => { copy(JSON.stringify(r.raw, null, 2)); return undefined; } },
+      { label: 'Copy for ticket', value: () => { copy(ticketText(r), 'Summary copied'); return undefined; } },
+      { label: 'Close', kind: 'primary', value: null },
+    ],
+    onMount: (m) => m.addEventListener('click', (e) => {
+      const t = e.target.closest('[data-copy],[data-open],[data-si-act]');
+      if (!t) return;
+      if (t.dataset.copy) copy(t.dataset.copy);
+      else if (t.dataset.open) invoke('open_url', { url: t.dataset.open }).catch((err) => toast(String(err), 'error'));
+      else if (t.dataset.siAct) siAction(t.dataset.siAct, t.dataset.uid);
+    }),
+  });
+}
+
+async function siAction(act, id) {
+  if (!id) return;
+  try {
+    const u = await invoke('get_user_details', { id }).then((d) => d.user);
+    const name = esc(u.displayName);
+    if (act === 'unblock') {
+      if (!(await confirmModal({ title: 'Unblock sign-in?', body: `<b>${name}</b> will be able to sign in again.`, confirm: 'Unblock' }))) return;
+      await invoke('set_account_enabled', { id, enabled: true });
+      toast(`Unblocked ${u.displayName}`, 'success');
+    } else if (act === 'reset') {
+      await resetPasswordModal(u);
+    } else if (act === 'revoke') {
+      if (!(await confirmModal({ title: 'Revoke all sessions?', body: `Signs <b>${name}</b> out of every app and device. Useful after a password reset so devices stop using the old one.`, confirm: 'Revoke sessions', danger: true }))) return;
+      await invoke('revoke_sessions', { id });
+      toast(`Revoked sessions for ${u.displayName}`, 'success');
+    } else if (act === 'dismissRisk') {
+      if (!(await confirmModal({ title: 'Dismiss user risk?', body: `Clears the Identity Protection risk on <b>${name}</b>, so risk-based policies stop blocking them. Only do this once you're sure the account is safe, for example after resetting the password.`, confirm: 'Dismiss risk', danger: true }))) return;
+      await invoke('dismiss_user_risk', { id });
+      toast(`Dismissed risk for ${u.displayName}`, 'success');
+    } else if (act === 'resetMfa' || act === 'tap') {
+      return mfaAction(act === 'resetMfa' ? 'reset' : 'tap', u); // reloads the health check itself
+    } else return;
+    if (si.pick.get()?.id === id) loadHealth(si.pick.get());
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+
+function decodeError() {
+  const raw = $('#si-code').value.trim();
+  const out = $('#si-code-out');
+  if (!raw) { out.innerHTML = ''; return; }
+  const m = raw.match(/(?:AADSTS)?\s*(\d{4,7})/i);
+  if (!m) { out.innerHTML = '<span class="hint">Couldn\'t find an error number in that. Codes look like AADSTS50126.</span>'; return; }
+  out.innerHTML = explainCard(explainCode(m[1]));
+}
+
+function exportSignIns() {
+  if (!si.rows.length) return toast('Load some sign-ins first', 'error');
+  const rows = siFiltered().map(([r]) => r);
+  saveCsv(`sign-ins-${si.everyone ? 'tenant' : slug(rows[0]?.upn || si.pick.get()?.userPrincipalName)}-${stamp()}.csv`,
+    ['time', 'user', 'userPrincipalName', 'app', 'resource', 'result', 'errorCode', 'problem', 'failureReason', 'ipAddress', 'location', 'operatingSystem', 'browser', 'clientApp', 'interactive', 'conditionalAccess', 'blockingPolicies', 'correlationId', 'requestId'],
+    rows.map((r) => [r.time, r.user, r.upn, r.app, r.resource, SI_KIND[r.ex.kind]?.[1] || r.ex.kind, r.errorCode, r.errorCode ? r.ex.title : '', r.failureReason, r.ip, r.location,
+      r.device.os, r.device.browser, r.clientApp, r.interactive, r.ca, r.policies.filter((p) => p.result === 'failure').map((p) => p.name).join('; '), r.correlationId, r.id].map((v) => csvCell(v))));
+}
+
+function initSignIns() {
+  si.pick = userPicker($('#si-picker'), {
+    onChange: (u) => {
+      $('#si-picker-hint').classList.toggle('hidden', !!u);
+      if (!u) $('#si-failures').checked = true;
+      loadSignIns();
+    },
+  });
+  $('#si-failures').checked = true;
+  $('#si-range').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-d]');
+    if (!b) return;
+    si.days = +b.dataset.d;
+    $$('#si-range button').forEach((x) => x.classList.toggle('active', x === b));
+    loadSignIns();
+  });
+  $('#si-failures').addEventListener('change', loadSignIns);
+  $('#si-background').addEventListener('change', loadSignIns);
+  $('#si-refresh').addEventListener('click', loadSignIns);
+  $('#si-export').addEventListener('click', exportSignIns);
+  $('#si-filter').addEventListener('input', drawSignIns);
+  $('#si-status').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-f]');
+    if (!b) return;
+    si.status = b.dataset.f;
+    $$('#si-status button').forEach((x) => x.classList.toggle('active', x === b));
+    drawSignIns();
+  });
+  $('#si-code-go').addEventListener('click', decodeError);
+  $('#si-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') decodeError(); });
+  $('#si-table').addEventListener('click', (e) => {
+    const tr = e.target.closest('tr[data-i]');
+    if (tr) signInDetail(si.rows[+tr.dataset.i]);
+  });
+  $('#view-signins').addEventListener('click', (e) => {
+    const t = e.target.closest('[data-si-act],[data-lookup],[data-open],[data-filter-code]');
+    if (!t || t.closest('#si-table')) return;
+    if (t.dataset.siAct) siAction(t.dataset.siAct, t.dataset.uid);
+    else if (t.dataset.lookup) { showView('lookup'); selectUser(t.dataset.lookup); }
+    else if (t.dataset.open) invoke('open_url', { url: t.dataset.open }).catch((err) => toast(String(err), 'error'));
+    else if (t.dataset.filterCode) {
+      $('#si-filter').value = t.dataset.filterCode;
+      si.status = 'all';
+      $$('#si-status button').forEach((x) => x.classList.toggle('active', x.dataset.f === 'all'));
+      drawSignIns();
+      $('#si-table').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  });
+}
+
+// ------------------------------------------------------------------ activity log
+let auditRows = [], auditOutcome = 'all';
+async function loadAudit() {
+  try {
+    auditRows = await invoke('read_audit', { limit: 5000 });
+  } catch (e) {
+    auditRows = [];
+    toast(String(e), 'error');
+  }
+  drawAudit();
+}
+function auditFiltered() {
+  const f = $('#audit-filter').value.trim().toLowerCase();
+  return auditRows.filter((r) => (auditOutcome === 'all' || r.outcome === auditOutcome)
+    && (!f || [r.tenant, r.actor, r.action, r.target, r.detail].some((v) => String(v || '').toLowerCase().includes(f))));
+}
+function drawAudit() {
+  const rows = auditFiltered();
+  const el = $('#audit-table');
+  if (!auditRows.length) {
+    el.innerHTML = emptyState('list', 'Nothing logged yet', 'Changes you make with Tenant Toolkit (in any tenant) are recorded here.');
+    return;
+  }
+  const shown = rows.slice(0, 1000);
+  el.innerHTML = `<div class="table-wrap" style="max-height:calc(100vh - 260px)"><table><thead><tr>
+    <th>When</th><th>Outcome</th><th>Action</th><th>Target</th><th>Tenant</th><th>Admin</th><th>Details</th></tr></thead><tbody>
+    ${shown.map((r) => `<tr><td style="white-space:nowrap">${esc(fmtDate(r.time))}<div class="sub">${esc(ago(r.time))}</div></td>
+      <td><span class="chip ${r.outcome === 'success' ? 'success' : 'failed'}"><span class="d"></span>${r.outcome === 'success' ? 'Done' : 'Failed'}</span></td>
+      <td>${esc(r.action)}</td><td class="mono">${esc(r.target)}</td><td>${esc(r.tenant)}</td><td class="sub">${esc(r.actor)}</td>
+      <td class="msg">${esc(r.detail)}</td></tr>`).join('')}
+    </tbody></table></div>
+    ${rows.length > shown.length ? `<div class="hint" style="padding:12px 16px">Showing the latest ${shown.length} of ${rows.length}. Export to see everything.</div>` : ''}
+    ${!rows.length ? '<div class="hint" style="padding:16px">No entries match the filter.</div>' : ''}`;
+}
+
+// ------------------------------------------------------------------ wiring
+async function init() {
+  hydrateIcons();
+  try {
+    app.settings = await invoke('get_settings');
+  } catch {
+    app.settings = {};
+  }
+  applyTheme(app.settings.theme || 'dark');
+  invoke('app_version').then((v) => $$('.app-version').forEach((el) => (el.textContent = `v${v}`))).catch(() => {});
+  $('#login-account').value = app.settings.lastAccount || '';
+  $('#login-tenant').value = app.settings.tenant || '';
+  $('#login-client').value = app.settings.clientId || '';
+  $('#login-client').placeholder = await invoke('default_client_id');
+  $('#invite-redirect').value = app.settings.inviteRedirectUrl || '';
+  if (app.settings.clientId) $('#login-form details').open = true;
+
+  listen('progress', (e) => onProgress(e.payload));
+  listen('exchange-auth', (e) => { if (e.payload?.pending) toast('Approve the Exchange Online sign-in in your browser', 'info'); });
+
+  // login
+  $('#login-form').addEventListener('submit', doLogin);
+  $('#login-cancel').addEventListener('click', () => invoke('cancel_login'));
+  $('#login-other').addEventListener('click', () => { showForm = true; renderLoginPanels(); $('#login-account').focus(); });
+  $('#login-back').addEventListener('click', () => {
+    if (app.adding && app.session) {
+      $('#login').classList.add('hidden');
+      $('#app').classList.remove('hidden');
+      app.adding = false;
+    } else {
+      showForm = false;
+      renderLoginPanels();
+    }
+  });
+  $('#profile-list').addEventListener('click', async (e) => {
+    const rm = e.target.closest('[data-remove]');
+    if (rm) {
+      e.stopPropagation();
+      const p = app.profiles.find((x) => x.id === rm.dataset.remove);
+      if (!(await confirmModal({ title: 'Forget this account?', body: `Removes <b>${esc(p?.account)}</b> (${esc(p?.tenantName)}) and its saved sign-in from this device.`, confirm: 'Forget', danger: true }))) return;
+      await invoke('remove_profile', { profileId: rm.dataset.remove });
+      showLogin({ adding: app.adding });
+      return;
+    }
+    const item = e.target.closest('[data-profile]');
+    if (item) loginWithProfile(item.dataset.profile);
+  });
+
+  // shell
+  $$('.nav-item').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
+  $('#theme-btn').addEventListener('click', () => {
+    const t = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    applyTheme(t);
+    invoke('set_theme', { theme: t });
+  });
+  $('#logout-btn').addEventListener('click', async () => {
+    if (!(await confirmModal({ title: 'Sign out?', body: `Signs out of <b>${esc(app.session?.tenantName)}</b> and forgets the saved sign-in on this device. Other tenants stay signed in.`, confirm: 'Sign out' }))) return;
+    await invoke('logout');
+    location.reload();
+  });
+  $('#account-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleAccountMenu(); });
+  $('#account-menu').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const sw = e.target.closest('[data-switch]');
+    if (sw) return switchTo(sw.dataset.switch);
+    if (e.target.closest('[data-add]')) { toggleAccountMenu(false); showLogin({ adding: true }); }
+  });
+  document.addEventListener('click', () => $('#account-menu').classList.add('hidden'));
+
+  // lookup
+  lookupEmpty();
+  const q = $('#lookup-q');
+  q.addEventListener('input', () => {
+    clearTimeout(lookup.timer);
+    const v = q.value.trim();
+    if (v.length < 2) return;
+    lookup.timer = setTimeout(() => runLookup(v), 400);
+  });
+  q.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && q.value.trim()) {
+      clearTimeout(lookup.timer);
+      runLookup(q.value.trim());
+    }
+  });
+  $('#lookup-results').addEventListener('click', (e) => {
+    const r = e.target.closest('[data-id]');
+    if (r) selectUser(r.dataset.id);
+  });
+  $('#lookup-detail').addEventListener('click', (e) => {
+    const t = e.target.closest('[data-copy],[data-open],[data-user],[data-act]');
+    if (!t) return;
+    if (t.dataset.copy) copy(t.dataset.copy);
+    else if (t.dataset.open) invoke('open_url', { url: t.dataset.open }).catch((err) => toast(String(err), 'error'));
+    else if (t.dataset.user) selectUser(t.dataset.user);
+    else if (t.dataset.act) userAction(t.dataset.act);
+  });
+  $('#lookup-detail').addEventListener('click', (e) => {
+    const t = e.target.closest('[data-mfa]');
+    if (t && lookup.detail) mfaAction(t.dataset.mfa, lookup.detail.user, t.dataset);
+    const dev = e.target.closest('[data-device]');
+    if (dev) openDevice(dev.dataset.device);
+    if (!lookup.detail) return;
+    const u = lookup.detail.user;
+    const refresh = () => selectUser(u.id, { keepScroll: true });
+    const mb = e.target.closest('[data-mbx]');
+    if (mb) return mailboxModal(u.userPrincipalName, u.displayName, mb.dataset.mbx);
+    const tr = e.target.closest('[data-trace]');
+    if (tr) return openTrace({ recipient: tr.dataset.trace });
+    const rm = e.target.closest('[data-gremove]');
+    if (rm) return removeFromGroup(rm.dataset.gremove, rm.dataset.gname, u.id, u.displayName, refresh);
+    if (e.target.closest('[data-gadd]')) return addToGroupModal(u.id, u.displayName, refresh);
+    const g = e.target.closest('[data-group]');
+    if (g) return groupModal(g.dataset.group, refresh);
+    const aa = e.target.closest('[data-app-act]');
+    if (aa) {
+      const a = aa.dataset.appAct;
+      if (a === 'assign') return assignAppModal(u);
+      if (a === 'intune') return intuneInstallModal({ kind: 'user', id: u.id, name: u.displayName, refresh });
+      if (a === 'remove') return removeAppAccess(u, aa.dataset.aid, aa.dataset.aname);
+    }
+  });
+  $('#lookup-detail').addEventListener('input', (e) => {
+    if (!e.target.matches('[data-group-filter]')) return;
+    const f = e.target.value.trim().toLowerCase();
+    $$('.group-row', $('#lookup-detail')).forEach((r) => r.classList.toggle('hidden', f && !r.dataset.name.includes(f)));
+  });
+
+  // sign-in logs
+  initSignIns();
+
+  // devices, overview, recycle bin
+  initDevices();
+  initOverview();
+  initRecycle();
+  initTrace();
+  initShared();
+  initEntraAudit();
+  initUpdates();
+
+  // add to group
+  groupPick = groupPicker($('#group-picker'));
+  $('#group-users').addEventListener('input', updateGroupCount);
+  $('#group-import').addEventListener('click', () => importUsersCsv($('#group-users'), updateGroupCount));
+  $('#group-clear').addEventListener('click', () => { $('#group-users').value = ''; updateGroupCount(); $('#group-results').innerHTML = ''; });
+  $('#group-mode').addEventListener('click', (e) => { const b = e.target.closest('[data-mode]'); if (b) setGroupMode(b.dataset.mode); });
+  $('#group-validate').addEventListener('click', () => runGroup(true));
+  $('#group-run').addEventListener('click', () => runGroup(false));
+
+  // invite
+  inviteGroupPick = groupPicker($('#invite-group-picker'));
+  $('#invite-list').addEventListener('input', updateInviteCount);
+  $('#invite-import').addEventListener('click', importInviteCsv);
+  $('#invite-template').addEventListener('click', () => saveCsv('guest-invite-template.csv', ['email', 'displayName'], [['alex@fabrikam.com', 'Alex Wilber'], ['megan@northwind.com', 'Megan Bowen']]));
+  $('#invite-clear').addEventListener('click', () => { $('#invite-list').value = ''; updateInviteCount(); $('#invite-results').innerHTML = ''; });
+  $('#invite-send').addEventListener('change', (e) => $('#invite-msg-wrap').classList.toggle('hidden', !e.target.checked));
+  $('#invite-validate').addEventListener('click', () => runInvite(true));
+  $('#invite-run').addEventListener('click', () => runInvite(false));
+
+  // create: mode
+  $('#create-mode').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-mode]');
+    if (!b) return;
+    $$('#create-mode button').forEach((x) => x.classList.toggle('active', x === b));
+    $('#create-single').classList.toggle('hidden', b.dataset.mode !== 'single');
+    $('#create-bulk').classList.toggle('hidden', b.dataset.mode !== 'bulk');
+  });
+
+  // create: single
+  copyPick = userPicker($('#copy-picker'), { placeholder: 'Search for a colleague in the same role…', onChange: onCopyFrom });
+  $('#copy-summary').addEventListener('change', (e) => {
+    if (e.target.matches('[data-cg]')) copyGroups[+e.target.dataset.cg].include = e.target.checked;
+  });
+  singleGroupPick = groupPicker($('#single-group-picker'));
+  singleSkus = skuList($('#single-skus'), { compact: true });
+  app.skuLists.push(singleSkus);
+  fval('givenName').addEventListener('input', autoFill);
+  fval('surname').addEventListener('input', autoFill);
+  fval('displayName').addEventListener('input', (e) => (e.target.dataset.touched = e.target.value ? '1' : ''));
+  fval('alias').addEventListener('input', (e) => (e.target.dataset.touched = e.target.value ? '1' : ''));
+  form().addEventListener('submit', (e) => e.preventDefault());
+  $('#single-pw-show').addEventListener('click', () => {
+    const p = fval('password');
+    p.type = p.type === 'password' ? 'text' : 'password';
+  });
+  $('#single-pw-gen').addEventListener('click', async () => {
+    fval('password').value = await invoke('generate_password');
+    fval('password').type = 'text';
+  });
+  $('#single-tap').addEventListener('change', (e) => $('#single-tap-life').classList.toggle('hidden', !e.target.checked));
+  $('#single-reset').addEventListener('click', resetSingle);
+  $('#single-validate').addEventListener('click', () => runSingle(true));
+  $('#single-run').addEventListener('click', () => runSingle(false));
+  $('#single-result').addEventListener('click', (e) => {
+    const t = e.target.closest('[data-copy],[data-lookup],[data-another]');
+    if (!t) return;
+    if (t.dataset.copy) copy(t.dataset.copy);
+    else if (t.dataset.lookup) {
+      showView('lookup');
+      selectUser(t.dataset.lookup);
+    } else resetSingle();
+  });
+
+  // create: bulk
+  bulkGroupPick = groupPicker($('#bulk-group-picker'));
+  bulkSkus = skuList($('#bulk-skus'), { compact: true });
+  app.skuLists.push(bulkSkus);
+  const drop = $('#bulk-drop');
+  drop.addEventListener('click', async () => {
+    const f = await pickFile();
+    if (f) loadBulkCsv(f.name, f.text);
+  });
+  drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', () => drop.classList.remove('over'));
+  drop.addEventListener('drop', async (e) => {
+    e.preventDefault();
+    drop.classList.remove('over');
+    const f = e.dataTransfer.files[0];
+    if (f) loadBulkCsv(f.name, await f.text());
+  });
+  $('#bulk-template').addEventListener('click', bulkTemplate);
+  ['#bulk-domain', '#bulk-usage', '#bulk-force'].forEach((s) => $(s).addEventListener('change', renderBulkPreview));
+  $('#bulk-validate').addEventListener('click', () => runBulk(true));
+  $('#bulk-run').addEventListener('click', () => runBulk(false));
+
+  // licences
+  licSkus = skuList($('#lic-skus'));
+  app.skuLists.push(licSkus);
+  $('#lic-mode').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-mode]');
+    if (!b) return;
+    licMode = b.dataset.mode;
+    $$('#lic-mode button').forEach((x) => x.classList.toggle('active', x === b));
+    $('#lic-run span').textContent = licMode === 'add' ? 'Assign licences' : 'Remove licences';
+    $('#lic-run').classList.toggle('primary', licMode === 'add');
+    $('#lic-run').classList.toggle('danger', licMode === 'remove');
+  });
+  $('#lic-users').addEventListener('input', updateLicCount);
+  $('#lic-import').addEventListener('click', () => importUsersCsv($('#lic-users'), updateLicCount));
+  $('#lic-clear').addEventListener('click', () => { $('#lic-users').value = ''; updateLicCount(); $('#lic-results').innerHTML = ''; });
+  $('#lic-refresh').addEventListener('click', async () => { await loadSkus(); toast('Licence counts refreshed', 'success'); });
+  $('#lic-validate').addEventListener('click', () => runLicenses(true));
+  $('#lic-run').addEventListener('click', () => runLicenses(false));
+
+  // offboarding
+  offPick = userPicker($('#off-picker'), { onChange: onOffUser });
+  renderOffSteps();
+  $('#off-steps').addEventListener('change', syncOoo);
+  $('#off-run').addEventListener('click', runOffboard);
+
+  // activity log
+  $('#audit-filter').addEventListener('input', drawAudit);
+  $('#audit-outcome').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-f]');
+    if (!b) return;
+    auditOutcome = b.dataset.f;
+    $$('#audit-outcome button').forEach((x) => x.classList.toggle('active', x === b));
+    drawAudit();
+  });
+  $('#audit-refresh').addEventListener('click', loadAudit);
+  $('#audit-folder').addEventListener('click', () => invoke('open_audit_folder').catch((e) => toast(String(e), 'error')));
+  $('#audit-export').addEventListener('click', () => {
+    const rows = auditFiltered();
+    saveCsv(`tenant-toolkit-activity-${stamp()}.csv`, ['time', 'tenant', 'tenantId', 'actor', 'action', 'target', 'outcome', 'detail'],
+      rows.map((r) => ['time', 'tenant', 'tenantId', 'actor', 'action', 'target', 'outcome', 'detail'].map((k) => csvCell(r[k]))));
+  });
+
+  // Stop the webview navigating away if a file is dropped outside the drop zone.
+  window.addEventListener('dragover', (e) => e.preventDefault());
+  window.addEventListener('drop', (e) => e.preventDefault());
+
+  // ---- start: resume an open session (after a reload), else restore the saved sign-in
+  const cur = await invoke('current_session').catch(() => null);
+  if (cur) return enterApp(cur);
+  await showLogin();
+  const last = app.profiles.find((p) => p.id === app.settings.lastProfile && p.remember);
+  if (last) {
+    setLoginWaiting(true);
+    try {
+      enterApp(await invoke('switch_profile', { profileId: last.id, interactiveOk: false }));
+    } catch (e) {
+      setLoginWaiting(false);
+      showLoginError(`Couldn't restore the saved sign-in for ${last.account}: ${e}. Click the account to sign in again.`);
+    }
+  } else {
+    ($('#login-form').classList.contains('hidden') ? $('.profile-item') : $('#login-account').value ? $('#login-btn') : $('#login-account'))?.focus();
+  }
+}
+
+init();

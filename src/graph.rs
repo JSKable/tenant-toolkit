@@ -1,0 +1,249 @@
+//! Thin Microsoft Graph client: token refresh, throttling retries, paging and
+//! JSON batching ($batch, 20 requests per call).
+
+use crate::auth;
+use crate::state::AppState;
+use reqwest::Method;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
+
+pub async fn access_token(state: &AppState) -> Result<String, String> {
+    let mut guard = state.session.lock().await;
+    let s = guard.as_mut().ok_or("Not signed in")?;
+    if s.tokens.expires_at <= Instant::now() + Duration::from_secs(120) {
+        let rt = s
+            .tokens
+            .refresh_token
+            .clone()
+            .ok_or("Your session expired. Please sign in again.")?;
+        s.tokens = auth::refresh(&state.http, &s.cfg, &rt).await?;
+        // Refresh tokens rotate; keep the stored copy current.
+        if s.remember {
+            if let Some(new_rt) = &s.tokens.refresh_token {
+                let _ = crate::vault::save(&crate::vault::graph_key(&s.info.profile_id), new_rt);
+            }
+        }
+    }
+    Ok(s.tokens.access_token.clone())
+}
+
+pub fn error_message(body: &Value) -> String {
+    let msg = body["error"]["message"].as_str().unwrap_or("");
+    let code = body["error"]["code"].as_str().unwrap_or("");
+    match (msg.is_empty(), code.is_empty()) {
+        (false, _) => msg.to_string(),
+        (true, false) => code.to_string(),
+        _ => "Unknown error".to_string(),
+    }
+}
+
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers.get("Retry-After")?.to_str().ok()?.trim().parse().ok()
+}
+
+pub async fn request(state: &AppState, method: Method, path: &str, body: Option<&Value>, eventual: bool) -> Result<Value, String> {
+    request_with(state, method, path, body, eventual, &[]).await
+}
+
+/// BitLocker and LAPS APIs refuse requests that don't name the calling client.
+pub const CLIENT_HEADERS: [(&str, &str); 2] = [("ocp-client-name", "Tenant Toolkit"), ("ocp-client-version", env!("CARGO_PKG_VERSION"))];
+
+pub async fn request_with(
+    state: &AppState,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+    eventual: bool,
+    headers: &[(&str, &str)],
+) -> Result<Value, String> {
+    let url = if path.starts_with("https://") { path.to_string() } else { format!("{GRAPH}{path}") };
+    for attempt in 0..5u32 {
+        let token = access_token(state).await?;
+        let mut rb = state.http.request(method.clone(), &url).bearer_auth(&token);
+        if eventual {
+            rb = rb.header("ConsistencyLevel", "eventual");
+        }
+        for (k, v) in headers {
+            rb = rb.header(*k, *v);
+        }
+        if let Some(b) = body {
+            rb = rb.json(b);
+        }
+        let resp = rb.send().await.map_err(|e| format!("Network error: {e}"))?;
+        let status = resp.status().as_u16();
+        if matches!(status, 429 | 503 | 504) {
+            let wait = retry_after(resp.headers()).unwrap_or(2u64.pow(attempt)).min(30);
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            continue;
+        }
+        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let parsed: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::Null) };
+        if (200..300).contains(&status) {
+            return Ok(parsed);
+        }
+        return Err(error_message(&parsed));
+    }
+    Err("Microsoft Graph is throttling requests. Try again shortly.".into())
+}
+
+pub async fn get(state: &AppState, path: &str) -> Result<Value, String> {
+    request(state, Method::GET, path, None, false).await
+}
+
+pub async fn get_eventual(state: &AppState, path: &str) -> Result<Value, String> {
+    request(state, Method::GET, path, None, true).await
+}
+
+pub async fn post(state: &AppState, path: &str, body: &Value) -> Result<Value, String> {
+    request(state, Method::POST, path, Some(body), false).await
+}
+
+pub async fn patch(state: &AppState, path: &str, body: &Value) -> Result<Value, String> {
+    request(state, Method::PATCH, path, Some(body), false).await
+}
+
+/// Follows @odata.nextLink until all pages (or `max_items`) are collected.
+pub async fn get_all(state: &AppState, path: &str, eventual: bool, max_items: usize) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let mut next = Some(path.to_string());
+    while let Some(p) = next.take() {
+        let page = request(state, Method::GET, &p, None, eventual).await?;
+        if let Some(items) = page["value"].as_array() {
+            out.extend(items.iter().cloned());
+        }
+        if out.len() >= max_items {
+            out.truncate(max_items);
+            break;
+        }
+        next = page["@odata.nextLink"].as_str().map(|s| s.to_string());
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+pub struct BatchItem {
+    pub method: &'static str,
+    pub url: String,
+    pub body: Option<Value>,
+}
+
+impl BatchItem {
+    pub fn get(url: impl Into<String>) -> Self {
+        Self { method: "GET", url: url.into(), body: None }
+    }
+    pub fn post(url: impl Into<String>, body: Value) -> Self {
+        Self { method: "POST", url: url.into(), body: Some(body) }
+    }
+    pub fn put(url: impl Into<String>, body: Value) -> Self {
+        Self { method: "PUT", url: url.into(), body: Some(body) }
+    }
+    pub fn delete(url: impl Into<String>) -> Self {
+        Self { method: "DELETE", url: url.into(), body: None }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchResult {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl BatchResult {
+    pub fn ok(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+    pub fn error(&self) -> String {
+        if self.status == 0 {
+            return self.body.as_str().unwrap_or("Request failed").to_string();
+        }
+        error_message(&self.body)
+    }
+}
+
+/// Runs requests through Graph JSON batching. Results are returned in input order.
+/// Individually throttled requests are retried. `progress` is called with the
+/// number of completed requests after each chunk.
+pub async fn batch<F: Fn(usize)>(state: &AppState, items: Vec<BatchItem>, progress: F) -> Vec<BatchResult> {
+    let mut results: Vec<Option<BatchResult>> = vec![None; items.len()];
+
+    for chunk_start in (0..items.len()).step_by(20) {
+        let chunk_end = (chunk_start + 20).min(items.len());
+        let mut pending: Vec<usize> = (chunk_start..chunk_end).collect();
+
+        for round in 0..5u32 {
+            if pending.is_empty() {
+                break;
+            }
+            let requests: Vec<Value> = pending
+                .iter()
+                .map(|&i| {
+                    let it = &items[i];
+                    let mut r = json!({ "id": i.to_string(), "method": it.method, "url": it.url });
+                    if let Some(b) = &it.body {
+                        r["body"] = b.clone();
+                        r["headers"] = json!({ "Content-Type": "application/json" });
+                    }
+                    r
+                })
+                .collect();
+
+            let resp = post(state, "/$batch", &json!({ "requests": requests })).await;
+            let resp = match resp {
+                Ok(v) => v,
+                Err(e) => {
+                    for &i in &pending {
+                        results[i] = Some(BatchResult { status: 0, body: Value::String(e.clone()) });
+                    }
+                    pending.clear();
+                    break;
+                }
+            };
+
+            let mut by_id: HashMap<usize, (u16, Value, u64)> = HashMap::new();
+            if let Some(arr) = resp["responses"].as_array() {
+                for r in arr {
+                    let id: usize = r["id"].as_str().and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+                    let status = r["status"].as_u64().unwrap_or(0) as u16;
+                    let ra = r["headers"]["Retry-After"]
+                        .as_str()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                    by_id.insert(id, (status, r["body"].clone(), ra));
+                }
+            }
+
+            let mut retry = Vec::new();
+            let mut wait = 0u64;
+            for &i in &pending {
+                match by_id.remove(&i) {
+                    Some((status, _, ra)) if matches!(status, 429 | 503 | 504) && round < 4 => {
+                        wait = wait.max(ra.max(2u64.pow(round + 1)));
+                        retry.push(i);
+                    }
+                    Some((status, body, _)) => results[i] = Some(BatchResult { status, body }),
+                    None => results[i] = Some(BatchResult { status: 0, body: Value::String("No response for request".into()) }),
+                }
+            }
+            pending = retry;
+            if !pending.is_empty() {
+                tokio::time::sleep(Duration::from_secs(wait.min(30))).await;
+            }
+        }
+        for &i in &pending {
+            results[i] = Some(BatchResult { status: 429, body: json!({"error": {"message": "Throttled by Microsoft Graph"}}) });
+        }
+        progress(chunk_end);
+    }
+    results
+        .into_iter()
+        .map(|r| r.unwrap_or(BatchResult { status: 0, body: Value::String("Not executed".into()) }))
+        .collect()
+}
+
+/// Encodes a path segment (UPN, object id).
+pub fn seg(v: &str) -> String {
+    urlencoding::encode(v).into_owned()
+}

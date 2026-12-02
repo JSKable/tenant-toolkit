@@ -1,0 +1,593 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tenant Toolkit</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+
+<!-- ============================== LOGIN ============================== -->
+<div id="login" class="login-screen">
+  <div class="login-bg"><span></span><span></span><span></span></div>
+  <div class="login-card">
+    <img class="logo" src="logo.svg" alt="" />
+    <h1>Tenant Toolkit</h1>
+    <p id="login-intro">Sign in with a Microsoft Entra admin account to look up users and manage guests, groups and accounts.</p>
+
+    <div id="login-profiles" class="hidden">
+      <div class="profile-list" id="profile-list"></div>
+      <button class="btn ghost block-sm" id="login-other" type="button"><svg class="i sm" data-icon="userPlus"></svg>Use another account</button>
+    </div>
+
+    <form id="login-form" class="login-form" autocomplete="off">
+      <label class="field">Account
+        <input id="login-account" type="email" placeholder="admin@contoso.com" spellcheck="false" />
+      </label>
+      <label class="field">Tenant <span class="opt">optional, detected from your account's domain</span>
+        <input id="login-tenant" type="text" placeholder="contoso.onmicrosoft.com or tenant ID" spellcheck="false" />
+      </label>
+      <details>
+        <summary>Advanced</summary>
+        <div>
+          <label class="field">Application (client) ID
+            <input id="login-client" type="text" spellcheck="false" />
+          </label>
+          <span class="hint">Defaults to Microsoft Graph Command Line Tools. To use your own app registration,
+            make it a public client with the redirect URI <span class="mono">http://localhost</span>.</span>
+        </div>
+      </details>
+      <label class="switch"><input type="checkbox" id="login-remember" checked /><span class="track"></span>Keep me signed in on this device</label>
+      <button class="btn primary block" type="submit" id="login-btn">
+        <svg class="i" viewBox="0 0 24 24"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 17l5-5-5-5"/><path d="M15 12H4"/></svg>
+        Sign in with Microsoft
+      </button>
+      <button class="btn ghost hidden" type="button" id="login-back">Back</button>
+    </form>
+
+    <div id="login-waiting" class="login-waiting hidden">
+      <div class="spinner"></div>
+      <h3>Signing in…</h3>
+      <p>If a Microsoft sign-in page opens in your browser, finish signing in there and come back.</p>
+      <button class="btn" id="login-cancel" type="button">Cancel</button>
+    </div>
+
+    <div id="login-error" class="alert error hidden"></div>
+    <div class="login-foot">Uses delegated Microsoft Graph permissions, so you can only do what your own admin roles allow.
+      Remembered sign-ins are stored in the system credential store, never in plain files.
+      <span class="app-version"></span></div>
+  </div>
+</div>
+
+<!-- ============================== APP SHELL ============================== -->
+<div id="app" class="shell hidden">
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="logo.svg" alt="" />
+      <div><b>Tenant Toolkit</b><small>Microsoft Graph <span class="app-version"></span></small></div>
+    </div>
+    <nav class="nav">
+      <button class="nav-item" data-view="overview"><svg class="i" data-icon="home"></svg>Overview</button>
+      <button class="nav-item active" data-view="lookup"><svg class="i" data-icon="user"></svg>User lookup</button>
+      <button class="nav-item" data-view="signins"><svg class="i" data-icon="activity"></svg>Sign-in logs</button>
+      <button class="nav-item" data-view="entraaudit"><svg class="i" data-icon="file"></svg>Entra audit log</button>
+      <button class="nav-item" data-view="devices"><svg class="i" data-icon="laptop"></svg>Devices</button>
+      <div class="nav-label">Exchange</div>
+      <button class="nav-item" data-view="trace"><svg class="i" data-icon="mail"></svg>Message trace</button>
+      <button class="nav-item" data-view="shared"><svg class="i" data-icon="inbox"></svg>Shared mailboxes</button>
+      <div class="nav-label">Bulk actions</div>
+      <button class="nav-item" data-view="group"><svg class="i" data-icon="users"></svg>Group membership</button>
+      <button class="nav-item" data-view="invite"><svg class="i" data-icon="mail"></svg>Invite guests</button>
+      <button class="nav-item" data-view="create"><svg class="i" data-icon="userPlus"></svg>Create accounts</button>
+      <button class="nav-item" data-view="licenses"><svg class="i" data-icon="badge"></svg>Licences</button>
+      <div class="nav-label">Lifecycle</div>
+      <button class="nav-item" data-view="offboard"><svg class="i" data-icon="userMinus"></svg>Offboard user</button>
+      <button class="nav-item" data-view="recycle"><svg class="i" data-icon="trash"></svg>Recycle bin</button>
+      <button class="nav-item" data-view="audit"><svg class="i" data-icon="list"></svg>Activity log</button>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="update-banner hidden" id="update-banner"></div>
+      <div class="account-wrap">
+        <button class="tenant-card" id="account-btn" title="Switch tenant or account">
+          <div class="avatar sm" id="me-avatar">?</div>
+          <div class="who"><b id="tenant-name">Tenant</b><span id="me-upn"></span></div>
+          <svg class="i sm chev" data-icon="chevrons"></svg>
+        </button>
+        <div class="account-menu hidden" id="account-menu"></div>
+      </div>
+      <div class="foot-actions">
+        <button class="btn sm ghost icon" id="settings-btn" title="Settings and updates"><svg class="i sm" data-icon="gear"></svg></button>
+        <button class="btn sm ghost" id="theme-btn" title="Toggle theme"><svg class="i sm" data-icon="moon"></svg><span>Theme</span></button>
+        <button class="btn sm ghost" id="logout-btn" title="Sign out"><svg class="i sm" data-icon="logout"></svg><span>Sign out</span></button>
+      </div>
+    </div>
+  </aside>
+
+  <main class="content">
+
+    <!-- ---------------- USER LOOKUP ---------------- -->
+    <section class="view active" id="view-lookup">
+      <header class="view-head">
+        <div><h1>User lookup</h1><p>Search by name, UPN, email address or object ID.</p></div>
+      </header>
+      <div class="search-bar">
+        <svg class="i lg" data-icon="search"></svg>
+        <input id="lookup-q" type="text" placeholder="Start typing a name or address…" spellcheck="false" autocomplete="off" />
+        <span id="lookup-spin" class="spinner sm hidden"></span>
+        <kbd>Enter</kbd>
+      </div>
+      <div class="lookup-grid">
+        <div class="card list-card" id="lookup-results"></div>
+        <div class="card detail-card" id="lookup-detail"></div>
+      </div>
+    </section>
+
+    <!-- ---------------- DEVICES ---------------- -->
+    <section class="view" id="view-devices">
+      <header class="view-head">
+        <div><h1>Devices</h1><p>Find an Intune device by name, serial number or user, then see why it's non-compliant, get its recovery keys, or act on it.</p></div>
+        <span class="spacer"></span>
+        <div class="seg" id="dev-tabs"><button class="active" data-t="managed"><svg class="i sm" data-icon="laptop"></svg>Managed devices</button><button data-t="autopilot"><svg class="i sm" data-icon="zap"></svg>Autopilot</button></div>
+      </header>
+      <div id="dev-autopilot" class="hidden">
+        <div class="search-bar" style="height:44px">
+          <svg class="i" data-icon="search"></svg>
+          <input id="ap-filter" type="text" placeholder="Filter by serial number, model, group tag or user…" spellcheck="false" />
+          <span id="ap-count" class="hint"></span>
+          <button class="btn sm ghost" id="ap-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+        </div>
+        <div class="card results" id="ap-table"></div>
+      </div>
+      <div id="dev-managed">
+      <div class="search-bar">
+        <svg class="i lg" data-icon="search"></svg>
+        <input id="dev-q" type="text" placeholder="Device name, serial number, or a person's name or email…" spellcheck="false" autocomplete="off" />
+        <span id="dev-spin" class="spinner sm hidden"></span>
+        <kbd>Enter</kbd>
+      </div>
+      <div class="lookup-grid">
+        <div class="card list-card" id="dev-results"></div>
+        <div class="card detail-card" id="dev-detail"></div>
+      </div>
+      </div>
+    </section>
+
+    <!-- ---------------- MESSAGE TRACE ---------------- -->
+    <section class="view" id="view-trace">
+      <header class="view-head">
+        <div><h1>Message trace</h1><p>Did the email arrive? Search mail flow by sender, recipient and date to see what happened to it.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm" id="mt-export"><svg class="i sm" data-icon="download"></svg>Export CSV</button>
+      </header>
+      <div class="card card-pad stack" style="margin-bottom:18px">
+        <div class="grid-3">
+          <label class="field">From <span class="opt">sender address, or *@domain.com</span><input type="text" id="mt-sender" spellcheck="false" placeholder="someone@example.com" /></label>
+          <label class="field">To <span class="opt">recipient address, or *@domain.com</span><input type="text" id="mt-recipient" spellcheck="false" placeholder="megan@contoso.com" /></label>
+          <label class="field">Subject contains <span class="opt">optional</span><input type="text" id="mt-subject" spellcheck="false" /></label>
+        </div>
+        <div class="mt-row">
+          <div class="seg sm" id="mt-range"><button data-h="24" class="active">24 hours</button><button data-h="48">2 days</button><button data-h="168">7 days</button><button data-h="240">10 days</button><button data-h="custom">Custom</button></div>
+          <span id="mt-custom" class="mt-custom hidden">
+            <input type="datetime-local" id="mt-start" /> <span class="hint">to</span> <input type="datetime-local" id="mt-end" />
+          </span>
+          <select id="mt-status" style="width:auto">
+            <option value="">Any status</option><option value="Delivered">Delivered</option><option value="Failed">Failed</option>
+            <option value="Pending">Pending</option><option value="Quarantined">Quarantined</option><option value="FilteredAsSpam">Filtered as spam</option>
+            <option value="Expanded">Expanded (distribution list)</option><option value="GettingStatus">Getting status</option>
+          </select>
+          <span class="spacer"></span>
+          <button class="btn primary" id="mt-run"><svg class="i sm" data-icon="search"></svg>Search</button>
+        </div>
+        <span class="hint">Exchange keeps 90 days of history and each search can cover up to 10 days. Messages can take a few minutes to appear. Needs an Exchange admin role.</span>
+      </div>
+      <div class="card results" id="mt-results"></div>
+    </section>
+
+    <!-- ---------------- SHARED MAILBOXES ---------------- -->
+    <section class="view" id="view-shared">
+      <header class="view-head">
+        <div><h1>Shared mailboxes</h1><p>Create shared mailboxes and manage who can open them, send from them, and how full they are.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm ghost" id="sm-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+        <button class="btn sm primary" id="sm-new"><svg class="i sm" data-icon="plus"></svg>New shared mailbox</button>
+      </header>
+      <div class="search-bar" style="height:44px">
+        <svg class="i" data-icon="search"></svg>
+        <input id="sm-filter" type="text" placeholder="Filter by name or address…" spellcheck="false" />
+        <span id="sm-count" class="hint"></span>
+      </div>
+      <div class="card results" id="sm-table"></div>
+    </section>
+
+    <!-- ---------------- ENTRA AUDIT LOG ---------------- -->
+    <section class="view" id="view-entraaudit">
+      <header class="view-head">
+        <div><h1>Entra audit log</h1><p>Who changed what in the directory, such as who removed someone from a group or reset a password.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm" id="ea-export"><svg class="i sm" data-icon="download"></svg>Export CSV</button>
+      </header>
+      <div class="card card-pad stack" style="margin-bottom:18px">
+        <div class="grid-3">
+          <div class="field">Changes to <span class="opt">user or group</span><div id="ea-target"></div></div>
+          <div class="field">Made by <span class="opt">optional</span><div id="ea-by"></div></div>
+          <label class="field">Activity <span class="opt">optional, pick from the list</span>
+            <input type="text" id="ea-activity" list="ea-activities" spellcheck="false" placeholder="e.g. Remove member from group" />
+            <datalist id="ea-activities"></datalist></label>
+        </div>
+        <div class="mt-row">
+          <div class="seg sm" id="ea-range"><button data-d="1">24 hours</button><button data-d="7" class="active">7 days</button><button data-d="30">30 days</button></div>
+          <select id="ea-category" style="width:auto">
+            <option value="">Any category</option><option value="UserManagement">Users</option><option value="GroupManagement">Groups</option>
+            <option value="RoleManagement">Admin roles</option><option value="ApplicationManagement">Apps</option><option value="Device">Devices</option>
+            <option value="Policy">Policies</option><option value="DirectoryManagement">Directory</option>
+          </select>
+          <span class="spacer"></span>
+          <button class="btn primary" id="ea-run"><svg class="i sm" data-icon="search"></svg>Search</button>
+        </div>
+        <span class="hint">Entra keeps 7 days of audit history (30 days with Entra ID P1 or P2).</span>
+      </div>
+      <div class="search-bar hidden" style="height:44px" id="ea-filter-bar">
+        <svg class="i" data-icon="search"></svg>
+        <input id="ea-filter" type="text" placeholder="Filter results…" spellcheck="false" />
+      </div>
+      <div class="card results" id="ea-results"></div>
+    </section>
+
+    <!-- ---------------- OVERVIEW ---------------- -->
+    <section class="view" id="view-overview">
+      <header class="view-head">
+        <div><h1 id="ov-title">Overview</h1><p>Is Microsoft 365 healthy, and what needs attention in this tenant.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm ghost" id="ov-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+        <button class="btn sm" id="ov-export-users"><svg class="i sm" data-icon="download"></svg>Export users report</button>
+      </header>
+      <div id="ov-health"></div>
+      <div id="ov-tiles" class="tiles"></div>
+      <div class="grid-2" id="ov-grid">
+        <div class="card results" id="ov-licences"></div>
+        <div class="card results" id="ov-roles"></div>
+      </div>
+      <div class="card results" id="ov-inactive" style="margin-top:18px"></div>
+      <div class="card results" id="ov-messages" style="margin-top:18px"></div>
+    </section>
+
+    <!-- ---------------- RECYCLE BIN ---------------- -->
+    <section class="view" id="view-recycle">
+      <header class="view-head">
+        <div><h1>Recycle bin</h1><p>Deleted users and Microsoft 365 groups can be restored for 30 days, with their licences, group memberships and data.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm ghost" id="rb-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+      </header>
+      <div class="search-bar" style="height:44px">
+        <svg class="i" data-icon="search"></svg>
+        <input id="rb-filter" type="text" placeholder="Filter by name or address…" spellcheck="false" />
+        <div class="seg sm" id="rb-kind"><button class="active" data-k="user">Users</button><button data-k="group">Groups</button></div>
+      </div>
+      <div class="card results" id="rb-table"></div>
+    </section>
+
+    <!-- ---------------- ADD TO GROUP ---------------- -->
+    <section class="view" id="view-group">
+      <header class="view-head">
+        <div><h1>Group membership</h1><p>Paste or import a list of users and add them to, or remove them from, a security or Microsoft 365 group in one go.</p></div>
+        <span class="spacer"></span>
+        <div class="seg" id="group-mode"><button class="active" data-mode="add"><svg class="i sm" data-icon="userPlus"></svg>Add</button><button data-mode="remove"><svg class="i sm" data-icon="userMinus"></svg>Remove</button></div>
+      </header>
+      <div class="grid-2">
+        <div class="card card-pad">
+          <div class="step-head"><span class="step-num">1</span><h3>Choose the group</h3></div>
+          <div id="group-picker"></div>
+        </div>
+        <div class="card card-pad">
+          <div class="step-head"><span class="step-num">2</span><h3 id="group-users-title">Users to add</h3><span class="spacer"></span>
+            <button class="btn sm ghost" id="group-import"><svg class="i sm" data-icon="upload"></svg>Import CSV</button>
+            <button class="btn sm ghost" id="group-clear"><svg class="i sm" data-icon="x"></svg>Clear</button>
+          </div>
+          <textarea id="group-users" spellcheck="false" placeholder="One per line: UPN, email address or object ID&#10;jane.doe@contoso.com&#10;john.smith@contoso.com"></textarea>
+          <div class="counter"><span><b id="group-count">0</b> unique entries</span></div>
+        </div>
+      </div>
+      <div class="action-bar">
+        <span class="hint">Validate checks each user exists and whether they're already a member, without changing anything.</span>
+        <button class="btn" id="group-validate"><svg class="i sm" data-icon="check"></svg>Validate</button>
+        <button class="btn primary" id="group-run"><svg class="i sm" data-icon="users"></svg><span>Add to group</span></button>
+      </div>
+      <div id="group-progress"></div>
+      <div id="group-results"></div>
+    </section>
+
+    <!-- ---------------- INVITE GUESTS ---------------- -->
+    <section class="view" id="view-invite">
+      <header class="view-head">
+        <div><h1>Invite guests</h1><p>Send B2B invitations to external users, individually or in bulk.</p></div>
+      </header>
+      <div class="grid-2">
+        <div class="card card-pad stack">
+          <div class="step-head" style="margin-bottom:2px"><span class="step-num">1</span><h3>Invitation settings</h3></div>
+          <label class="field">Redirect URL after redemption
+            <input id="invite-redirect" type="url" placeholder="https://myapplications.microsoft.com" spellcheck="false" />
+          </label>
+          <label class="switch"><input type="checkbox" id="invite-send" checked /><span class="track"></span>Send invitation email</label>
+          <label class="field" id="invite-msg-wrap">Personal message <span class="opt">optional</span>
+            <textarea id="invite-msg" style="min-height:80px;font-family:var(--font);font-size:13.5px" placeholder="Hi! You've been invited to collaborate with us…"></textarea>
+          </label>
+          <label class="switch"><input type="checkbox" id="invite-skip" checked /><span class="track"></span>Skip people who are already guests</label>
+          <div class="field">Also add to group <span class="opt">optional</span></div>
+          <div id="invite-group-picker"></div>
+        </div>
+        <div class="card card-pad">
+          <div class="step-head"><span class="step-num">2</span><h3>Guests</h3><span class="spacer"></span>
+            <button class="btn sm ghost" id="invite-template"><svg class="i sm" data-icon="download"></svg>Template</button>
+            <button class="btn sm ghost" id="invite-import"><svg class="i sm" data-icon="upload"></svg>Import CSV</button>
+            <button class="btn sm ghost" id="invite-clear"><svg class="i sm" data-icon="x"></svg>Clear</button>
+          </div>
+          <textarea id="invite-list" spellcheck="false" style="min-height:300px" placeholder="One per line: email, Display Name&#10;alex@fabrikam.com, Alex Wilber&#10;Megan Bowen <megan@northwind.com>"></textarea>
+          <div class="counter"><span><b id="invite-count">0</b> guests</span><span id="invite-invalid"></span></div>
+        </div>
+      </div>
+      <div class="action-bar">
+        <span class="hint">Validate checks addresses and flags people who already have an account, without sending anything.</span>
+        <button class="btn" id="invite-validate"><svg class="i sm" data-icon="check"></svg>Validate</button>
+        <button class="btn primary" id="invite-run"><svg class="i sm" data-icon="mail"></svg>Send invitations</button>
+      </div>
+      <div id="invite-progress"></div>
+      <div id="invite-results"></div>
+    </section>
+
+    <!-- ---------------- CREATE ACCOUNTS ---------------- -->
+    <section class="view" id="view-create">
+      <header class="view-head">
+        <div><h1>Create accounts</h1><p>Create member accounts one at a time or from a CSV file.</p></div>
+        <span class="spacer"></span>
+        <div class="seg" id="create-mode">
+          <button class="active" data-mode="single"><svg class="i sm" data-icon="user"></svg>Single</button>
+          <button data-mode="bulk"><svg class="i sm" data-icon="users"></svg>Bulk (CSV)</button>
+        </div>
+      </header>
+
+      <!-- single -->
+      <div id="create-single">
+        <form class="card" id="single-form" autocomplete="off">
+          <div class="form-section copy-from">
+            <h3><svg class="i sm" data-icon="copy"></svg>Copy from an existing user <span class="hint">optional: fills in job details, manager, licences and groups</span></h3>
+            <div id="copy-picker" style="max-width:560px"></div>
+            <div id="copy-summary"></div>
+          </div>
+          <div class="form-section">
+            <h3><svg class="i sm" data-icon="user"></svg>Identity</h3>
+            <div class="grid-3">
+              <label class="field">First name<input type="text" name="givenName" /></label>
+              <label class="field">Last name<input type="text" name="surname" /></label>
+              <label class="field">Display name<input type="text" name="displayName" placeholder="Auto from first + last" /></label>
+            </div>
+            <div class="grid-2" style="margin-top:14px">
+              <label class="field">Username
+                <div class="input-group">
+                  <input type="text" name="alias" spellcheck="false" placeholder="first.last" />
+                  <span class="addon">@</span>
+                  <select name="domain" id="single-domain"></select>
+                </div>
+              </label>
+              <label class="field">Usage location <span class="opt">needed for licensing</span>
+                <input type="text" name="usageLocation" maxlength="2" placeholder="AU" style="text-transform:uppercase" />
+              </label>
+            </div>
+          </div>
+          <div class="form-section">
+            <h3><svg class="i sm" data-icon="key"></svg>Password &amp; sign-in</h3>
+            <div class="grid-2">
+              <label class="field">Password
+                <div class="input-group">
+                  <input type="password" name="password" id="single-password" spellcheck="false" />
+                  <button type="button" class="btn icon" id="single-pw-show" title="Show"><svg class="i sm" data-icon="eye"></svg></button>
+                  <button type="button" class="btn" id="single-pw-gen" title="Generate"><svg class="i sm" data-icon="sparkle"></svg>Generate</button>
+                </div>
+              </label>
+              <div class="stack" style="justify-content:flex-end;gap:12px;padding-bottom:4px">
+                <label class="switch"><input type="checkbox" name="forceChangePassword" checked /><span class="track"></span>Require password change at first sign-in</label>
+                <label class="switch"><input type="checkbox" name="accountEnabled" checked /><span class="track"></span>Account enabled</label>
+              </div>
+            </div>
+            <div class="tap-opt">
+              <label class="switch"><input type="checkbox" name="issueTap" id="single-tap" /><span class="track"></span>Issue a Temporary Access Pass so they can set up MFA or a passkey on day one</label>
+              <select id="single-tap-life" class="hidden" title="Valid for">
+                <option value="60">Valid for 1 hour</option><option value="240">Valid for 4 hours</option><option value="480" selected>Valid for 8 hours</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-section">
+            <h3><svg class="i sm" data-icon="briefcase"></svg>Job info <span class="hint">optional</span></h3>
+            <div class="grid-3">
+              <label class="field">Job title<input type="text" name="jobTitle" /></label>
+              <label class="field">Department<input type="text" name="department" /></label>
+              <label class="field">Company<input type="text" name="companyName" /></label>
+              <label class="field">Office<input type="text" name="officeLocation" /></label>
+              <label class="field">Employee ID<input type="text" name="employeeId" /></label>
+              <label class="field">Mobile phone<input type="text" name="mobilePhone" /></label>
+              <label class="field">City<input type="text" name="city" /></label>
+              <label class="field">Country<input type="text" name="country" /></label>
+              <label class="field">Manager <span class="opt">UPN or email</span><input type="text" name="manager" spellcheck="false" /></label>
+            </div>
+          </div>
+          <div class="form-section">
+            <h3><svg class="i sm" data-icon="badge"></svg>Licences <span class="hint">optional, needs a usage location</span></h3>
+            <div id="single-skus"></div>
+          </div>
+          <div class="form-section">
+            <h3><svg class="i sm" data-icon="users"></svg>Group <span class="hint">optional</span></h3>
+            <div id="single-group-picker" style="max-width:560px"></div>
+          </div>
+        </form>
+        <div class="action-bar">
+          <span class="hint">A strong password is generated if you leave it blank.</span>
+          <button class="btn" id="single-reset" type="button">Reset</button>
+          <button class="btn" id="single-validate" type="button"><svg class="i sm" data-icon="check"></svg>Validate</button>
+          <button class="btn primary" id="single-run" type="button"><svg class="i sm" data-icon="userPlus"></svg>Create account</button>
+        </div>
+        <div id="single-result"></div>
+      </div>
+
+      <!-- bulk -->
+      <div id="create-bulk" class="hidden">
+        <div class="grid-2">
+          <div class="card card-pad">
+            <div class="step-head"><span class="step-num">1</span><h3>Upload CSV</h3><span class="spacer"></span>
+              <button class="btn sm ghost" id="bulk-template"><svg class="i sm" data-icon="download"></svg>Template</button>
+            </div>
+            <div class="dropzone" id="bulk-drop">
+              <div class="ico"><svg class="i lg" data-icon="file"></svg></div>
+              <b>Drop a CSV here or click to browse</b>
+              <span>Columns: displayName, givenName, surname, userPrincipalName, password, usageLocation, jobTitle, department, manager…</span>
+            </div>
+            <div id="bulk-file-info" class="counter"></div>
+          </div>
+          <div class="card card-pad stack">
+            <div class="step-head" style="margin-bottom:2px"><span class="step-num">2</span><h3>Defaults</h3></div>
+            <label class="field">Domain for usernames without @
+              <select id="bulk-domain"></select>
+            </label>
+            <label class="field">Usage location when blank <span class="opt">optional</span>
+              <input type="text" id="bulk-usage" maxlength="2" placeholder="AU" style="text-transform:uppercase" />
+            </label>
+            <label class="switch"><input type="checkbox" id="bulk-force" checked /><span class="track"></span>Require password change (unless the CSV says otherwise)</label>
+            <div class="field">Add everyone to group <span class="opt">optional</span></div>
+            <div id="bulk-group-picker"></div>
+            <div class="field">Assign licences to everyone <span class="opt">optional</span></div>
+            <div id="bulk-skus"></div>
+          </div>
+        </div>
+        <div id="bulk-preview"></div>
+        <div class="action-bar">
+          <span class="hint">Passwords left blank are generated. Export the results to hand out credentials.</span>
+          <button class="btn" id="bulk-validate"><svg class="i sm" data-icon="check"></svg>Validate</button>
+          <button class="btn primary" id="bulk-run"><svg class="i sm" data-icon="userPlus"></svg>Create accounts</button>
+        </div>
+        <div id="bulk-progress"></div>
+        <div id="bulk-results"></div>
+      </div>
+    </section>
+
+    <!-- ---------------- LICENCES ---------------- -->
+    <section class="view" id="view-licenses">
+      <header class="view-head">
+        <div><h1>Licences</h1><p>Assign or remove licences for many users at once.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm ghost" id="lic-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh counts</button>
+      </header>
+      <div class="grid-2">
+        <div class="card card-pad">
+          <div class="step-head"><span class="step-num">1</span><h3>Choose licences</h3><span class="spacer"></span>
+            <div class="seg sm" id="lic-mode"><button class="active" data-mode="add">Assign</button><button data-mode="remove">Remove</button></div>
+          </div>
+          <div id="lic-skus"></div>
+        </div>
+        <div class="card card-pad">
+          <div class="step-head"><span class="step-num">2</span><h3>Users</h3><span class="spacer"></span>
+            <button class="btn sm ghost" id="lic-import"><svg class="i sm" data-icon="upload"></svg>Import CSV</button>
+            <button class="btn sm ghost" id="lic-clear"><svg class="i sm" data-icon="x"></svg>Clear</button>
+          </div>
+          <textarea id="lic-users" spellcheck="false" placeholder="One per line: UPN, email address or object ID"></textarea>
+          <div class="counter"><span><b id="lic-count">0</b> unique entries</span></div>
+        </div>
+      </div>
+      <div class="action-bar">
+        <span class="hint">Users need a usage location before a licence can be assigned. Licences inherited from a group can't be removed here.</span>
+        <button class="btn" id="lic-validate"><svg class="i sm" data-icon="check"></svg>Validate</button>
+        <button class="btn primary" id="lic-run"><svg class="i sm" data-icon="badge"></svg><span>Assign licences</span></button>
+      </div>
+      <div id="lic-progress"></div>
+      <div id="lic-results"></div>
+    </section>
+
+    <!-- ---------------- OFFBOARD ---------------- -->
+    <section class="view" id="view-offboard">
+      <header class="view-head">
+        <div><h1>Offboard a user</h1><p>Lock the account, keep the mailbox and clean up access, in one guided run.</p></div>
+      </header>
+      <div class="grid-2">
+        <div class="card card-pad stack">
+          <div class="step-head" style="margin-bottom:2px"><span class="step-num">1</span><h3>Who's leaving?</h3></div>
+          <div id="off-picker"></div>
+          <div id="off-summary"></div>
+        </div>
+        <div class="card card-pad">
+          <div class="step-head"><span class="step-num">2</span><h3>Steps</h3></div>
+          <div class="checklist" id="off-steps"></div>
+          <div id="off-ooo" class="stack" style="margin-top:14px">
+            <label class="field">Automatic reply (internal)
+              <textarea id="off-msg-int" class="plain" style="min-height:70px" placeholder="Thanks for your email. I've left the company; please contact …"></textarea>
+            </label>
+            <label class="field">Automatic reply (external) <span class="opt">blank = same as internal</span>
+              <textarea id="off-msg-ext" class="plain" style="min-height:70px"></textarea>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="action-bar">
+        <span class="hint">Steps marked <span class="chip info">Exchange</span> need an Exchange admin role and may open a one-off browser sign-in for Exchange Online.</span>
+        <button class="btn primary" id="off-run"><svg class="i sm" data-icon="userMinus"></svg>Start offboarding</button>
+      </div>
+      <div id="off-results"></div>
+    </section>
+
+    <!-- ---------------- SIGN-IN LOGS ---------------- -->
+    <section class="view" id="view-signins">
+      <header class="view-head">
+        <div><h1>Sign-in logs</h1><p>Find out why someone can't sign in: what they tried, what went wrong, and how to fix it.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm ghost" id="si-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+        <button class="btn sm" id="si-export"><svg class="i sm" data-icon="download"></svg>Export CSV</button>
+      </header>
+      <div class="grid-2 si-top">
+        <div class="card card-pad stack">
+          <div class="step-head" style="margin-bottom:2px"><span class="step-num">1</span><h3>Who's having trouble?</h3></div>
+          <div id="si-picker"></div>
+          <span class="hint" id="si-picker-hint">Leave empty to see failed sign-ins for everyone in the tenant.</span>
+          <div class="si-controls">
+            <div class="seg sm" id="si-range"><button data-d="1">24 hours</button><button class="active" data-d="7">7 days</button><button data-d="30">30 days</button></div>
+            <label class="switch"><input type="checkbox" id="si-failures" /><span class="track"></span>Problems only</label>
+            <label class="switch" title="Apps refreshing their tokens in the background, such as Outlook or Teams on a phone"><input type="checkbox" id="si-background" /><span class="track"></span>Include background sign-ins</label>
+          </div>
+        </div>
+        <div class="card card-pad stack">
+          <div class="step-head" style="margin-bottom:2px"><span class="step-num"><svg class="i sm" data-icon="info"></svg></span><h3>Decode an error code</h3></div>
+          <span class="hint">Got a screenshot with an AADSTS code? Paste it, or the whole error message, here.</span>
+          <div class="input-group"><input type="text" id="si-code" placeholder="e.g. AADSTS50126 or 53003" spellcheck="false" autocomplete="off" /><button class="btn" id="si-code-go">Explain</button></div>
+          <div id="si-code-out"></div>
+        </div>
+      </div>
+      <div id="si-health"></div>
+      <div id="si-summary"></div>
+      <div class="search-bar" style="height:44px">
+        <svg class="i" data-icon="search"></svg>
+        <input id="si-filter" type="text" placeholder="Filter by app, IP, location, device or error…" spellcheck="false" />
+        <div class="seg sm" id="si-status"><button class="active" data-f="all">All</button><button data-f="fail">Failed</button><button data-f="interrupt">Interrupted</button><button data-f="success">Succeeded</button></div>
+      </div>
+      <div class="card results" id="si-table"></div>
+    </section>
+
+    <!-- ---------------- ACTIVITY LOG ---------------- -->
+    <section class="view" id="view-audit">
+      <header class="view-head">
+        <div><h1>Activity log</h1><p>Every change made with this app on this device, across all tenants.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm ghost" id="audit-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+        <button class="btn sm ghost" id="audit-folder"><svg class="i sm" data-icon="folder"></svg>Open folder</button>
+        <button class="btn sm" id="audit-export"><svg class="i sm" data-icon="download"></svg>Export CSV</button>
+      </header>
+      <div class="search-bar" style="height:44px">
+        <svg class="i" data-icon="search"></svg>
+        <input id="audit-filter" type="text" placeholder="Filter by user, action, tenant or admin…" spellcheck="false" />
+        <div class="seg sm" id="audit-outcome"><button class="active" data-f="all">All</button><button data-f="success">Succeeded</button><button data-f="failed">Failed</button></div>
+      </div>
+      <div class="card results" id="audit-table"></div>
+    </section>
+  </main>
+</div>
+
+<input type="file" id="file-input" accept=".csv,.txt,text/csv" class="hidden" />
+<div id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>
