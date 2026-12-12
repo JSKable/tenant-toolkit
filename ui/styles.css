@@ -92,7 +92,7 @@ h1, h2, h3 { margin: 0; font-weight: 650; letter-spacing: -.01em; }
 
 label.field { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--text-2); }
 label.field .opt { font-weight: 400; color: var(--muted); }
-.input, input[type=text], input[type=email], input[type=password], input[type=url], select, textarea {
+.input, input[type=text], input[type=email], input[type=password], input[type=url], input[type=number], input[type=datetime-local], select, textarea {
   width: 100%; height: 38px; padding: 0 12px; border-radius: var(--radius-sm);
   background: var(--bg-2); border: 1px solid var(--border); outline: none;
   transition: border-color .15s, box-shadow .15s; font-weight: 400; font-size: 14px;
@@ -650,3 +650,30 @@ tr.clickable:hover td { background: var(--surface-2); }
   .grid-2 { grid-template-columns: 1fr; }
   .grid-3 { grid-template-columns: 1fr 1fr; }
 }
+
+/* ---- Exchange: addresses, distribution lists, quarantine ---- */
+.addr-list, .dl-members { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 11px; overflow: hidden; }
+.dl-members { max-height: 340px; overflow-y: auto; margin-top: 8px; }
+.addr-row { display: flex; align-items: center; gap: 8px; padding: 7px 10px 7px 14px; border-bottom: 1px solid var(--border); min-height: 42px; }
+.addr-row:last-child { border-bottom: none; }
+.addr-row .hint { font-size: 12px; }
+.q-pre { white-space: pre-wrap; word-break: break-word; max-height: 340px; overflow: auto; margin: 6px 0 0; padding: 12px 14px; border-radius: 10px;
+  background: var(--surface-2); border: 1px solid var(--border); font-size: 12.5px; line-height: 1.55; color: var(--text-2); user-select: text; }
+td .q-pre { max-height: 200px; max-width: 520px; }
+
+/* ---- Intune: compliance dashboard, bulk actions ---- */
+.tile.clickable { cursor: pointer; transition: border-color .15s; }
+.tile.clickable:hover { border-color: var(--border-strong); }
+.tile.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.mini-bar.bad i { background: var(--warn); }
+.radio-row { display: flex; gap: 12px; align-items: flex-start; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); cursor: pointer; }
+.radio-row:hover { border-color: var(--border-strong); }
+.radio-row:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.radio-row.danger:has(input:checked) { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 9%, transparent); }
+.radio-row input { margin-top: 3px; accent-color: var(--accent); width: auto; height: auto; }
+.radio-row b { font-size: 13.5px; }
+#dev-tabs button { padding: 7px 12px; }
+.seg button { white-space: nowrap; }
+.search-bar .hint, .search-bar .switch, .search-bar .seg { white-space: nowrap; flex: none; }
+.counter span:first-child { white-space: nowrap; }
+.field .opt { font-weight: 400; color: var(--muted); }

@@ -1,6 +1,7 @@
 //! Exchange Online helpdesk tasks through the admin REST endpoint (see exo.rs):
 //! message trace, mailbox size/archive/quota, mailbox and calendar permissions,
-//! forwarding and inbox rules, and shared mailboxes. Every change is audited.
+//! forwarding and inbox rules, automatic replies, email addresses and mailbox
+//! settings, and shared mailboxes. Every change is audited.
 
 use crate::audit;
 use crate::commands::{verified_domains, Res};
@@ -11,7 +12,7 @@ use std::time::Duration;
 use tauri::{AppHandle, State};
 
 /// Exchange returns either {"value": [...]} or a single object.
-fn rows(v: Value) -> Vec<Value> {
+pub(crate) fn rows(v: Value) -> Vec<Value> {
     match v {
         Value::Null => vec![],
         Value::Array(a) => a,
@@ -31,7 +32,7 @@ fn rows(v: Value) -> Vec<Value> {
 }
 
 /// String value of a property; objects use DisplayName/Name, arrays are joined.
-fn txt(v: &Value, k: &str) -> String {
+pub(crate) fn txt(v: &Value, k: &str) -> String {
     show(&v[k])
 }
 
@@ -49,7 +50,7 @@ fn show(v: &Value) -> String {
     }
 }
 
-fn list(v: &Value, k: &str) -> Vec<String> {
+pub(crate) fn list(v: &Value, k: &str) -> Vec<String> {
     match &v[k] {
         Value::Array(a) => a.iter().map(show).filter(|s| !s.is_empty()).collect(),
         Value::Null => vec![],
@@ -58,6 +59,22 @@ fn list(v: &Value, k: &str) -> Vec<String> {
             if s.is_empty() { vec![] } else { vec![s] }
         }
     }
+}
+
+/// Exchange dates arrive as ISO 8601, or as "/Date(1700000000000)/" from some
+/// cmdlets. Returns ISO 8601 (UTC) either way; anything else is passed through.
+pub(crate) fn date(v: &Value, k: &str) -> String {
+    let raw = txt(v, k);
+    let ms = raw.strip_prefix("/Date(").and_then(|r| r.split([')', '+', '-']).next()).and_then(|n| n.parse::<i64>().ok());
+    match ms.and_then(chrono::DateTime::from_timestamp_millis) {
+        Some(d) => d.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        None => raw,
+    }
+}
+
+/// Plain text to the simple HTML Exchange stores automatic replies as.
+pub(crate) fn text_to_html(t: &str) -> String {
+    t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace("\r\n", "\n").replace('\n', "<br>")
 }
 
 /// "1.234 GB (1,325,000,000 bytes)" -> 1325000000; "Unlimited" -> None.
@@ -70,7 +87,7 @@ async fn who(state: &AppState) -> crate::state::SessionInfo {
     state.who().await
 }
 
-fn missing_cmdlet(e: &str) -> bool {
+pub(crate) fn missing_cmdlet(e: &str) -> bool {
     let l = e.to_lowercase();
     l.contains("not recognized") || l.contains("isn't recognized") || (l.contains("cmdlet") && l.contains("not found"))
 }
@@ -151,7 +168,7 @@ pub async fn message_trace_detail(app: AppHandle, state: State<'_, AppState>, tr
 
 // ---------------------------------------------------------------- mailbox
 
-fn no_mailbox(e: String) -> String {
+pub(crate) fn no_mailbox(e: String) -> String {
     let l = e.to_lowercase();
     if l.contains("couldn't be found") || l.contains("could not be found") || l.contains("not found") {
         "No Exchange Online mailbox was found. The user may not have a mailbox licence, or it's still being created.".into()
@@ -200,6 +217,7 @@ pub async fn get_mailbox(app: AppHandle, state: State<'_, AppState>, identity: S
         "type": txt(&mbx, "RecipientTypeDetails"),
         "aliases": list(&mbx, "EmailAddresses").into_iter().filter(|a| a.starts_with("smtp:")).map(|a| a[5..].to_string()).collect::<Vec<_>>(),
         "hidden": mbx["HiddenFromAddressListsEnabled"],
+        "dirSynced": mbx["IsDirSynced"],
         "size": size_of(&stats),
         "archive": {
             "enabled": archive_on,
@@ -553,6 +571,213 @@ pub async fn mailbox_storage_action(app: AppHandle, state: State<'_, AppState>, 
     r
 }
 
+// ---------------------------------------------------------------- automatic replies
+
+#[tauri::command]
+pub async fn get_auto_reply(app: AppHandle, state: State<'_, AppState>, identity: String) -> Res<Value> {
+    let v = rows(exo::invoke(&app, &state, "Get-MailboxAutoReplyConfiguration", json!({ "Identity": identity })).await.map_err(no_mailbox)?)
+        .into_iter()
+        .next()
+        .ok_or("No mailbox found")?;
+    Ok(json!({
+        "state": txt(&v, "AutoReplyState"),
+        "start": date(&v, "StartTime"),
+        "end": date(&v, "EndTime"),
+        "internal": txt(&v, "InternalMessage"),
+        "external": txt(&v, "ExternalMessage"),
+        "audience": txt(&v, "ExternalAudience"),
+    }))
+}
+
+/// state: Disabled | Enabled | Scheduled (needs start and end, ISO 8601 UTC).
+/// audience: None (no external replies) | Known (contacts only) | All.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn set_auto_reply(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    identity: String,
+    reply_state: String,
+    internal: String,
+    external: String,
+    audience: String,
+    start: Option<String>,
+    end: Option<String>,
+) -> Res<String> {
+    let who = who(&state).await;
+    let r: Res<String> = async {
+        let mut p = json!({ "Identity": identity, "AutoReplyState": reply_state });
+        match reply_state.as_str() {
+            "Disabled" => {}
+            "Enabled" | "Scheduled" => {
+                let internal = internal.trim();
+                if internal.is_empty() {
+                    return Err("Enter the reply message".to_string());
+                }
+                let external = if external.trim().is_empty() { internal } else { external.trim() };
+                if !matches!(audience.as_str(), "None" | "Known" | "All") {
+                    return Err("Choose who outside the organisation gets the reply".into());
+                }
+                p["InternalMessage"] = json!(text_to_html(internal));
+                p["ExternalMessage"] = json!(text_to_html(external));
+                p["ExternalAudience"] = json!(audience);
+                if reply_state == "Scheduled" {
+                    let (s, e) = match (start.as_deref().map(str::trim), end.as_deref().map(str::trim)) {
+                        (Some(s), Some(e)) if !s.is_empty() && !e.is_empty() => (s, e),
+                        _ => return Err("Choose when the automatic reply starts and ends".into()),
+                    };
+                    if e <= s {
+                        return Err("The end time must be after the start time".into());
+                    }
+                    p["StartTime"] = json!(s);
+                    p["EndTime"] = json!(e);
+                }
+            }
+            _ => return Err("Unknown automatic reply state".into()),
+        }
+        exo::invoke(&app, &state, "Set-MailboxAutoReplyConfiguration", p).await.map_err(no_mailbox)?;
+        Ok(match reply_state.as_str() {
+            "Disabled" => "Automatic replies turned off".to_string(),
+            "Scheduled" => "Automatic replies scheduled".to_string(),
+            _ => "Automatic replies turned on".to_string(),
+        })
+    }
+    .await;
+    let detail = match &r {
+        Ok(m) if reply_state == "Scheduled" => format!("{m} from {} to {} (UTC)", start.as_deref().unwrap_or(""), end.as_deref().unwrap_or("")),
+        Ok(m) => m.clone(),
+        Err(e) => e.clone(),
+    };
+    audit::record(&app, &who, "Automatic replies", &identity, r.is_ok(), &detail);
+    r
+}
+
+// ---------------------------------------------------------------- addresses and mailbox settings
+
+/// The mailbox's full EmailAddresses list (SMTP:primary, smtp:alias, x500:..., SIP:...).
+async fn email_addresses(app: &AppHandle, state: &AppState, identity: &str) -> Res<(Vec<String>, bool)> {
+    let mbx = rows(exo::invoke(app, state, "Get-Mailbox", json!({ "Identity": identity })).await.map_err(no_mailbox)?)
+        .into_iter()
+        .next()
+        .ok_or("No mailbox found")?;
+    Ok((list(&mbx, "EmailAddresses"), mbx["IsDirSynced"] == true))
+}
+
+/// Applies an alias change to an EmailAddresses list. action: add | remove | primary.
+fn change_addresses(addrs: Vec<String>, action: &str, address: &str) -> Res<Vec<String>> {
+    let is_smtp = |a: &str| a.len() > 5 && a[..5].eq_ignore_ascii_case("smtp:");
+    let same = |a: &str| is_smtp(a) && a[5..].eq_ignore_ascii_case(address);
+    let primary = addrs.iter().find_map(|a| a.strip_prefix("SMTP:")).unwrap_or_default().to_string();
+    match action {
+        "add" => {
+            if addrs.iter().any(|a| same(a)) {
+                return Err(format!("{address} is already on this mailbox"));
+            }
+            let mut out = addrs;
+            out.push(format!("smtp:{address}"));
+            Ok(out)
+        }
+        "remove" => {
+            if primary.eq_ignore_ascii_case(address) {
+                return Err("That's the primary address. Make another address primary first.".into());
+            }
+            if !addrs.iter().any(|a| same(a)) {
+                return Err(format!("{address} isn't on this mailbox"));
+            }
+            Ok(addrs.into_iter().filter(|a| !same(a)).collect())
+        }
+        "primary" => {
+            if primary.eq_ignore_ascii_case(address) {
+                return Err(format!("{address} is already the primary address"));
+            }
+            // The old primary stays as an alias so mail sent to it still arrives.
+            let mut out: Vec<String> = addrs
+                .into_iter()
+                .filter(|a| !same(a))
+                .map(|a| match a.strip_prefix("SMTP:") { Some(rest) => format!("smtp:{rest}"), None => a })
+                .collect();
+            out.insert(0, format!("SMTP:{address}"));
+            Ok(out)
+        }
+        _ => Err("Unknown action".into()),
+    }
+}
+
+/// Adds or removes an email alias, or makes an address the primary one.
+#[tauri::command]
+pub async fn set_mailbox_address(app: AppHandle, state: State<'_, AppState>, identity: String, action: String, address: String) -> Res<String> {
+    let who = who(&state).await;
+    let address = address.trim().to_lowercase();
+    let r: Res<String> = async {
+        if !crate::commands::looks_like_email(&address) {
+            return Err("Enter a valid email address".to_string());
+        }
+        if action != "remove" {
+            let domain = address.split('@').nth(1).unwrap_or("");
+            if !verified_domains(&state).await?.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
+                return Err(format!("'{domain}' isn't a verified domain in this tenant"));
+            }
+        }
+        let (addrs, synced) = email_addresses(&app, &state, &identity).await?;
+        if synced {
+            return Err("This mailbox is synced from on-premises Active Directory, so change its addresses there (proxyAddresses).".into());
+        }
+        let new = change_addresses(addrs, &action, &address)?;
+        exo::invoke(&app, &state, "Set-Mailbox", json!({ "Identity": identity, "EmailAddresses": new })).await?;
+        Ok(match action.as_str() {
+            "add" => format!("Added alias {address}"),
+            "remove" => format!("Removed alias {address}"),
+            _ => format!("Primary address is now {address}; the old one is kept as an alias"),
+        })
+    }
+    .await;
+    let label = match action.as_str() { "add" => "Add email alias", "remove" => "Remove email alias", _ => "Change primary email address" };
+    audit::record(&app, &who, label, &identity, r.is_ok(), &match &r { Ok(m) => m.clone(), Err(e) => e.clone() });
+    r
+}
+
+/// setting: type ("Regular" | "Shared") | hidden (bool) | litigationHold (bool)
+#[tauri::command]
+pub async fn mailbox_setting(app: AppHandle, state: State<'_, AppState>, identity: String, setting: String, value: Value) -> Res<String> {
+    let who = who(&state).await;
+    let on = value.as_bool();
+    let (params, done, label) = match (setting.as_str(), &value) {
+        ("type", Value::String(t)) if t == "Shared" || t == "Regular" => (
+            json!({ "Identity": identity, "Type": t }),
+            if t == "Shared" {
+                "Converted to a shared mailbox. It doesn't need a licence up to 50 GB (unless it has an archive or litigation hold), so you can remove the user's Exchange licence.".to_string()
+            } else {
+                "Converted to a user mailbox. Make sure the account has an Exchange Online licence within 30 days, or the mailbox is disabled.".to_string()
+            },
+            "Convert mailbox",
+        ),
+        ("hidden", _) if on.is_some() => (
+            json!({ "Identity": identity, "HiddenFromAddressListsEnabled": on }),
+            if on == Some(true) { "Hidden from the address list".to_string() } else { "Shown in the address list".to_string() },
+            "Address list visibility",
+        ),
+        ("litigationHold", _) if on.is_some() => (
+            json!({ "Identity": identity, "LitigationHoldEnabled": on }),
+            if on == Some(true) {
+                "Litigation hold turned on. Nothing in the mailbox can be permanently deleted, including by the user.".to_string()
+            } else {
+                "Litigation hold turned off".to_string()
+            },
+            "Litigation hold",
+        ),
+        _ => return Err("Unknown mailbox setting".into()),
+    };
+    let r = exo::invoke(&app, &state, "Set-Mailbox", params).await.map(|_| done).map_err(|e| {
+        if setting == "litigationHold" && e.to_lowercase().contains("licen") {
+            format!("{e} Litigation hold needs Exchange Online Plan 2 (included in E3/E5) or the Archiving add-on.")
+        } else {
+            e
+        }
+    });
+    audit::record(&app, &who, label, &identity, r.is_ok(), &match &r { Ok(m) => m.clone(), Err(e) => e.clone() });
+    r
+}
+
 // ---------------------------------------------------------------- shared mailboxes
 
 #[tauri::command]
@@ -641,6 +866,32 @@ pub async fn create_shared_mailbox(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn alias_changes() {
+        let base = v(&["SMTP:jo@contoso.com", "smtp:jo@contoso.onmicrosoft.com", "x500:/o=ExchangeLabs/cn=jo"]);
+        let add = super::change_addresses(base.clone(), "add", "joanne@contoso.com").unwrap();
+        assert_eq!(add.last().unwrap(), "smtp:joanne@contoso.com");
+        assert!(super::change_addresses(base.clone(), "add", "JO@contoso.com").is_err());
+        assert!(super::change_addresses(base.clone(), "remove", "jo@contoso.com").is_err());
+        let rm = super::change_addresses(base.clone(), "remove", "jo@contoso.onmicrosoft.com").unwrap();
+        assert_eq!(rm, v(&["SMTP:jo@contoso.com", "x500:/o=ExchangeLabs/cn=jo"]));
+        let p = super::change_addresses(base, "primary", "jo@contoso.onmicrosoft.com").unwrap();
+        assert_eq!(p, v(&["SMTP:jo@contoso.onmicrosoft.com", "smtp:jo@contoso.com", "x500:/o=ExchangeLabs/cn=jo"]));
+    }
+
+    #[test]
+    fn exchange_dates() {
+        assert_eq!(super::date(&json!({ "d": "/Date(1700000000000)/" }), "d"), "2023-11-14T22:13:20Z");
+        assert_eq!(super::date(&json!({ "d": "2024-05-01T09:00:00Z" }), "d"), "2024-05-01T09:00:00Z");
+        assert_eq!(super::text_to_html("a < b\nc"), "a &lt; b<br>c");
+    }
+
     #[test]
     fn byte_sizes() {
         assert_eq!(super::bytes("1.234 GB (1,325,000,000 bytes)"), Some(1_325_000_000));

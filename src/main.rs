@@ -5,6 +5,8 @@ mod audit;
 mod auth;
 mod commands;
 mod devices;
+mod distlists;
+mod intune;
 mod exo;
 mod apps;
 mod graph;
@@ -16,6 +18,7 @@ mod entra_audit;
 mod licensing;
 mod mfa;
 mod offboard;
+mod quarantine;
 mod session;
 mod signins;
 mod state;
@@ -123,6 +126,30 @@ fn main() {
             exchange::mailbox_storage_action,
             exchange::list_shared_mailboxes,
             exchange::create_shared_mailbox,
+            exchange::get_auto_reply,
+            exchange::set_auto_reply,
+            exchange::set_mailbox_address,
+            exchange::mailbox_setting,
+            distlists::list_distribution_lists,
+            distlists::distribution_list_detail,
+            distlists::create_distribution_list,
+            distlists::distribution_list_member,
+            distlists::distribution_list_owner,
+            distlists::set_distribution_list,
+            distlists::delete_distribution_list,
+            quarantine::search_quarantine,
+            quarantine::quarantine_preview,
+            quarantine::quarantine_action,
+            quarantine::list_allow_block,
+            quarantine::add_allow_block,
+            quarantine::remove_allow_block,
+            intune::intune_dashboard,
+            intune::bulk_device_action,
+            intune::intune_policies,
+            intune::policy_device_statuses,
+            intune::intune_scripts,
+            intune::script_device_states,
+            intune::run_remediation,
             entra_audit::search_directory_audit,
         ])
         .run(tauri::generate_context!())

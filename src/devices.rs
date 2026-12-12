@@ -13,12 +13,12 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use tauri::{AppHandle, State};
 
-const BETA: &str = "https://graph.microsoft.com/beta";
-const DEVICES: &str = "/deviceManagement/managedDevices";
-const SELECT: &str = "id,deviceName,operatingSystem,osVersion,complianceState,lastSyncDateTime,userPrincipalName,userDisplayName,\
+pub(crate) const BETA: &str = "https://graph.microsoft.com/beta";
+pub(crate) const DEVICES: &str = "/deviceManagement/managedDevices";
+pub(crate) const SELECT: &str = "id,deviceName,operatingSystem,osVersion,complianceState,lastSyncDateTime,userPrincipalName,userDisplayName,\
 userId,managedDeviceOwnerType,model,manufacturer,serialNumber,azureADDeviceId,enrolledDateTime,isEncrypted";
 
-fn hint(e: String) -> String {
+pub(crate) fn hint(e: String) -> String {
     let l = e.to_lowercase();
     if l.contains("forbidden") || l.contains("authoriz") || l.contains("denied") || l.contains("permission") || l.contains("privilege") {
         format!("{e} This needs an Intune role such as Intune Administrator or Help Desk Operator.")
@@ -29,11 +29,11 @@ fn hint(e: String) -> String {
     }
 }
 
-fn filter(f: &str) -> String {
+pub(crate) fn filter(f: &str) -> String {
     urlencoding::encode(f).into_owned()
 }
 
-fn quote(v: &str) -> String {
+pub(crate) fn quote(v: &str) -> String {
     v.replace('\'', "''")
 }
 
@@ -178,7 +178,7 @@ pub async fn get_device(state: State<'_, AppState>, id: String) -> Res<Value> {
     }))
 }
 
-async fn device_label(state: &AppState, id: &str) -> String {
+pub(crate) async fn device_label(state: &AppState, id: &str) -> String {
     graph::get(state, &format!("{DEVICES}/{}?$select=deviceName,userPrincipalName", seg(id)))
         .await
         .map(|d| {
@@ -250,7 +250,7 @@ pub struct ActionOptions {
     keep_user_data: bool,
 }
 
-async fn run_action(state: &AppState, did: &str, action: &str, o: &ActionOptions) -> Res<&'static str> {
+pub(crate) async fn run_action(state: &AppState, did: &str, action: &str, o: &ActionOptions) -> Res<&'static str> {
     let p = |a: &str| format!("{DEVICES}/{did}/{a}");
     let b = |a: &str| format!("{BETA}{DEVICES}/{did}/{a}");
     let (path, body, done) = match action {
@@ -279,7 +279,7 @@ async fn run_action(state: &AppState, did: &str, action: &str, o: &ActionOptions
     Ok(done)
 }
 
-const ACTION_LABEL: [(&str, &str); 12] = [
+pub(crate) const ACTION_LABEL: [(&str, &str); 12] = [
     ("sync", "Device: sync"),
     ("reboot", "Device: restart"),
     ("lock", "Device: remote lock"),

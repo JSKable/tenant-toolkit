@@ -74,7 +74,7 @@ async fn auto_reply(app: &AppHandle, state: &AppState, upn: &str, o: &OffboardOp
     }
     let external = if o.external_message.trim().is_empty() { internal } else { o.external_message.trim() };
     // Exchange stores these as HTML.
-    let html = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('\n', "<br>");
+    let html = crate::exchange::text_to_html;
     exo::invoke(app, state, "Set-MailboxAutoReplyConfiguration", json!({
         "Identity": upn,
         "AutoReplyState": "Enabled",
