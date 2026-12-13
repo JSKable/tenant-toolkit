@@ -76,6 +76,8 @@
       <div class="nav-label">Exchange</div>
       <button class="nav-item" data-view="trace"><svg class="i" data-icon="mail"></svg>Message trace</button>
       <button class="nav-item" data-view="shared"><svg class="i" data-icon="inbox"></svg>Shared mailboxes</button>
+      <button class="nav-item" data-view="dls"><svg class="i" data-icon="users"></svg>Distribution lists</button>
+      <button class="nav-item" data-view="quarantine"><svg class="i" data-icon="shield"></svg>Quarantine</button>
       <div class="nav-label">Bulk actions</div>
       <button class="nav-item" data-view="group"><svg class="i" data-icon="users"></svg>Group membership</button>
       <button class="nav-item" data-view="invite"><svg class="i" data-icon="mail"></svg>Invite guests</button>
@@ -128,8 +130,64 @@
       <header class="view-head">
         <div><h1>Devices</h1><p>Find an Intune device by name, serial number or user, then see why it's non-compliant, get its recovery keys, or act on it.</p></div>
         <span class="spacer"></span>
-        <div class="seg" id="dev-tabs"><button class="active" data-t="managed"><svg class="i sm" data-icon="laptop"></svg>Managed devices</button><button data-t="autopilot"><svg class="i sm" data-icon="zap"></svg>Autopilot</button></div>
+        <div class="seg" id="dev-tabs"><button class="active" data-t="managed"><svg class="i sm" data-icon="laptop"></svg>Devices</button><button data-t="compliance"><svg class="i sm" data-icon="activity"></svg>Compliance</button><button data-t="bulk"><svg class="i sm" data-icon="list"></svg>Bulk actions</button><button data-t="policies"><svg class="i sm" data-icon="shield"></svg>Policies</button><button data-t="scripts"><svg class="i sm" data-icon="file"></svg>Scripts</button><button data-t="autopilot"><svg class="i sm" data-icon="zap"></svg>Autopilot</button></div>
       </header>
+      <div id="dev-compliance" class="hidden">
+        <div class="mt-row" style="margin-bottom:14px">
+          <span class="hint" id="dc-stamp"></span><span class="spacer"></span>
+          <button class="btn sm ghost" id="dc-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+          <button class="btn sm" id="dc-export"><svg class="i sm" data-icon="download"></svg>Export all devices</button>
+        </div>
+        <div id="dc-tiles" class="tiles"></div>
+        <div class="grid-2">
+          <div class="card results" id="dc-os"></div>
+          <div class="card results" id="dc-reasons"></div>
+        </div>
+        <div class="card results" id="dc-table" style="margin-top:18px"></div>
+      </div>
+      <div id="dev-bulk" class="hidden">
+        <div class="grid-2">
+          <div class="card card-pad">
+            <div class="step-head"><span class="step-num">1</span><h3>Devices</h3><span class="spacer"></span>
+              <button class="btn sm ghost" id="db-import"><svg class="i sm" data-icon="upload"></svg>Import CSV</button>
+              <button class="btn sm ghost" id="db-clear"><svg class="i sm" data-icon="x"></svg>Clear</button></div>
+            <textarea id="db-devices" spellcheck="false" placeholder="One per line: device name, serial number or Intune device ID&#10;LAPTOP-0042&#10;PF3ABCDE"></textarea>
+            <div class="counter"><span><b id="db-count">0</b> unique entries</span><span>Tip: the Compliance tab can fill this with every stale or non-compliant device.</span></div>
+          </div>
+          <div class="card card-pad">
+            <div class="step-head"><span class="step-num">2</span><h3>Action</h3></div>
+            <div class="stack" id="db-actions"></div>
+          </div>
+        </div>
+        <div class="action-bar">
+          <span class="hint">Validate finds each device and checks the action applies to it, without changing anything. Wipe and Fresh Start are only available one device at a time.</span>
+          <button class="btn" id="db-validate"><svg class="i sm" data-icon="check"></svg>Validate</button>
+          <button class="btn primary" id="db-run"><svg class="i sm" data-icon="zap"></svg><span>Run action</span></button>
+        </div>
+        <div id="db-progress"></div>
+        <div id="db-results"></div>
+      </div>
+      <div id="dev-policies" class="hidden">
+        <div class="search-bar" style="height:44px">
+          <svg class="i" data-icon="search"></svg>
+          <input id="pol-filter" type="text" placeholder="Filter by name, platform or assigned group…" spellcheck="false" />
+          <div class="seg sm" id="pol-kind"><button data-k="" class="active">All</button><button data-k="compliance">Compliance</button><button data-k="configuration">Configuration</button><button data-k="settingsCatalog">Settings catalog</button></div>
+          <label class="switch" style="margin-left:8px"><input type="checkbox" id="pol-problems" /><span class="track"></span>Only with errors</label>
+          <span id="pol-count" class="hint"></span>
+          <button class="btn sm ghost" id="pol-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+        </div>
+        <div class="card results" id="pol-table"></div>
+      </div>
+      <div id="dev-scripts" class="hidden">
+        <div class="search-bar" style="height:44px">
+          <svg class="i" data-icon="search"></svg>
+          <input id="scr-filter" type="text" placeholder="Filter scripts and remediations…" spellcheck="false" />
+          <div class="seg sm" id="scr-kind"><button data-k="" class="active">All</button><button data-k="remediation">Remediations</button><button data-k="script">Platform scripts</button></div>
+          <span id="scr-count" class="hint"></span>
+          <button class="btn sm ghost" id="scr-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+        </div>
+        <div class="card results" id="scr-table"></div>
+      </div>
       <div id="dev-autopilot" class="hidden">
         <div class="search-bar" style="height:44px">
           <svg class="i" data-icon="search"></svg>
@@ -198,6 +256,69 @@
         <span id="sm-count" class="hint"></span>
       </div>
       <div class="card results" id="sm-table"></div>
+    </section>
+
+    <!-- ---------------- DISTRIBUTION LISTS ---------------- -->
+    <section class="view" id="view-dls">
+      <header class="view-head">
+        <div><h1>Distribution lists</h1><p>Create distribution lists and mail-enabled security groups, and manage their members, owners and who can email them.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm ghost" id="dl-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+        <button class="btn sm primary" id="dl-new"><svg class="i sm" data-icon="plus"></svg>New distribution list</button>
+      </header>
+      <div class="search-bar" style="height:44px">
+        <svg class="i" data-icon="search"></svg>
+        <input id="dl-filter" type="text" placeholder="Filter by name or address…" spellcheck="false" />
+        <span id="dl-count" class="hint"></span>
+      </div>
+      <div class="card results" id="dl-table"></div>
+    </section>
+
+    <!-- ---------------- QUARANTINE ---------------- -->
+    <section class="view" id="view-quarantine">
+      <header class="view-head">
+        <div><h1>Quarantine</h1><p>"Why didn't I get that email?" Find quarantined messages, preview them safely, and release or delete them. Block or allow senders, URLs and files tenant-wide.</p></div>
+        <span class="spacer"></span>
+        <div class="seg" id="q-tabs"><button class="active" data-t="messages"><svg class="i sm" data-icon="inbox"></svg>Quarantined mail</button><button data-t="tabl"><svg class="i sm" data-icon="shield"></svg>Allow / block list</button></div>
+      </header>
+      <div id="q-messages">
+        <div class="card card-pad stack" style="margin-bottom:18px">
+          <div class="grid-3">
+            <label class="field">Recipient <span class="opt">optional</span><input type="text" id="q-recipient" spellcheck="false" placeholder="megan@contoso.com" /></label>
+            <label class="field">Sender <span class="opt">optional</span><input type="text" id="q-sender" spellcheck="false" placeholder="someone@example.com" /></label>
+            <label class="field">Subject contains <span class="opt">optional</span><input type="text" id="q-subject" spellcheck="false" /></label>
+          </div>
+          <div class="mt-row">
+            <div class="seg sm" id="q-range"><button data-d="2">2 days</button><button data-d="7" class="active">7 days</button><button data-d="14">14 days</button><button data-d="30">30 days</button></div>
+            <select id="q-type" style="width:auto">
+              <option value="">Any reason</option><option value="Spam">Spam</option><option value="Bulk">Bulk</option><option value="Phish">Phishing</option>
+              <option value="HighConfPhish">High-confidence phishing</option><option value="Malware">Malware</option><option value="TransportRule">Mail flow rule</option>
+            </select>
+            <select id="q-released" style="width:auto"><option value="no">Not released</option><option value="yes">Released</option><option value="any">Released or not</option></select>
+            <span class="spacer"></span>
+            <button class="btn primary" id="q-run"><svg class="i sm" data-icon="search"></svg>Search</button>
+          </div>
+          <span class="hint">Quarantined mail is kept for 30 days by default (15 for some policies). Needs Security Administrator, Security Operator or Exchange Administrator. Releasing high-confidence phishing or malware may need Security Administrator.</span>
+        </div>
+        <div id="q-bar" class="action-bar hidden" style="margin:0 0 14px">
+          <span class="hint" id="q-selected"></span>
+          <button class="btn danger-soft" id="q-delete"><svg class="i sm" data-icon="trash"></svg>Delete</button>
+          <button class="btn primary" id="q-release"><svg class="i sm" data-icon="check"></svg>Release</button>
+        </div>
+        <div id="q-progress"></div>
+        <div class="card results" id="q-results"></div>
+      </div>
+      <div id="q-tabl" class="hidden">
+        <div class="search-bar" style="height:44px">
+          <div class="seg sm" id="tabl-kind"><button data-k="Sender" class="active">Senders &amp; domains</button><button data-k="Url">URLs</button><button data-k="FileHash">Files</button></div>
+          <svg class="i" data-icon="search" style="margin-left:10px"></svg>
+          <input id="tabl-filter" type="text" placeholder="Filter…" spellcheck="false" />
+          <span id="tabl-count" class="hint"></span>
+          <button class="btn sm ghost" id="tabl-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+          <button class="btn sm primary" id="tabl-add"><svg class="i sm" data-icon="plus"></svg>Add entries</button>
+        </div>
+        <div class="card results" id="tabl-table"></div>
+      </div>
     </section>
 
     <!-- ---------------- ENTRA AUDIT LOG ---------------- -->
