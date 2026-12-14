@@ -453,6 +453,102 @@ function userPicker(root, opts = {}) {
   });
 }
 
+/** Several groups at once: a search box that adds chips. Dynamic and AD-synced groups can't take members, so they're refused. */
+function multiGroupPicker(root) {
+  let chosen = [];
+  root.innerHTML = '<div data-search></div><div class="chosen-list" data-list></div>';
+  const list = $('[data-list]', root);
+  const search = groupPicker($('[data-search]', root), {
+    placeholder: 'Search groups or distribution lists to add…',
+    onChange: (g) => {
+      if (!g) return;
+      search.clear();
+      if (g.dynamic || g.synced) return toast(`${g.displayName}: ${g.reason}`, 'error');
+      if (chosen.some((x) => x.id === g.id)) return toast(`${g.displayName} is already on the list`, 'info');
+      chosen.push(g);
+      draw();
+      $('input', $('[data-search]', root))?.focus();
+    },
+  });
+  function draw() {
+    list.innerHTML = chosen.map((g, i) => `<div class="chosen">
+      <div class="gi">${icon('users', 'sm')}</div>
+      <div class="name"><b>${esc(g.displayName)}</b><span>${esc(g.mail || '')}</span></div>
+      <span class="chip ${g.manageable ? 'accent' : 'info'}">${esc(g.kind)}</span>
+      ${g.manageable ? '' : '<span class="sub" title="Exchange Online adds members to mail-enabled groups once it sees the new account">via Exchange</span>'}
+      <button class="btn sm ghost icon" data-rm="${i}" title="Remove">${icon('x', 'sm')}</button></div>`).join('');
+  }
+  list.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-rm]');
+    if (b) { chosen.splice(+b.dataset.rm, 1); draw(); }
+  });
+  return {
+    get: () => [...chosen],
+    clear: () => { chosen = []; search.clear(); draw(); },
+  };
+}
+
+/** Shared mailboxes to grant: Full Access always, Send As per mailbox. The list comes from Exchange once and is filtered locally. */
+function sharedMailboxPicker(root) {
+  let chosen = [];
+  root.innerHTML = '<div data-search></div><div class="chosen-list" data-list></div>';
+  const list = $('[data-list]', root);
+  const all = async () => {
+    if (!sm.rows.length) sm.rows = await invoke('list_shared_mailboxes');
+    return sm.rows;
+  };
+  const search = picker($('[data-search]', root), {
+    placeholder: 'Search shared mailboxes by name or address…',
+    search: async (q) => {
+      const f = q.toLowerCase();
+      const hits = (await all()).filter((m) => [m.displayName, m.primarySmtp, m.alias].some((v) => String(v || '').toLowerCase().includes(f))).slice(0, 20);
+      if (!hits.length && emailRe.test(q)) return [{ displayName: q, primarySmtp: q, typed: true }];
+      return hits;
+    },
+    option: (m) => `<div class="avatar sm" style="background:var(--accent-soft);color:var(--accent)">${icon('inbox', 'sm')}</div>
+      <div class="name"><b>${esc(m.displayName)}</b><span>${esc(m.typed ? 'Not in the shared mailbox list: use this address anyway' : m.primarySmtp)}</span></div>`,
+    selected: () => '',
+    onChange: (m) => {
+      if (!m) return;
+      search.clear();
+      const addr = String(m.primarySmtp).toLowerCase();
+      if (chosen.some((x) => x.address === addr)) return toast(`${m.displayName} is already on the list`, 'info');
+      chosen.push({ address: addr, displayName: m.displayName, sendAs: false });
+      draw();
+    },
+  });
+  function draw() {
+    list.innerHTML = chosen.map((m, i) => `<div class="chosen">
+      <div class="gi">${icon('inbox', 'sm')}</div>
+      <div class="name"><b>${esc(m.displayName)}</b><span>${esc(m.address)}</span></div>
+      <label class="check-inline" title="Let them send as this mailbox, not just on behalf of it"><span class="switch"><input type="checkbox" data-sa="${i}" ${m.sendAs ? 'checked' : ''} /><span class="track"></span></span>Send As</label>
+      <button class="btn sm ghost icon" data-rm="${i}" title="Remove">${icon('x', 'sm')}</button></div>`).join('');
+  }
+  list.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-rm]');
+    if (b) { chosen.splice(+b.dataset.rm, 1); draw(); }
+  });
+  list.addEventListener('change', (e) => {
+    if (e.target.matches('[data-sa]')) chosen[+e.target.dataset.sa].sendAs = e.target.checked;
+  });
+  return {
+    get: () => chosen.map(({ address, sendAs }) => ({ address, sendAs })),
+    count: () => chosen.length,
+    clear: () => { chosen = []; search.clear(); draw(); },
+  };
+}
+
+/** Split groups into those Graph can add members to and mail-enabled ones Exchange has to handle. */
+function groupOptions(groups) {
+  const seen = new Set(), extra = [], dls = [];
+  for (const g of groups) {
+    if (!g || seen.has(g.id) || g.dynamic || g.synced) continue;
+    seen.add(g.id);
+    (g.manageable ? extra : dls).push(g.id);
+  }
+  return { extraGroupIds: extra, distributionListIds: dls };
+}
+
 /** Checkbox list of the tenant's licences with seat availability. */
 function skuList(root, { checked = [], locked = [], compact = false } = {}) {
   const sel = new Set(checked.map((x) => x.toLowerCase()));
@@ -1214,8 +1310,43 @@ async function intuneInstallModal(target) {
   });
 }
 
-// ------------------------------------------------------------------ copy from user (create)
+// ------------------------------------------------------------------ copy from user or role (create)
 let copyPick, copyGroups = [];
+/** People and job titles in one search: picking a role copies what most people in it have in common. */
+function copyPicker(root) {
+  return picker(root, {
+    placeholder: 'Search a colleague, or a job title or department…',
+    search: async (q) => {
+      const [users, roles] = await Promise.allSettled([invoke('search_users', { query: q }), invoke('search_roles', { query: q })]);
+      if (users.status === 'rejected' && roles.status === 'rejected') throw users.reason;
+      const r = roles.status === 'fulfilled' ? roles.value.map((x) => ({ ...x, role: true })) : [];
+      const u = users.status === 'fulfilled' ? users.value : [];
+      return [...r.slice(0, 4), ...u.slice(0, 8)];
+    },
+    option: (it) => (it.role
+      ? `<div class="avatar sm role">${icon('briefcase', 'sm')}</div><div class="name"><b>${esc(it.jobTitle)}</b>
+         <span>${it.count} ${it.count === 1 ? 'person' : 'people'}${it.departments?.length ? ' · ' + esc(it.departments.join(', ')) : ''}</span></div><span class="chip accent">Role</span>`
+      : `${avatar(it.displayName, 'sm')}<div class="name"><b>${esc(it.displayName)}</b><span>${esc(it.userPrincipalName)}</span></div>
+         ${it.accountEnabled === false ? '<span class="chip danger">Blocked</span>' : ''}`),
+    selected: (it) => (it.role
+      ? `<div class="picked"><div class="gi">${icon('briefcase')}</div><div class="name"><b>${esc(it.jobTitle)}</b><span>Role · ${it.count} ${it.count === 1 ? 'person' : 'people'}</span></div>
+         <button class="btn sm ghost icon" data-clear title="Choose something else">${icon('x', 'sm')}</button></div>`
+      : `<div class="picked">${avatar(it.displayName)}<div class="name"><b>${esc(it.displayName)}</b><span>${esc(it.userPrincipalName)}</span></div>
+         <button class="btn sm ghost icon" data-clear title="Choose someone else">${icon('x', 'sm')}</button></div>`),
+    onChange: (it) => (it?.role ? onCopyRole(it) : onCopyFrom(it)),
+  });
+}
+function fillField(filled, name, v, label) {
+  if (v && fval(name).value.trim() !== v) { fval(name).value = v; filled.push(label); }
+}
+function copyGroupsHtml(heading) {
+  if (!copyGroups.length) return '';
+  return `<div class="copy-groups"><b>${heading}</b> <span class="hint">(untick any you don't want)</span>
+    <div class="checklist">${copyGroups.map((g, i) => `<label class="check-row compact">
+      <span class="switch"><input type="checkbox" data-cg="${i}" ${g.include ? 'checked' : ''} ${g.dynamic || g.synced ? 'disabled' : ''} /><span class="track"></span></span>
+      <span class="txt"><b>${esc(g.displayName)}</b><span>${esc(g.kind)}${g.held ? ` · ${esc(g.held)}` : ''}${g.dynamic ? ' · dynamic: they\'ll join automatically if they match the rule' : g.synced ? ' · AD-synced: add them in Active Directory' : !g.manageable ? ' · added through Exchange Online' : ''}</span></span>
+    </label>`).join('')}</div></div>`;
+}
 async function onCopyFrom(u) {
   const el = $('#copy-summary');
   copyGroups = [];
@@ -1226,7 +1357,7 @@ async function onCopyFrom(u) {
     if (copyPick.get()?.id !== u.id) return;
     const x = d.user;
     const filled = [];
-    const set = (name, v, label) => { if (v && fval(name).value.trim() !== v) { fval(name).value = v; filled.push(label); } };
+    const set = (name, v, label) => fillField(filled, name, v, label);
     set('jobTitle', x.jobTitle, 'job title'); set('department', x.department, 'department'); set('companyName', x.companyName, 'company');
     set('officeLocation', x.officeLocation, 'office'); set('city', x.city, 'city'); set('country', x.country, 'country');
     set('usageLocation', x.usageLocation, 'usage location');
@@ -1239,20 +1370,43 @@ async function onCopyFrom(u) {
     const viaGroup = d.licenses.filter((l) => l.viaGroup && !l.direct).length;
     el.innerHTML = `<div class="copy-box">
       <div class="hint">${filled.length ? `Filled in ${esc(filled.join(', '))}.` : 'Nothing to fill in.'}${viaGroup ? ` ${viaGroup} licence${viaGroup > 1 ? 's come' : ' comes'} from groups and will follow the group memberships.` : ''}</div>
-      ${copyGroups.length ? `<div class="copy-groups"><b>Groups to copy</b> <span class="hint">(untick any you don't want)</span>
-        <div class="checklist">${copyGroups.map((g, i) => `<label class="check-row compact">
-          <span class="switch"><input type="checkbox" data-cg="${i}" ${g.include ? 'checked' : ''} ${g.dynamic || g.synced ? 'disabled' : ''} /><span class="track"></span></span>
-          <span class="txt"><b>${esc(g.displayName)}</b><span>${esc(g.kind)}${g.dynamic ? ' · dynamic: they\'ll join automatically if they match the rule' : g.synced ? ' · AD-synced: add them in Active Directory' : !g.manageable ? ' · added through Exchange Online' : ''}</span></span>
-        </label>`).join('')}</div></div>` : ''}
+      ${copyGroupsHtml('Groups to copy')}
     </div>`;
   } catch (e) {
     el.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   }
 }
-const copiedGroupOptions = () => ({
-  extraGroupIds: copyGroups.filter((g) => g.include && g.manageable).map((g) => g.id),
-  distributionListIds: copyGroups.filter((g) => g.include && !g.manageable && !g.dynamic && !g.synced).map((g) => g.id),
-});
+async function onCopyRole(role) {
+  const el = $('#copy-summary');
+  copyGroups = [];
+  el.innerHTML = `<div class="picker-msg"><span class="spinner sm"></span>Looking at what people in ${esc(role.jobTitle)} have in common…</div>`;
+  try {
+    const t = await invoke('role_template', { jobTitle: role.jobTitle });
+    if (copyPick.get()?.jobTitle !== role.jobTitle) return;
+    const n = t.sample;
+    if (!n) { el.innerHTML = `<div class="alert warn">${icon('alert', 'sm')}<span>Nobody active has that job title any more.</span></div>`; return; }
+    const most = (c) => c * 2 >= n; // held by at least half of them
+    const filled = [];
+    const f = t.fields;
+    fillField(filled, 'jobTitle', t.jobTitle, 'job title');
+    for (const [name, label] of [['department', 'department'], ['companyName', 'company'], ['officeLocation', 'office'], ['city', 'city'], ['country', 'country'], ['usageLocation', 'usage location']]) {
+      if (f[name] && most(f[name].count)) fillField(filled, name, f[name].value, label);
+    }
+    if (f.manager && most(f.manager.count)) fillField(filled, 'manager', f.manager.value, `manager (${f.manager.name || f.manager.value})`);
+    const lic = t.licences.filter((l) => most(l.count)).map((l) => l.skuId);
+    if (lic.length) { singleSkus.set(lic); filled.push(`${lic.length} licence${lic.length > 1 ? 's' : ''}`); }
+    copyGroups = t.groups.map((g) => ({ ...g, held: `${g.count} of ${n}`, include: most(g.count) && !g.dynamic && !g.synced }));
+    const who = t.people.slice(0, 5).map((p) => p.displayName).join(', ') + (t.people.length > 5 ? ` and ${t.people.length - 5} more` : '');
+    el.innerHTML = `<div class="copy-box">
+      <div class="hint">Based on ${n === t.total ? `all ${n}` : `the ${n} newest of ${t.total}`} ${n === 1 ? 'person' : 'people'} in this role (${esc(who)}).
+        ${filled.length ? `Filled in ${esc(filled.join(', '))}.` : 'They have no details in common to fill in.'} Anything held by at least half of them is ticked.</div>
+      ${copyGroupsHtml('Groups people in this role are in')}
+    </div>`;
+  } catch (e) {
+    el.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  }
+}
+const copiedGroups = () => copyGroups.filter((g) => g.include);
 
 // ------------------------------------------------------------------ MFA (single user)
 const MFA_ICON = { password: 'key', authenticator: 'phone', phone: 'call', fido2: 'shield', whfb: 'lock', email: 'mail', softwareOath: 'clock', hardwareOath: 'key', tap: 'zap', platform: 'lock', certificate: 'badge', other: 'dot' };
@@ -4173,7 +4327,7 @@ async function runInvite(dry) {
 }
 
 // ------------------------------------------------------------------ create: single
-let singleGroupPick, singleSkus;
+let singleGroups, singleShared, singleSkus;
 const form = () => $('#single-form');
 const fval = (name) => form().elements[name];
 
@@ -4223,7 +4377,8 @@ function resetSingle() {
   copyPick.clear();
   copyGroups = [];
   $('#copy-summary').innerHTML = '';
-  singleGroupPick.clear();
+  singleGroups.clear();
+  singleShared.clear();
   singleSkus.clear();
   $('#single-result').innerHTML = '';
   fval('givenName').focus();
@@ -4231,17 +4386,19 @@ function resetSingle() {
 async function runSingle(dry) {
   const u = collectSingle();
   if (!u.userPrincipalName) return toast('Enter a username', 'error');
-  const g = singleGroupPick.get();
-  if (g && !g.manageable) return toast(`Group: ${g.reason}`, 'error');
+  const groups = groupOptions([...singleGroups.get(), ...copiedGroups()]);
+  const sharedMailboxes = singleShared.get();
   setBusy(true);
   const out = $('#single-result');
   out.innerHTML = '';
   try {
-    const [r] = await invoke('create_users', { rows: [u], options: { groupId: g?.id ?? null, licenseSkuIds: singleSkus.get(), dryRun: dry, ...copiedGroupOptions() } });
+    const [r] = await invoke('create_users', { rows: [u], options: { groupId: null, licenseSkuIds: singleSkus.get(), dryRun: dry, ...groups, sharedMailboxes } });
     if (r.status === 'failed') {
       out.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(r.message)}</div></div>`;
     } else if (dry) {
-      out.innerHTML = `<div class="alert info">${icon('check', 'sm')}<div><b>${esc(u.userPrincipalName)}</b> is available and everything looks valid.</div></div>`;
+      const n = groups.extraGroupIds.length + groups.distributionListIds.length;
+      const extras = [n && `${n} group${n > 1 ? 's' : ''}`, sharedMailboxes.length && `${sharedMailboxes.length} shared mailbox${sharedMailboxes.length > 1 ? 'es' : ''}`].filter(Boolean);
+      out.innerHTML = `<div class="alert info">${icon('check', 'sm')}<div><b>${esc(u.userPrincipalName)}</b> is available and everything looks valid${extras.length ? `; they'll be added to ${extras.join(' and ')}` : ''}.${r.message && /licen[cs]e/i.test(r.message) ? `<div class="hint">${esc(r.message)}</div>` : ''}</div></div>`;
     } else {
       let tap = null, tapErr = '';
       if ($('#single-tap').checked) {
@@ -4258,6 +4415,7 @@ async function runSingle(dry) {
         <div style="flex:1;min-width:0">
           <h3>${esc(r.displayName)} was created</h3>
           <div class="hint">${esc(r.message)}</div>
+          ${groups.distributionListIds.length || sharedMailboxes.length ? `<div class="hint">${icon('clock', 'sm')} You'll get a notification here when Exchange has finished; keep the app open until then.</div>` : ''}
           <dl class="cred">
             <dt>Username</dt><dd class="selectable">${esc(r.userPrincipalName)}</dd><button class="btn sm ghost icon" data-copy="${esc(r.userPrincipalName)}">${icon('copy', 'sm')}</button>
             <dt>Password</dt><dd class="selectable">${esc(r.password)}</dd><button class="btn sm ghost icon" data-copy="${esc(r.password)}">${icon('copy', 'sm')}</button>
@@ -4281,7 +4439,7 @@ async function runSingle(dry) {
 }
 
 // ------------------------------------------------------------------ create: bulk
-let bulkGroupPick, bulkSkus;
+let bulkGroups, bulkShared, bulkSkus;
 let bulkRows = [];
 const BULK_MAP = {
   displayname: 'displayName', name: 'displayName', fullname: 'displayName',
@@ -4357,20 +4515,26 @@ async function bulkTemplate() {
 }
 async function runBulk(dry) {
   if (!bulkRows.length) return toast('Upload a CSV first', 'error');
-  const g = bulkGroupPick.get();
-  if (g && !g.manageable) return toast(`Group: ${g.reason}`, 'error');
+  const picked = bulkGroups.get();
+  const groups = groupOptions(picked);
+  const sharedMailboxes = bulkShared.get();
   const rows = bulkPrepared();
   const lic = bulkSkus.get();
+  const also = [
+    picked.length && `add them to ${picked.length === 1 ? `<b>${esc(picked[0].displayName)}</b>` : `<b>${picked.length}</b> groups`}`,
+    sharedMailboxes.length && `give them access to <b>${sharedMailboxes.length}</b> shared mailbox${sharedMailboxes.length > 1 ? 'es' : ''}`,
+    lic.length && `assign <b>${lic.length}</b> licence${lic.length > 1 ? 's' : ''} each`,
+  ].filter(Boolean);
   if (!dry && !(await confirmModal({
     title: 'Create accounts?',
-    body: `Create <b>${rows.length}</b> account${rows.length > 1 ? 's' : ''}${g ? ` and add them to <b>${esc(g.displayName)}</b>` : ''}${lic.length ? `, assigning <b>${lic.length}</b> licence${lic.length > 1 ? 's' : ''} each` : ''}. Rows that fail validation are skipped.`,
+    body: `Create <b>${rows.length}</b> account${rows.length > 1 ? 's' : ''}${also.length ? `, ${also.join(', ')}` : ''}. Rows that fail validation are skipped.${groups.distributionListIds.length || sharedMailboxes.length ? ' Distribution list and shared mailbox changes finish in the background once Exchange sees the new accounts.' : ''}`,
     confirm: 'Create accounts',
   }))) return;
   setBusy(true);
   $('#bulk-results').innerHTML = '';
   startProgress('#bulk-progress', 'Validating');
   try {
-    const res = await invoke('create_users', { rows, options: { groupId: g?.id ?? null, licenseSkuIds: lic, dryRun: dry } });
+    const res = await invoke('create_users', { rows, options: { groupId: null, licenseSkuIds: lic, dryRun: dry, ...groups, sharedMailboxes } });
     renderResults($('#bulk-results'), res, {
       title: dry ? 'Validation' : 'Created accounts',
       fileName: `new-accounts-${stamp()}.csv`,
@@ -4994,6 +5158,11 @@ async function init() {
 
   listen('progress', (e) => onProgress(e.payload));
   listen('exchange-auth', (e) => { if (e.payload?.pending) toast('Approve the Exchange Online sign-in in your browser', 'info'); });
+  listen('exchange-followup', (e) => {
+    const p = e.payload || {};
+    if (p.failed?.length) toast(`${p.user}: ${p.done?.length ? `${p.done.length} Exchange change${p.done.length > 1 ? 's' : ''} done, but ` : ''}${p.failed.join('; ')}`, 'error');
+    else if (p.done?.length) toast(`${p.user}: ${p.done.join(', ')}`, 'success');
+  });
 
   // login
   $('#login-form').addEventListener('submit', doLogin);
@@ -5146,11 +5315,12 @@ async function init() {
   });
 
   // create: single
-  copyPick = userPicker($('#copy-picker'), { placeholder: 'Search for a colleague in the same role…', onChange: onCopyFrom });
+  copyPick = copyPicker($('#copy-picker'));
   $('#copy-summary').addEventListener('change', (e) => {
     if (e.target.matches('[data-cg]')) copyGroups[+e.target.dataset.cg].include = e.target.checked;
   });
-  singleGroupPick = groupPicker($('#single-group-picker'));
+  singleGroups = multiGroupPicker($('#single-groups'));
+  singleShared = sharedMailboxPicker($('#single-shared'));
   singleSkus = skuList($('#single-skus'), { compact: true });
   app.skuLists.push(singleSkus);
   fval('givenName').addEventListener('input', autoFill);
@@ -5181,7 +5351,8 @@ async function init() {
   });
 
   // create: bulk
-  bulkGroupPick = groupPicker($('#bulk-group-picker'));
+  bulkGroups = multiGroupPicker($('#bulk-groups'));
+  bulkShared = sharedMailboxPicker($('#bulk-shared'));
   bulkSkus = skuList($('#bulk-skus'), { compact: true });
   app.skuLists.push(bulkSkus);
   const drop = $('#bulk-drop');

@@ -18,6 +18,7 @@ mod entra_audit;
 mod licensing;
 mod mfa;
 mod offboard;
+mod onboarding;
 mod quarantine;
 mod session;
 mod signins;
@@ -53,6 +54,8 @@ fn main() {
             commands::bulk_remove_from_group,
             commands::bulk_invite,
             commands::create_users,
+            onboarding::search_roles,
+            onboarding::role_template,
             commands::save_text_file,
             commands::open_url,
             session::login,

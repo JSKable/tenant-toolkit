@@ -471,7 +471,7 @@
       <div id="create-single">
         <form class="card" id="single-form" autocomplete="off">
           <div class="form-section copy-from">
-            <h3><svg class="i sm" data-icon="copy"></svg>Copy from an existing user <span class="hint">optional: fills in job details, manager, licences and groups</span></h3>
+            <h3><svg class="i sm" data-icon="copy"></svg>Copy from an existing user or role <span class="hint">optional: search a name, or a job title or department to copy what that role usually has</span></h3>
             <div id="copy-picker" style="max-width:560px"></div>
             <div id="copy-summary"></div>
           </div>
@@ -536,8 +536,12 @@
             <div id="single-skus"></div>
           </div>
           <div class="form-section">
-            <h3><svg class="i sm" data-icon="users"></svg>Group <span class="hint">optional</span></h3>
-            <div id="single-group-picker" style="max-width:560px"></div>
+            <h3><svg class="i sm" data-icon="users"></svg>Groups &amp; distribution lists <span class="hint">optional, add as many as you need</span></h3>
+            <div id="single-groups" style="max-width:720px"></div>
+          </div>
+          <div class="form-section">
+            <h3><svg class="i sm" data-icon="inbox"></svg>Shared mailboxes <span class="hint">optional: Full Access, plus Send As if switched on</span></h3>
+            <div id="single-shared" style="max-width:720px"></div>
           </div>
         </form>
         <div class="action-bar">
@@ -572,8 +576,10 @@
               <input type="text" id="bulk-usage" maxlength="2" placeholder="AU" style="text-transform:uppercase" />
             </label>
             <label class="switch"><input type="checkbox" id="bulk-force" checked /><span class="track"></span>Require password change (unless the CSV says otherwise)</label>
-            <div class="field">Add everyone to group <span class="opt">optional</span></div>
-            <div id="bulk-group-picker"></div>
+            <div class="field">Add everyone to groups &amp; distribution lists <span class="opt">optional</span></div>
+            <div id="bulk-groups"></div>
+            <div class="field">Give everyone access to shared mailboxes <span class="opt">optional</span></div>
+            <div id="bulk-shared"></div>
             <div class="field">Assign licences to everyone <span class="opt">optional</span></div>
             <div id="bulk-skus"></div>
           </div>

@@ -677,3 +677,14 @@ td .q-pre { max-height: 200px; max-width: 520px; }
 .search-bar .hint, .search-bar .switch, .search-bar .seg { white-space: nowrap; flex: none; }
 .counter span:first-child { white-space: nowrap; }
 .field .opt { font-weight: 400; color: var(--muted); }
+
+/* create: several groups / shared mailboxes */
+.chosen-list { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.chosen-list:empty { display: none; }
+.chosen { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface-2); }
+.chosen .gi { width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); flex: none; }
+.chosen .name { flex: 1; min-width: 0; }
+.chosen .name b, .chosen .name span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chosen .name span, .chosen .sub { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.check-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-2); white-space: nowrap; cursor: pointer; }
+.avatar.role { background: var(--accent-soft); color: var(--accent); }

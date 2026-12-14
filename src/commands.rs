@@ -759,6 +759,8 @@ pub struct CreateOptions {
     /// Distribution lists / mail-enabled security groups copied from another user (via Exchange).
     pub distribution_list_ids: Vec<String>,
     pub license_sku_ids: Vec<String>,
+    /// Shared mailboxes to give every new account Full Access (and optionally Send As) to.
+    pub shared_mailboxes: Vec<crate::onboarding::SharedAccess>,
     pub dry_run: bool,
 }
 
@@ -870,10 +872,25 @@ pub async fn create_users(
         }
     }
 
+    let mut options = options;
+    options.shared_mailboxes.retain(|m| !m.address.trim().is_empty());
+    for m in options.shared_mailboxes.iter_mut() {
+        m.address = m.address.trim().to_lowercase();
+    }
+    if let Some(bad) = options.shared_mailboxes.iter().find(|m| !looks_like_email(&m.address)) {
+        return Err(format!("'{}' isn't a valid shared mailbox address", bad.address));
+    }
+    let exchange_steps = !options.distribution_list_ids.is_empty() || !options.shared_mailboxes.is_empty();
+
     let to_create: Vec<usize> = (0..rows.len()).filter(|&i| results[i].status.is_empty()).collect();
     if options.dry_run {
+        let note = if exchange_steps && options.license_sku_ids.is_empty() {
+            "Valid: will be created. Distribution lists and shared mailboxes need Exchange to see the account; make sure it gets an Exchange Online licence (directly or through a group)."
+        } else {
+            "Valid: will be created"
+        };
         for &i in &to_create {
-            results[i].set("ready", "Valid: will be created");
+            results[i].set("ready", note);
         }
         return Ok(results);
     }
@@ -972,9 +989,12 @@ pub async fn create_users(
         }
     }
 
-    // Groups copied from another user.
-    let extra: Vec<&String> = options.extra_group_ids.iter().filter(|g| !g.is_empty() && Some(g.as_str()) != options.group_id.as_deref()).collect();
-    if !created.is_empty() && (!extra.is_empty() || !options.distribution_list_ids.is_empty()) {
+    // Extra groups (picked, or copied from another user or a role) that Graph can change.
+    let extra: Vec<String> = dedupe(options.extra_group_ids.clone())
+        .into_iter()
+        .filter(|g| !g.is_empty() && Some(g.as_str()) != options.group_id.as_deref())
+        .collect();
+    if !created.is_empty() && !extra.is_empty() {
         let mut added = vec![0usize; created.len()];
         let mut failed: Vec<Vec<String>> = vec![Vec::new(); created.len()];
         let ids: Vec<String> = created.iter().map(|&i| results[i].object_id.clone()).collect();
@@ -983,29 +1003,30 @@ pub async fn create_users(
                 if ok { added[k] += 1 } else { failed[k].push(msg) }
             }
         }
-        for gid in &options.distribution_list_ids {
-            for (k, &i) in created.iter().enumerate() {
-                let r = crate::exo::invoke(&app, &state, "Add-DistributionGroupMember", json!({
-                    "Identity": gid, "Member": results[i].user_principal_name, "BypassSecurityGroupManagerCheck": true,
-                }))
-                .await;
-                match r {
-                    Ok(_) => added[k] += 1,
-                    Err(e) if e.to_lowercase().contains("already a member") => added[k] += 1,
-                    Err(e) if e.to_lowercase().contains("couldn't be found") || e.to_lowercase().contains("not found") => failed[k].push(
-                        "a distribution list needs their mailbox, which takes a few minutes to appear; add it from their lookup page shortly".into(),
-                    ),
-                    Err(e) => failed[k].push(e),
-                }
-            }
-        }
         for (k, &i) in created.iter().enumerate() {
             let row = &mut results[i];
-            row.message.push_str(&format!(" · added to {} copied group(s)", added[k]));
+            row.message.push_str(&format!(" · added to {} group{}", added[k], if added[k] == 1 { "" } else { "s" }));
             if !failed[k].is_empty() {
                 row.message.push_str(&format!(" ({} failed: {})", failed[k].len(), failed[k].join("; ")));
             }
         }
+    }
+
+    // Distribution lists and shared mailboxes go through Exchange, which takes a few
+    // minutes to see a new account, so they finish in the background.
+    if !created.is_empty() && exchange_steps {
+        let dl_ids = dedupe(options.distribution_list_ids.clone());
+        let dls = crate::onboarding::list_names(&state, &dl_ids).await;
+        let n = dls.len() + options.shared_mailboxes.len();
+        for &i in &created {
+            results[i].message.push_str(&format!(
+                " · {n} distribution list / shared mailbox change{} will finish in the background once Exchange sees the account (usually a few minutes)",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+        let upns = created.iter().map(|&i| results[i].user_principal_name.clone()).collect();
+        let who = state.who().await;
+        crate::onboarding::spawn_followup(app.clone(), who, upns, dls, options.shared_mailboxes.clone());
     }
 
     if !options.license_sku_ids.is_empty() && !created.is_empty() {
