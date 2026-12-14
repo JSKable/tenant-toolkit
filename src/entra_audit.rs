@@ -107,6 +107,6 @@ pub async fn search_directory_audit(state: State<'_, AppState>, query: AuditQuer
             })
         })
         .collect();
-    out.sort_by(|a, b| s(b, "time").cmp(&s(a, "time")));
+    out.sort_by_key(|r| std::cmp::Reverse(s(r, "time")));
     Ok(out)
 }

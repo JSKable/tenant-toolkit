@@ -97,6 +97,7 @@ pub(crate) fn missing_cmdlet(e: &str) -> bool {
 /// Searches mail flow. Dates are ISO 8601 (UTC); Exchange keeps 90 days and
 /// each search can cover up to 10 days.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // a Tauri command takes each search field as its own argument
 pub async fn message_trace(
     app: AppHandle,
     state: State<'_, AppState>,

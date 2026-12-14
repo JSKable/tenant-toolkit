@@ -207,7 +207,7 @@ async fn set_primary_smtp(app: &AppHandle, state: &AppState, id: &str, old: &str
         .unwrap_or_else(|| old.to_string());
     addrs = addrs
         .into_iter()
-        .map(|a| if a.starts_with("SMTP:") { format!("smtp:{}", &a[5..]) } else { a })
+        .map(|a| match a.strip_prefix("SMTP:") { Some(rest) => format!("smtp:{rest}"), None => a })
         .filter(|a| !a.eq_ignore_ascii_case(&format!("smtp:{new}")))
         .filter(|a| keep_old || !a.eq_ignore_ascii_case(&format!("smtp:{old_primary}")))
         .collect();

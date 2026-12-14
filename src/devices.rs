@@ -49,7 +49,7 @@ pub async fn search_devices(state: State<'_, AppState>, query: String) -> Res<Ve
     let q = query.trim();
     if q.is_empty() {
         let mut v = list(st, "complianceState eq 'noncompliant'", 200).await.map_err(hint)?;
-        v.sort_by(|a, b| s(a, "deviceName").to_lowercase().cmp(&s(b, "deviceName").to_lowercase()));
+        v.sort_by_key(|a| s(a, "deviceName").to_lowercase());
         return Ok(v);
     }
     let qq = quote(q);
@@ -226,7 +226,7 @@ pub async fn get_laps_password(app: AppHandle, state: State<'_, AppState>, devic
         .await
         .map_err(|e| format!("{e} Reading LAPS passwords needs a role such as Cloud Device Administrator or Intune Administrator."))?;
         let mut creds = v["credentials"].as_array().cloned().unwrap_or_default();
-        creds.sort_by(|a, b| s(b, "backupDateTime").cmp(&s(a, "backupDateTime")));
+        creds.sort_by_key(|c| std::cmp::Reverse(s(c, "backupDateTime")));
         let c = creds.first().ok_or("No password has been backed up for this device yet")?;
         let raw = base64::engine::general_purpose::STANDARD
             .decode(s(c, "passwordBase64"))

@@ -332,7 +332,7 @@ fn normalize_phone(raw: &str) -> Res<String> {
         return Err("Start the number with + and the country code, for example +61 412 345 678".into());
     }
     let body = &t[1..];
-    let split = body.find(|c: char| c == ' ' || c == '-' || c == '(').ok_or("Put a space after the country code, for example +61 412 345 678")?;
+    let split = body.find([' ', '-', '(']).ok_or("Put a space after the country code, for example +61 412 345 678")?;
     let cc = &body[..split];
     let rest: String = body[split..].chars().filter(|c| c.is_ascii_digit() || *c == 'x').collect();
     if cc.is_empty() || cc.len() > 3 || !cc.chars().all(|c| c.is_ascii_digit()) || rest.len() < 4 {

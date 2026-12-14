@@ -210,7 +210,7 @@ pub async fn service_health(state: State<'_, AppState>) -> Res<Value> {
             "start": i["startDateTime"], "updated": i["lastModifiedDateTime"],
         }))
         .collect();
-    issues.sort_by(|a, b| s(b, "updated").cmp(&s(a, "updated")));
+    issues.sort_by_key(|i| std::cmp::Reverse(s(i, "updated")));
     let (messages, messages_note) = split(messages);
     let messages: Vec<Value> = messages
         .and_then(|v| v["value"].as_array().cloned())
@@ -236,7 +236,7 @@ pub async fn service_issue(state: State<'_, AppState>, id: String) -> Res<Value>
         .iter()
         .map(|p| json!({ "time": p["createdDateTime"], "type": s(p, "postType"), "content": p["description"]["content"] }))
         .collect();
-    posts.sort_by(|a, b| s(b, "time").cmp(&s(a, "time")));
+    posts.sort_by_key(|p| std::cmp::Reverse(s(p, "time")));
     Ok(json!({
         "id": s(&i, "id"), "title": s(&i, "title"), "service": s(&i, "service"), "status": s(&i, "status"),
         "classification": s(&i, "classification"), "impact": s(&i, "impactDescription"), "start": i["startDateTime"],
