@@ -59,6 +59,7 @@ fn main() {
             commands::create_users,
             onboarding::search_roles,
             onboarding::role_template,
+            exo::exchange_signed_in,
             exqueue::list_exchange_queue,
             exqueue::retry_exchange_jobs,
             exqueue::dismiss_exchange_jobs,
