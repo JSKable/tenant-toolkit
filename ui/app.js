@@ -2620,6 +2620,58 @@ function exportDevices() {
   saveCsv(`intune-devices-${stamp()}.csv`, cols, dc.rows.map((d) => cols.map((c) => csvCell(d[c]))));
 }
 
+// ------------------------------------------------------------------ Intune: device report for clients
+const DEVICE_REPORT_COLS = [
+  ['deviceName', 'Device name'], ['primaryUser', 'Primary user'], ['primaryUserUpn', 'Primary user UPN'], ['serialNumber', 'Serial number'],
+  ['os', 'OS'], ['osVersion', 'OS version'], ['compliance', 'Compliance'], ['encryption', 'Encryption'],
+  ['enrolled', 'Enrolment date', true], ['lastCheckIn', 'Last check-in', true], ['management', 'Enrolment type'],
+  ['ownership', 'Ownership'], ['joinType', 'Join type'], ['enrolmentMethod', 'Enrolment method'], ['autopilot', 'Autopilot'],
+  ['coManaged', 'Co-managed'], ['manufacturer', 'Manufacturer'], ['model', 'Model'], ['chassis', 'Chassis'],
+];
+async function deviceReportModal() {
+  await openModal({
+    title: 'Device report',
+    body: `<div class="stack">
+      <span class="hint">A plain-language CSV of Intune devices for a client: name, primary user, serial, OS version, compliance, encryption, enrolment date, last check-in and enrolment type.</span>
+      <label class="radio-row"><input type="radio" name="drs" value="computers" checked /><div><b>Windows and Mac computers</b><div class="hint">Laptops and desktops. Phones and tablets are left out.</div></div></label>
+      <label class="radio-row"><input type="radio" name="drs" value="laptops" /><div><b>Laptops only</b><div class="hint">Where Intune knows the chassis type. It's often unknown for older or Mac devices, so check the count.</div></div></label>
+      <label class="radio-row"><input type="radio" name="drs" value="all" /><div><b>All devices</b><div class="hint">Including phones and tablets.</div></div></label>
+      <span class="hint"><b>Enrolment type</b>: <i>Fully managed</i> means company-owned and Entra or hybrid joined (or Apple Automated Device Enrolment). <i>Partially managed</i> means personal, Entra registered only, or BYOD user enrolment. The basis columns are included.</span>
+      <div id="dr-status"></div>
+    </div>`,
+    actions: [
+      { label: 'Cancel', value: null },
+      { label: 'Export CSV', kind: 'primary', value: (m) => { runDeviceReport(m); return undefined; } },
+    ],
+  });
+}
+async function runDeviceReport(m) {
+  const status = $('#dr-status', m);
+  const btn = $('.btn.primary', m);
+  const scope = $('input[name=drs]:checked', m)?.value || 'computers';
+  btn.disabled = true;
+  status.innerHTML = '<div class="picker-msg"><span class="spinner sm"></span>Reading devices…</div>';
+  try {
+    const r = await invoke('device_report', { scope });
+    const value = ([k, , date], d) => {
+      const v = d[k];
+      if (date) return reportDate(v);
+      if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+      return v ?? '';
+    };
+    const tenant = slug(app.session?.tenantName || 'tenant');
+    const saved = await saveCsv(`${tenant}-${scope === 'all' ? 'devices' : scope}-${stamp()}.csv`, DEVICE_REPORT_COLS.map((c) => c[1]), r.rows.map((d) => DEVICE_REPORT_COLS.map((c) => csvCell(value(c, d)))));
+    const n = (f) => r.rows.filter(f).length;
+    const laptopNote = scope === 'laptops' && r.computersWithChassis === 0
+      ? `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>Intune doesn't know the chassis type for any computer here. Use "Windows and Mac computers" instead.</span></div>` : '';
+    status.innerHTML = `${laptopNote}<div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${n((d) => d.compliance === 'Compliant')} compliant, ${n((d) => d.encryption === 'Encrypted')} encrypted, ${n((d) => d.management === 'Fully managed')} fully managed. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+  } catch (e) {
+    status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ------------------------------------------------------------------ Intune: bulk device actions
 const BULK_DEV_ACTIONS = [
   { id: 'sync', label: 'Sync', hint: 'Ask each device to check in now.' },
@@ -2877,6 +2929,7 @@ function initIntune() {
   // compliance
   $('#dc-refresh').addEventListener('click', loadCompliance);
   $('#dc-export').addEventListener('click', exportDevices);
+  $('#dc-report').addEventListener('click', deviceReportModal);
   $('#dc-tiles').addEventListener('click', (e) => { const t = e.target.closest('[data-dcf]'); if (t) { dc.filter = t.dataset.dcf; drawComplianceTable(); } });
   $('#dc-table').addEventListener('change', (e) => { if (e.target.id === 'dc-filter') { dc.filter = e.target.value; drawComplianceTable(); } });
   $('#dc-table').addEventListener('input', (e) => {
@@ -3062,6 +3115,8 @@ function renderMessages(h) {
 // Users report (access reviews). key: field in the report row; header: CSV column name.
 const REPORT_COLUMNS = [
   { key: 'userPrincipalName', header: 'UserPrincipalName', label: 'Username (UPN)', on: true },
+  { key: 'status', header: 'Status', label: 'Active, Blocked (sign-in disabled) or Deleted', on: true },
+  { key: 'deleted', header: 'DeletedDate', label: 'When it was deleted (deleted accounts only)', date: true },
   { key: 'lastSignIn', header: 'LastSignInDate', label: 'Last sign-in (interactive)', on: true, date: true },
   { key: 'mailboxType', header: 'MailboxType', label: 'Mailbox type (UserMailbox, SharedMailbox…)', on: true, exchange: true },
   { key: 'displayName', header: 'DisplayName', label: 'Display name' },
@@ -3090,9 +3145,14 @@ async function exportUsersModal() {
         <span class="switch"><input type="checkbox" data-col="${i}" ${c.on ? 'checked' : ''} /><span class="track"></span></span>
         <span class="txt"><b>${esc(c.header)}</b><span>${esc(c.label)}${c.exchange ? ' · needs an Exchange admin role' : ''}</span></span></label>`).join('')}</div>
       <label class="switch"><input type="checkbox" id="ur-guests" checked /><span class="track"></span>Include guest accounts</label>
+      <label class="switch"><input type="checkbox" id="ur-deleted" /><span class="track"></span>Include deleted accounts (recycle bin, last 30 days)</label>
       <span class="hint">Dates are in your local time. Last sign-in needs Entra ID P1 or P2 and is blank for accounts that have never signed in. Large tenants can take a minute.</span>
       <div id="ur-status"></div>
     </div>`,
+    onMount: (m) => {
+      const del = $(`[data-col="${REPORT_COLUMNS.findIndex((c) => c.key === 'deleted')}"]`, m);
+      $('#ur-deleted', m).addEventListener('change', (e) => { if (e.target.checked) del.checked = true; });
+    },
     actions: [
       { label: 'Cancel', value: null },
       {
@@ -3100,7 +3160,7 @@ async function exportUsersModal() {
         value: (m) => {
           const cols = $$('[data-col]', m).filter((c) => c.checked).map((c) => REPORT_COLUMNS[+c.dataset.col]);
           if (!cols.length) { toast('Choose at least one column', 'error'); return undefined; }
-          runUsersReport(m, cols, $('#ur-guests', m).checked);
+          runUsersReport(m, cols, $('#ur-guests', m).checked, $('#ur-deleted', m).checked);
           return undefined;
         },
       },
@@ -3108,15 +3168,15 @@ async function exportUsersModal() {
   });
 }
 
-async function runUsersReport(m, cols, guests) {
+async function runUsersReport(m, cols, guests, deleted = false) {
   const status = $('#ur-status', m);
   const btn = $('.btn.primary', m);
   btn.disabled = true;
   status.innerHTML = `<div class="picker-msg"><span class="spinner sm"></span>${cols.some((c) => c.exchange) ? 'Reading accounts and mailboxes (Exchange Online may ask you to sign in)…' : 'Reading accounts…'}</div>`;
   try {
-    const r = await invoke('users_report', { includeMailboxes: cols.some((c) => c.exchange) });
+    const r = await invoke('users_report', { includeMailboxes: cols.some((c) => c.exchange), includeDeleted: deleted });
     const rows = r.rows.filter((u) => guests || u.userType !== 'Guest');
-    const notes = [r.signInNote, r.mailboxNote].filter(Boolean);
+    const notes = [r.signInNote, r.mailboxNote, r.deletedNote].filter(Boolean);
     const value = (c, u) => {
       const v = u[c.key];
       if (c.date) return reportDate(v);
@@ -3129,7 +3189,82 @@ async function runUsersReport(m, cols, guests) {
       ? ` · ${rows.filter((u) => u.mailboxType === 'UserMailbox').length} user mailboxes, ${rows.filter((u) => u.mailboxType === 'SharedMailbox').length} shared`
       : '';
     status.innerHTML = `${notes.map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
-      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${rows.length} accounts${counts}. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${rows.length} accounts${counts}${deleted ? ` · ${rows.filter((u) => u.status === 'Blocked').length} blocked, ${rows.filter((u) => u.status === 'Deleted').length} deleted` : ''}. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+  } catch (e) {
+    status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ------------------------------------------------------------------ app access report
+async function appAccessModal() {
+  let apps = [];
+  const picked = new Set();
+  await openModal({
+    title: 'Export app access',
+    body: `<div class="stack">
+      <span class="hint">Apps that sign in with Entra ID (single sign-on) and who can use them, as a CSV. Choose the apps to include.</span>
+      <div class="mt-row"><input type="text" id="aa-filter" placeholder="Filter apps…" spellcheck="false" style="flex:1" />
+        <button class="btn sm ghost" id="aa-all">Select shown</button><button class="btn sm ghost" id="aa-none">Clear</button></div>
+      <label class="switch"><input type="checkbox" id="aa-ms" /><span class="track"></span>Show Microsoft's own apps</label>
+      <div class="checklist" id="aa-list" style="max-height:260px;overflow:auto"><div class="picker-msg"><span class="spinner sm"></span>Reading apps…</div></div>
+      <label class="switch"><input type="checkbox" id="aa-expand" checked /><span class="track"></span>List the members of assigned groups</label>
+      <label class="switch"><input type="checkbox" id="aa-signins" checked /><span class="track"></span>Add each person's last sign-in (last 30 days; needs Entra ID P1)</label>
+      <span class="hint">Apps marked <b>Open to everyone</b> don't require assignment: anyone in the tenant can sign in, so the sign-ins show who actually uses them.</span>
+      <div id="aa-status"></div>
+    </div>`,
+    onMount: (m) => {
+      const draw = () => {
+        const f = $('#aa-filter', m).value.trim().toLowerCase();
+        const ms = $('#aa-ms', m).checked;
+        const checked = picked;
+        const shown = apps.filter((a) => (ms || !a.microsoft) && (!f || a.displayName.toLowerCase().includes(f)));
+        $('#aa-list', m).innerHTML = shown.length ? shown.map((a) => `<label class="check-row compact">
+          <span class="switch"><input type="checkbox" data-app="${esc(a.id)}" ${checked.has(a.id) ? 'checked' : ''} /><span class="track"></span></span>
+          <span class="txt"><b>${esc(a.displayName)}</b><span>${esc(a.sso)} · ${a.assignmentRequired ? 'Assigned people only' : 'Open to everyone'}${a.enabled ? '' : ' · Sign-in disabled'}</span></span></label>`).join('')
+          : '<div class="picker-msg">No apps match.</div>';
+      };
+      $('#aa-filter', m).addEventListener('input', draw);
+      $('#aa-ms', m).addEventListener('change', draw);
+      $('#aa-list', m).addEventListener('change', (e) => {
+        const c = e.target.closest('[data-app]');
+        if (!c) return;
+        if (c.checked) picked.add(c.dataset.app);
+        else picked.delete(c.dataset.app);
+      });
+      $('#aa-all', m).addEventListener('click', () => $$('[data-app]', m).forEach((c) => { c.checked = true; picked.add(c.dataset.app); }));
+      $('#aa-none', m).addEventListener('click', () => { picked.clear(); $$('[data-app]', m).forEach((c) => { c.checked = false; }); });
+      invoke('list_entra_apps').then((list) => { apps = list; draw(); })
+        .catch((e) => { $('#aa-list', m).innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`; });
+    },
+    actions: [
+      { label: 'Cancel', value: null },
+      {
+        label: 'Export CSV', kind: 'primary',
+        value: (m) => {
+          const ids = [...picked];
+          if (!ids.length) { toast('Choose at least one app', 'error'); return undefined; }
+          runAppAccess(m, ids);
+          return undefined;
+        },
+      },
+    ],
+  });
+}
+async function runAppAccess(m, ids) {
+  const status = $('#aa-status', m);
+  const btn = $('.btn.primary', m);
+  btn.disabled = true;
+  status.innerHTML = `<div class="picker-msg"><span class="spinner sm"></span>Reading assignments${$('#aa-signins', m).checked ? ' and sign-ins' : ''} for ${ids.length} app${ids.length === 1 ? '' : 's'}…</div>`;
+  try {
+    const r = await invoke('app_access_report', { appIds: ids, expandGroups: $('#aa-expand', m).checked, signInDays: $('#aa-signins', m).checked ? 30 : null });
+    const header = ['App', 'SingleSignOn', 'AssignmentRequired', 'Type', 'Name', 'UserPrincipalName', 'Access', 'Role', 'LastSignIn'];
+    const lines = r.rows.map((x) => [x.app, x.sso, x.assignmentRequired ? 'True' : 'False', x.kind, x.name, x.userPrincipalName, x.access, x.role, reportDate(x.lastSignIn)].map(csvCell));
+    const tenant = slug(app.session?.tenantName || 'tenant');
+    const saved = await saveCsv(`${tenant}-app-access-${stamp()}.csv`, header, lines);
+    status.innerHTML = `${(r.notes || []).map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} rows. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
   } catch (e) {
     status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   } finally {
@@ -3140,6 +3275,7 @@ async function runUsersReport(m, cols, guests) {
 function initOverview() {
   $('#ov-refresh').addEventListener('click', loadOverview);
   $('#ov-export-users').addEventListener('click', exportUsersModal);
+  $('#ov-export-apps').addEventListener('click', appAccessModal);
   $('#view-overview').addEventListener('click', (e) => {
     const t = e.target.closest('[data-issue],[data-user],[data-open],[data-goto]');
     if (!t) return;
