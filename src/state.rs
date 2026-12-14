@@ -15,6 +15,7 @@ pub struct SessionInfo {
     pub default_domain: String,
 }
 
+#[derive(Clone)]
 pub struct Session {
     pub cfg: AuthConfig,
     pub tokens: Tokens,
@@ -34,6 +35,12 @@ pub struct AppState {
     pub parked: tokio::sync::Mutex<HashMap<String, Session>>,
     pub cancel_login: std::sync::Mutex<Option<oneshot::Sender<()>>>,
     pub http: reqwest::Client,
+    /// Set on private copies used for background work: never open a browser to sign in.
+    pub quiet: bool,
+    /// Serialises reads and writes of the Exchange follow-up queue file.
+    pub queue: tokio::sync::Mutex<()>,
+    /// Wakes the Exchange follow-up worker early.
+    pub queue_kick: tokio::sync::Notify,
 }
 
 impl AppState {

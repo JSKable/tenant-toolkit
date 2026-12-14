@@ -58,6 +58,9 @@ async fn token(app: &AppHandle, state: &AppState) -> Result<(String, String, Str
         (cfg, ids.1)
     };
 
+    if state.quiet {
+        return Err(SIGN_IN_NEEDED.into());
+    }
     // Interactive sign-in for the Exchange resource. The browser normally completes
     // it straight away because the user already has a session there.
     let _ = app.emit("exchange-auth", json!({ "pending": true }));
@@ -76,6 +79,15 @@ async fn token(app: &AppHandle, state: &AppState) -> Result<(String, String, Str
     let at = t.access_token.clone();
     s.exo = Some(t);
     Ok((at, s.info.tenant_id.clone(), s.info.user_principal_name.clone()))
+}
+
+/// What background work gets when Exchange needs an interactive sign-in.
+pub const SIGN_IN_NEEDED: &str = "Exchange Online needs you to sign in again";
+
+/// Makes sure there's an Exchange Online token for the current tenant, signing in
+/// through the browser if needed, so later background work can run quietly.
+pub async fn ensure_signed_in(app: &AppHandle, state: &AppState) -> Result<(), String> {
+    token(app, state).await.map(|_| ())
 }
 
 fn exo_error(body: &Value, status: u16) -> String {

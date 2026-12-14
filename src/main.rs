@@ -18,6 +18,9 @@ mod entra_audit;
 mod licensing;
 mod mfa;
 mod offboard;
+mod exqueue;
+mod msp;
+mod tenants;
 mod onboarding;
 mod quarantine;
 mod session;
@@ -56,6 +59,10 @@ fn main() {
             commands::create_users,
             onboarding::search_roles,
             onboarding::role_template,
+            exqueue::list_exchange_queue,
+            exqueue::retry_exchange_jobs,
+            exqueue::dismiss_exchange_jobs,
+            msp::all_tenants_report,
             commands::save_text_file,
             commands::open_url,
             session::login,
@@ -155,6 +162,11 @@ fn main() {
             intune::run_remediation,
             entra_audit::search_directory_audit,
         ])
+        .setup(|app| {
+            // Finishes queued Exchange steps for new accounts, including ones left over from last time.
+            exqueue::start(app.handle().clone());
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("error while running Tenant Toolkit");
 }

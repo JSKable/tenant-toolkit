@@ -155,7 +155,7 @@ pub async fn get_sign_ins(state: State<'_, AppState>, query: SignInQuery) -> Res
             Ok(b) => records.extend(b.iter().map(|v| normalize(v, false))),
             Err(e) => note = Value::String(format!("Non-interactive sign-ins couldn't be loaded: {e}")),
         }
-        records.sort_by(|x, y| s(y, "time").cmp(&s(x, "time")));
+        records.sort_by_key(|r| std::cmp::Reverse(s(r, "time")));
         records.truncate(limit);
     } else {
         records = graph::get_all(st, &p_inter, false, limit)

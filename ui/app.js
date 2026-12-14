@@ -696,6 +696,7 @@ function enterApp(info) {
   document.title = `Tenant Toolkit · ${info.tenantName || info.userPrincipalName}`;
   loadDomains();
   loadSkus();
+  loadExchangeQueue();
   $('#lookup-q').focus();
 }
 
@@ -738,6 +739,111 @@ async function switchTo(id) {
   }
 }
 
+// ------------------------------------------------------------------ all tenants (MSP report)
+const msp = { rows: [], running: false, open: new Set() };
+async function runMsp() {
+  if (msp.running) return;
+  msp.running = true;
+  msp.rows = [];
+  $('#msp-run').disabled = true;
+  $('#msp-export').disabled = true;
+  $('#msp-tiles').innerHTML = '';
+  $('#msp-table').innerHTML = `<div class="card card-pad"><div class="picker-msg"><span class="spinner sm"></span>Checking every saved tenant…</div></div>`;
+  const stop = await listen('msp-tenant', (e) => { msp.rows.push(e.payload); drawMsp(); });
+  try {
+    msp.rows = await invoke('all_tenants_report');
+    drawMsp();
+  } catch (e) {
+    $('#msp-table').innerHTML = emptyState('alert', "Couldn't run the report", String(e));
+  } finally {
+    stop();
+    msp.running = false;
+    $('#msp-run').disabled = false;
+    $('#msp-export').disabled = !msp.rows.length;
+  }
+}
+const mspNum = (r, path) => path.split('.').reduce((v, k) => (v == null ? v : v[k]), r);
+function mspCell(r, path, note, { bad = (n) => n > 0, warnOnly = false } = {}) {
+  const n = mspNum(r, path);
+  if (n == null) return `<td class="num"><span class="sub" title="${esc(r.notes?.[note] || '')}">—</span></td>`;
+  return `<td class="num"><span class="${bad(n) ? (warnOnly ? 'txt-warn' : 'txt-danger') : ''}">${n.toLocaleString()}</span></td>`;
+}
+function mspList(title, list, line) {
+  if (!list?.count) return '';
+  const more = list.count - list.items.length;
+  return `<div class="msp-list"><b>${esc(title)} <span class="count">${list.count}</span></b>
+    <ul>${list.items.map((x) => `<li>${line(x)}</li>`).join('')}${more > 0 ? `<li class="sub">and ${more} more</li>` : ''}</ul></div>`;
+}
+const mspPerson = (u) => `${esc(u.displayName || u.userPrincipalName)}<span class="sub"> ${esc(u.userPrincipalName)}</span>`;
+function mspDetail(r) {
+  const notes = Object.entries(r.notes || {});
+  const parts = [
+    r.licences?.length ? `<div class="msp-list"><b>Unused paid seats <span class="count">${r.unusedLicences}</span></b><ul>${r.licences.map((l) => `<li>${esc(skuName(l.sku))}<span class="sub"> ${l.unused} of ${l.enabled} unused</span></li>`).join('')}</ul></div>` : '',
+    mspList('Blocked but still licensed', r.blocked, mspPerson),
+    mspList('Admins without MFA', r.noMfa?.admins, mspPerson),
+    mspList('Everyone without MFA', r.noMfa, mspPerson),
+    mspList('Global Administrators', r.globalAdmins, mspPerson),
+    mspList('Licensed, no sign-in for 90 days', r.inactive, mspPerson),
+    r.devices?.stale ? `<div class="msp-list"><b>Devices not seen for 30 days <span class="count">${r.devices.stale}</span></b><ul>${r.devices.staleItems.map((d) => `<li>${esc(d.deviceName)}<span class="sub"> ${esc(d.userPrincipalName || 'no user')} · ${esc(ago(d.lastSync))}</span></li>`).join('')}${r.devices.stale > r.devices.staleItems.length ? `<li class="sub">and ${r.devices.stale - r.devices.staleItems.length} more</li>` : ''}</ul></div>` : '',
+  ].filter(Boolean);
+  return `<div class="msp-detail">${parts.length ? parts.join('') : '<span class="sub">Nothing needs attention here.</span>'}
+    ${notes.length ? `<div class="msp-notes">${notes.map(([k, v]) => `<span class="chip warn" title="${esc(v)}">${esc(MSP_NOTE[k] || k)}: ${esc(v)}</span>`).join('')}</div>` : ''}</div>`;
+}
+const MSP_NOTE = { licences: 'Licences', blocked: 'Blocked accounts', noMfa: 'MFA', globalAdmins: 'Admins', inactive: 'Inactive accounts', devices: 'Devices' };
+function drawMsp() {
+  const rows = [...msp.rows].sort((a, b) => String(a.tenantName).localeCompare(String(b.tenantName)));
+  const ok = rows.filter((r) => r.ok);
+  const sum = (path) => ok.reduce((t, r) => t + (mspNum(r, path) || 0), 0);
+  const tile = (label, value, sub, cls = '') => `<div class="card tile ${cls}"><span class="hint">${label}</span><b>${value}</b><span class="hint">${sub}</span></div>`;
+  const adminsNoMfa = sum('noMfa.admins.count');
+  $('#msp-tiles').innerHTML = [
+    tile('Tenants', ok.length, rows.length > ok.length ? `${rows.length - ok.length} need you to sign in` : msp.running ? 'still checking…' : 'all checked', rows.length > ok.length ? 'warn' : ''),
+    tile('Unused paid seats', sum('unusedLicences'), 'across every tenant', sum('unusedLicences') ? 'warn' : ''),
+    tile('Blocked but licensed', sum('blocked.count'), 'licences you could reclaim', sum('blocked.count') ? 'warn' : ''),
+    tile('Without MFA', sum('noMfa.count'), adminsNoMfa ? `${adminsNoMfa} of them admins` : 'no admins among them', adminsNoMfa ? 'danger' : sum('noMfa.count') ? 'warn' : ''),
+    tile('Stale devices', sum('devices.stale'), 'not seen for 30 days', sum('devices.stale') ? 'warn' : ''),
+  ].join('');
+  if (!rows.length) return;
+  $('#msp-table').innerHTML = `<div class="card results"><div class="table-wrap"><table class="msp-table"><thead><tr>
+    <th>Tenant</th><th class="num">Unused seats</th><th class="num">Blocked but licensed</th><th class="num">No MFA</th><th class="num">Admins no MFA</th>
+    <th class="num">Global admins</th><th class="num">Inactive 90d</th><th class="num">Stale devices</th><th class="num">Non-compliant</th><th class="num">Secure Score</th><th></th></tr></thead><tbody>
+    ${rows.map((r) => {
+      if (!r.ok) return `<tr><td><b>${esc(r.tenantName)}</b><div class="sub">${esc(r.account)}</div></td>
+        <td colspan="9"><span class="sub">${esc(r.error)}</span></td>
+        <td class="row-actions"><button class="btn sm" data-msp-open="${esc(r.profileId)}">Sign in</button></td></tr>`;
+      const sc = r.secureScore;
+      const pct = sc && sc.max ? Math.round((sc.current / sc.max) * 100) : null;
+      return `<tr class="clickable" data-msp-row="${esc(r.tenantId)}">
+        <td><b>${esc(r.tenantName)}</b><div class="sub">${esc(r.account)}</div></td>
+        ${mspCell(r, 'unusedLicences', 'licences', { warnOnly: true })}
+        ${mspCell(r, 'blocked.count', 'blocked', { warnOnly: true })}
+        ${mspCell(r, 'noMfa.count', 'noMfa', { warnOnly: true })}
+        ${mspCell(r, 'noMfa.admins.count', 'noMfa')}
+        ${mspCell(r, 'globalAdmins.count', 'globalAdmins', { bad: (n) => n > 4 || n < 2, warnOnly: true })}
+        ${mspCell(r, 'inactive.count', 'inactive', { warnOnly: true })}
+        ${mspCell(r, 'devices.stale', 'devices', { warnOnly: true })}
+        ${mspCell(r, 'devices.noncompliant', 'devices')}
+        <td class="num">${pct == null ? '<span class="sub">—</span>' : `<span class="${pct < 50 ? 'txt-warn' : ''}">${pct}%</span>`}</td>
+        <td class="row-actions"><button class="btn sm ghost" data-msp-open="${esc(r.profileId)}" title="Switch to this tenant">Open</button></td></tr>
+        ${msp.open.has(r.tenantId) ? `<tr class="detail-row"><td colspan="11">${mspDetail(r)}</td></tr>` : ''}`;
+    }).join('')}
+  </tbody></table></div></div>
+  <p class="hint" style="margin-top:10px">Click a tenant for names. A dash means the check couldn't run there; hover it for why. Global admins are flagged when there are fewer than 2 or more than 4.</p>`;
+}
+function exportMsp() {
+  const header = ['Tenant', 'Tenant ID', 'Account', 'Unused paid seats', 'Unused seats by licence', 'Blocked but licensed', 'Without MFA', 'Admins without MFA',
+    'Global admins', 'Licensed, inactive 90 days', 'Intune devices', 'Stale devices (30 days)', 'Non-compliant devices', 'Secure Score %', 'Notes'];
+  const lines = [...msp.rows].sort((a, b) => String(a.tenantName).localeCompare(String(b.tenantName))).map((r) => {
+    const sc = r.secureScore;
+    const n = (p) => mspNum(r, p) ?? '';
+    return [r.tenantName, r.tenantId, r.account, n('unusedLicences'), (r.licences || []).map((l) => `${skuName(l.sku)}: ${l.unused}`).join('; '),
+      n('blocked.count'), n('noMfa.count'), n('noMfa.admins.count'), n('globalAdmins.count'), n('inactive.count'), n('devices.total'), n('devices.stale'),
+      n('devices.noncompliant'), sc && sc.max ? Math.round((sc.current / sc.max) * 100) : '',
+      r.ok ? Object.entries(r.notes || {}).map(([k, v]) => `${MSP_NOTE[k] || k}: ${v}`).join('; ') : r.error].map((c) => csvCell(c));
+  });
+  saveCsv(`all-tenants-${stamp()}.csv`, header, lines);
+}
+
 // ------------------------------------------------------------------ navigation
 function showView(v) {
   $$('.nav-item').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
@@ -747,6 +853,8 @@ function showView(v) {
   if (v === 'signins' && !si.loaded) loadSignIns();
   if (v === 'devices' && !devState.loaded) runDeviceSearch('');
   if (v === 'overview' && !ov.loaded) loadOverview();
+  if (v === 'msp' && !msp.rows.length && !msp.running) runMsp();
+  if (v === 'create') drawExchangeQueue();
   if (v === 'recycle' && !rb.loaded) loadRecycle();
   if (v === 'shared' && !sm.loaded) loadShared();
   if (v === 'dls' && !dl.loaded) loadDls();
@@ -4415,7 +4523,7 @@ async function runSingle(dry) {
         <div style="flex:1;min-width:0">
           <h3>${esc(r.displayName)} was created</h3>
           <div class="hint">${esc(r.message)}</div>
-          ${groups.distributionListIds.length || sharedMailboxes.length ? `<div class="hint">${icon('clock', 'sm')} You'll get a notification here when Exchange has finished; keep the app open until then.</div>` : ''}
+          ${groups.distributionListIds.length || sharedMailboxes.length ? `<div class="hint">${icon('clock', 'sm')} The Exchange changes are listed under Exchange steps at the top of this page, and carry on even if you close the app.</div>` : ''}
           <dl class="cred">
             <dt>Username</dt><dd class="selectable">${esc(r.userPrincipalName)}</dd><button class="btn sm ghost icon" data-copy="${esc(r.userPrincipalName)}">${icon('copy', 'sm')}</button>
             <dt>Password</dt><dd class="selectable">${esc(r.password)}</dd><button class="btn sm ghost icon" data-copy="${esc(r.password)}">${icon('copy', 'sm')}</button>
@@ -4438,6 +4546,64 @@ async function runSingle(dry) {
   }
 }
 
+// ------------------------------------------------------------------ Exchange steps queue (create)
+const exq = { rows: [], announced: false };
+const untilText = (secs) => {
+  const d = secs * 1000 - Date.now();
+  return d <= 0 ? 'any moment' : d < 60000 ? 'in under a minute' : `in ${Math.round(d / 60000)} min`;
+};
+async function loadExchangeQueue() {
+  try { exq.rows = await invoke('list_exchange_queue'); } catch { exq.rows = []; }
+  if (!exq.announced) {
+    exq.announced = true;
+    const n = exq.rows.filter((r) => !r.failed).length;
+    if (n) toast(`${n} Exchange step${n > 1 ? 's' : ''} for new accounts ${n > 1 ? 'are' : 'is'} still finishing in the background`, 'info');
+  }
+  drawExchangeQueue();
+}
+function drawExchangeQueue() {
+  const rows = exq.rows;
+  const failed = rows.filter((r) => r.failed).length;
+  const waiting = rows.length - failed;
+  const badge = $('#exq-count');
+  badge.textContent = rows.length;
+  badge.classList.toggle('hidden', !rows.length);
+  badge.classList.toggle('danger', failed > 0);
+  const el = $('#exq-panel');
+  if (!rows.length) { el.innerHTML = ''; return; }
+  const cur = app.session?.tenantId;
+  el.innerHTML = `<div class="card results exq">
+    <div class="results-head"><h3>${icon('clock', 'sm')}Exchange steps</h3>
+      <span class="hint">${[waiting && `${waiting} waiting`, failed && `${failed} failed`].filter(Boolean).join(' · ')}. They carry on in the background, even after you close the app.</span>
+      <span class="spacer"></span>
+      ${waiting ? `<button class="btn sm" data-exq-retry="">${icon('refresh', 'sm')}Retry now</button>` : ''}
+      ${failed ? `<button class="btn sm ghost" data-exq-clear>Clear failed</button>` : ''}
+    </div>
+    <div class="table-wrap"><table><thead><tr><th>New account</th><th>Step</th><th>Status</th><th></th></tr></thead><tbody>
+    ${rows.map((r) => `<tr>
+      <td>${esc(r.user)}${r.tenantId !== cur ? `<div class="sub">${esc(r.tenantName)}</div>` : ''}</td>
+      <td>${esc(r.label)}</td>
+      <td>${r.failed ? '<span class="chip failed">Failed</span>' : '<span class="chip info">Waiting</span>'}
+        <div class="sub">${esc(r.note)}${r.failed ? '' : ` · next try ${esc(untilText(r.nextTry))}`}</div></td>
+      <td class="row-actions"><button class="btn sm ghost" data-exq-retry="${esc(r.id)}">Retry</button>
+        <button class="btn sm ghost icon" data-exq-dismiss="${esc(r.id)}" title="Remove from the list">${icon('x', 'sm')}</button></td>
+    </tr>`).join('')}
+    </tbody></table></div></div>`;
+}
+async function retryExchange(ids) {
+  const jobs = ids.length ? exq.rows.filter((r) => ids.includes(r.id)) : exq.rows;
+  // Waiting on an Exchange sign-in for this tenant: sign in now, through the browser if needed.
+  const connect = jobs.some((r) => r.tenantId === app.session?.tenantId && /sign-in/i.test(r.note));
+  try {
+    const n = await invoke('retry_exchange_jobs', { ids, connect });
+    toast(`Trying ${n} Exchange step${n === 1 ? '' : 's'} again`, 'info');
+  } catch (e) { toast(String(e), 'error'); }
+}
+async function dismissExchange(ids, ask) {
+  if (ask && !(await confirmModal({ title: 'Remove this step?', body: "It won't be tried again. You can make the change by hand from the user's lookup page.", confirm: 'Remove', danger: true }))) return;
+  try { await invoke('dismiss_exchange_jobs', { ids }); } catch (e) { toast(String(e), 'error'); }
+}
+
 // ------------------------------------------------------------------ create: bulk
 let bulkGroups, bulkShared, bulkSkus;
 let bulkRows = [];
@@ -4454,6 +4620,9 @@ const BULK_MAP = {
   officelocation: 'officeLocation', office: 'officeLocation', companyname: 'companyName', company: 'companyName',
   mobilephone: 'mobilePhone', mobile: 'mobilePhone', employeeid: 'employeeId', city: 'city', country: 'country',
   manager: 'manager', managerupn: 'manager', manageremail: 'manager',
+  groups: 'groups', group: 'groups', distributionlists: 'groups', distributionlist: 'groups',
+  sharedmailboxes: 'sharedMailboxes', sharedmailbox: 'sharedMailboxes', fullaccess: 'sharedMailboxes',
+  sendas: 'sendAs', sharedmailboxessendas: 'sendAs',
 };
 const parseBool = (v) => (/^(true|yes|y|1)$/i.test(v) ? true : /^(false|no|n|0)$/i.test(v) ? false : null);
 
@@ -4496,20 +4665,23 @@ function renderBulkPreview() {
   if (!bulkRows.length) { el.innerHTML = ''; return; }
   const rows = bulkPrepared();
   const shown = rows.slice(0, 8);
+  const extras = rows.some((u) => u.groups || u.sharedMailboxes || u.sendAs);
+  const list = (v) => String(v || '').split(/[;\n]/).map((x) => x.trim()).filter(Boolean);
   el.innerHTML = `<div class="card results" style="margin-top:18px">
     <div class="results-head"><h3>Preview</h3><span class="hint">${shown.length < rows.length ? `First ${shown.length} of ${rows.length} rows` : `${rows.length} rows`}</span></div>
-    <div class="table-wrap"><table><thead><tr><th>Name</th><th>UPN</th><th>Job title</th><th>Department</th><th>Manager</th><th>Password</th></tr></thead><tbody>
+    <div class="table-wrap"><table><thead><tr><th>Name</th><th>UPN</th><th>Job title</th><th>Department</th><th>Manager</th>${extras ? '<th>Own groups &amp; mailboxes</th>' : ''}<th>Password</th></tr></thead><tbody>
     ${shown.map((u) => `<tr><td>${esc(u.displayName || [u.givenName, u.surname].filter(Boolean).join(' '))}</td><td class="mono">${esc(u.userPrincipalName)}</td>
       <td>${esc(u.jobTitle)}</td><td>${esc(u.department)}</td><td>${esc(u.manager)}</td>
+      ${extras ? `<td>${[list(u.groups).length && `${list(u.groups).length} group${list(u.groups).length > 1 ? 's' : ''}`, list(u.sharedMailboxes).length + list(u.sendAs).length && `${list(u.sharedMailboxes).length + list(u.sendAs).length} mailbox${list(u.sharedMailboxes).length + list(u.sendAs).length > 1 ? 'es' : ''}`].filter(Boolean).join(', ') || '<span class="sub">—</span>'}</td>` : ''}
       <td>${u.password ? '<span class="chip">Provided</span>' : '<span class="chip accent">Generated</span>'}</td></tr>`).join('')}
     </tbody></table></div></div>`;
 }
 async function bulkTemplate() {
   const d = $('#bulk-domain').value || 'contoso.com';
-  const header = ['displayName', 'givenName', 'surname', 'userPrincipalName', 'password', 'usageLocation', 'jobTitle', 'department', 'officeLocation', 'companyName', 'mobilePhone', 'employeeId', 'city', 'country', 'manager', 'forceChangePassword', 'accountEnabled'];
+  const header = ['displayName', 'givenName', 'surname', 'userPrincipalName', 'password', 'usageLocation', 'jobTitle', 'department', 'officeLocation', 'companyName', 'mobilePhone', 'employeeId', 'city', 'country', 'manager', 'forceChangePassword', 'accountEnabled', 'groups', 'sharedMailboxes', 'sendAs'];
   const lines = [
-    ['Adele Vance', 'Adele', 'Vance', `adele.vance@${d}`, '', 'AU', 'Retail Manager', 'Retail', 'Sydney', '', '', 'E1001', 'Sydney', 'Australia', '', 'true', 'true'],
-    ['Lee Gu', 'Lee', 'Gu', 'lee.gu', '', 'AU', 'Director', 'Operations', 'Melbourne', '', '', 'E1002', 'Melbourne', 'Australia', `adele.vance@${d}`, 'true', 'true'],
+    ['Adele Vance', 'Adele', 'Vance', `adele.vance@${d}`, '', 'AU', 'Retail Manager', 'Retail', 'Sydney', '', '', 'E1001', 'Sydney', 'Australia', '', 'true', 'true', 'Retail team; retail@' + d, 'store-orders@' + d, ''],
+    ['Lee Gu', 'Lee', 'Gu', 'lee.gu', '', 'AU', 'Director', 'Operations', 'Melbourne', '', '', 'E1002', 'Melbourne', 'Australia', `adele.vance@${d}`, 'true', 'true', 'Operations', '', 'ops@' + d],
   ].map((r) => r.map((c) => csvCell(c)));
   saveCsv('create-users-template.csv', header, lines);
 }
@@ -5158,6 +5330,7 @@ async function init() {
 
   listen('progress', (e) => onProgress(e.payload));
   listen('exchange-auth', (e) => { if (e.payload?.pending) toast('Approve the Exchange Online sign-in in your browser', 'info'); });
+  listen('exchange-queue', () => loadExchangeQueue());
   listen('exchange-followup', (e) => {
     const p = e.payload || {};
     if (p.failed?.length) toast(`${p.user}: ${p.done?.length ? `${p.done.length} Exchange change${p.done.length > 1 ? 's' : ''} done, but ` : ''}${p.failed.join('; ')}`, 'error');
@@ -5353,6 +5526,24 @@ async function init() {
   // create: bulk
   bulkGroups = multiGroupPicker($('#bulk-groups'));
   bulkShared = sharedMailboxPicker($('#bulk-shared'));
+  $('#exq-panel').addEventListener('click', (e) => {
+    const r = e.target.closest('[data-exq-retry]');
+    if (r) return retryExchange(r.dataset.exqRetry ? [r.dataset.exqRetry] : []);
+    const d = e.target.closest('[data-exq-dismiss]');
+    if (d) return dismissExchange([d.dataset.exqDismiss], !exq.rows.find((x) => x.id === d.dataset.exqDismiss)?.failed);
+    if (e.target.closest('[data-exq-clear]')) dismissExchange(exq.rows.filter((x) => x.failed).map((x) => x.id), false);
+  });
+  $('#msp-run').addEventListener('click', runMsp);
+  $('#msp-export').addEventListener('click', exportMsp);
+  $('#msp-table').addEventListener('click', (e) => {
+    const o = e.target.closest('[data-msp-open]');
+    if (o) { e.stopPropagation(); return switchTo(o.dataset.mspOpen); }
+    const row = e.target.closest('[data-msp-row]');
+    if (!row) return;
+    const id = row.dataset.mspRow;
+    if (msp.open.has(id)) msp.open.delete(id); else msp.open.add(id);
+    drawMsp();
+  });
   bulkSkus = skuList($('#bulk-skus'), { compact: true });
   app.skuLists.push(bulkSkus);
   const drop = $('#bulk-drop');

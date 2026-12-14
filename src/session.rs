@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, State};
 use tokio::sync::oneshot;
 
-fn graph_cfg(tenant: &str, client_id: &str) -> AuthConfig {
+pub(crate) fn graph_cfg(tenant: &str, client_id: &str) -> AuthConfig {
     AuthConfig {
         tenant: tenant.to_string(),
         client_id: if client_id.trim().is_empty() { auth::DEFAULT_CLIENT_ID.to_string() } else { client_id.trim().to_string() },

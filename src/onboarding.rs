@@ -1,18 +1,14 @@
-//! Account creation helpers: finding a role (job title) to copy from, building
-//! a template from what most people in that role have in common, and finishing
-//! the Exchange Online steps (distribution lists, shared mailbox access) in the
-//! background once Exchange has picked up a newly created account.
+//! Account creation helpers: finding a role (job title) to copy from, and building
+//! a template from what most people in that role have in common. The Exchange
+//! steps for new accounts live in `exqueue`.
 
-use crate::audit;
 use crate::commands::{annotate_group, s, Res};
-use crate::exo;
 use crate::graph::{self, seg, BatchItem};
-use crate::state::{AppState, SessionInfo};
+use crate::state::AppState;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::State;
 
 fn quote(v: &str) -> String {
     v.replace('\'', "''")
@@ -80,6 +76,42 @@ fn most_common<'a>(vals: impl Iterator<Item = &'a str>) -> Option<(String, usize
 
 const TEMPLATE_SAMPLE: usize = 15;
 
+/// Every group across the people's `memberOf` results, annotated, with how many
+/// of them are in it; most common first. Directory roles and admin units are skipped.
+fn tally_groups(member_of: &[&Value]) -> Vec<Value> {
+    let mut groups: HashMap<String, (Value, usize)> = HashMap::new();
+    for body in member_of {
+        for g in body["value"].as_array().into_iter().flatten().filter(|o| o["@odata.type"] == "#microsoft.graph.group") {
+            groups.entry(s(g, "id")).or_insert_with(|| (annotate_group(g), 0)).1 += 1;
+        }
+    }
+    let mut out: Vec<Value> = groups
+        .into_values()
+        .map(|(mut g, c)| {
+            g["count"] = json!(c);
+            g
+        })
+        .collect();
+    out.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()).then_with(|| a["displayName"].as_str().cmp(&b["displayName"].as_str())));
+    out
+}
+
+/// Directly assigned licences and how many people have each; group-based ones
+/// follow the group memberships and errored assignments don't count.
+fn tally_licences(users: &[Value]) -> Vec<Value> {
+    let mut lic: HashMap<String, usize> = HashMap::new();
+    for u in users {
+        for st in u["licenseAssignmentStates"].as_array().into_iter().flatten() {
+            if st["assignedByGroup"].is_null() && s(st, "state") != "Error" {
+                *lic.entry(s(st, "skuId")).or_default() += 1;
+            }
+        }
+    }
+    let mut out: Vec<Value> = lic.into_iter().filter(|(k, _)| !k.is_empty()).map(|(k, c)| json!({ "skuId": k, "count": c })).collect();
+    out.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()).then_with(|| a["skuId"].as_str().cmp(&b["skuId"].as_str())));
+    out
+}
+
 /// What people with this exact job title have in common: the usual department,
 /// office, location and manager, and every group and directly assigned licence
 /// with how many of them have it. Uses up to 15 of the most recently created
@@ -109,15 +141,12 @@ pub async fn role_template(state: State<'_, AppState>, job_title: String) -> Res
     }
     let res = graph::batch(&state, items, |_| {}).await;
 
-    let mut groups: HashMap<String, (Value, usize)> = HashMap::new();
+    let mut member_of: Vec<&Value> = Vec::new();
     let mut managers: Vec<String> = Vec::new();
     let mut manager_names: HashMap<String, String> = HashMap::new();
     for pair in res.chunks(2) {
         if let Some(r) = pair.first().filter(|r| r.ok()) {
-            for g in r.body["value"].as_array().into_iter().flatten().filter(|o| o["@odata.type"] == "#microsoft.graph.group") {
-                let e = groups.entry(s(g, "id")).or_insert_with(|| (annotate_group(g), 0));
-                e.1 += 1;
-            }
+            member_of.push(&r.body);
         }
         if let Some(r) = pair.get(1).filter(|r| r.ok()) {
             let upn = s(&r.body, "userPrincipalName");
@@ -128,30 +157,12 @@ pub async fn role_template(state: State<'_, AppState>, job_title: String) -> Res
         }
     }
 
-    // Directly assigned licences (group-based ones follow the group memberships).
-    let mut lic: HashMap<String, usize> = HashMap::new();
-    for u in &users {
-        for st in u["licenseAssignmentStates"].as_array().into_iter().flatten() {
-            if st["assignedByGroup"].is_null() && s(st, "state") != "Error" {
-                *lic.entry(s(st, "skuId")).or_default() += 1;
-            }
-        }
-    }
-
     let field = |k: &str| most_common(users.iter().map(|u| u[k].as_str().unwrap_or(""))).map(|(v, c)| json!({ "value": v, "count": c }));
     let manager = most_common(managers.iter().map(String::as_str)).map(|(v, c)| {
         json!({ "value": v, "count": c, "name": manager_names.get(&v.to_lowercase()).cloned().unwrap_or_default() })
     });
-    let mut groups: Vec<Value> = groups
-        .into_values()
-        .map(|(mut g, c)| {
-            g["count"] = json!(c);
-            g
-        })
-        .collect();
-    groups.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()).then_with(|| a["displayName"].as_str().cmp(&b["displayName"].as_str())));
-    let mut licences: Vec<Value> = lic.into_iter().filter(|(k, _)| !k.is_empty()).map(|(k, c)| json!({ "skuId": k, "count": c })).collect();
-    licences.sort_by(|a, b| b["count"].as_u64().cmp(&a["count"].as_u64()));
+    let groups = tally_groups(&member_of);
+    let licences = tally_licences(&users);
 
     Ok(json!({
         "jobTitle": title,
@@ -181,148 +192,6 @@ pub struct SharedAccess {
     pub send_as: bool,
 }
 
-#[derive(Clone, Debug)]
-enum Step {
-    DistributionList { id: String, name: String },
-    FullAccess { mailbox: String },
-    SendAs { mailbox: String },
-}
-
-impl Step {
-    fn label(&self) -> String {
-        match self {
-            Step::DistributionList { name, .. } => format!("distribution list {name}"),
-            Step::FullAccess { mailbox } => format!("Full Access to {mailbox}"),
-            Step::SendAs { mailbox } => format!("Send As on {mailbox}"),
-        }
-    }
-    fn audit_action(&self) -> &'static str {
-        match self {
-            Step::DistributionList { .. } => "Add to distribution list",
-            Step::FullAccess { .. } => "Mailbox permission: add Full Access",
-            Step::SendAs { .. } => "Mailbox permission: add Send As",
-        }
-    }
-    async fn run(&self, app: &AppHandle, state: &AppState, upn: &str) -> Result<(), String> {
-        let r = match self {
-            Step::DistributionList { id, .. } => {
-                exo::invoke(app, state, "Add-DistributionGroupMember", json!({ "Identity": id, "Member": upn, "BypassSecurityGroupManagerCheck": true })).await
-            }
-            Step::FullAccess { mailbox } => {
-                exo::invoke(app, state, "Add-MailboxPermission", json!({
-                    "Identity": mailbox, "User": upn, "AccessRights": ["FullAccess"], "InheritanceType": "All", "AutoMapping": true,
-                }))
-                .await
-            }
-            Step::SendAs { mailbox } => {
-                exo::invoke(app, state, "Add-RecipientPermission", json!({ "Identity": mailbox, "Trustee": upn, "AccessRights": ["SendAs"], "Confirm": false })).await
-            }
-        };
-        match r {
-            Ok(_) => Ok(()),
-            Err(e) if e.to_lowercase().contains("already") => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-}
-
-/// Errors Exchange gives while a new account hasn't reached it yet.
-fn not_there_yet(e: &str) -> bool {
-    let l = e.to_lowercase();
-    ["couldn't be found", "could not be found", "couldn't find", "not found", "doesn't exist", "does not exist", "isn't a valid", "is not a valid", "no mailbox", "isn't a mailbox", "not a mail"]
-        .iter()
-        .any(|p| l.contains(p))
-}
-
-const FOLLOWUP_ROUNDS: u32 = 20;
-const FOLLOWUP_GAP: Duration = Duration::from_secs(30);
-
-/// Builds the steps for one new user: distribution lists, then Full Access and
-/// Send As on shared mailboxes.
-fn steps_for(dls: &[(String, String)], shared: &[SharedAccess]) -> Vec<Step> {
-    let mut steps: Vec<Step> = dls.iter().map(|(id, name)| Step::DistributionList { id: id.clone(), name: name.clone() }).collect();
-    for m in shared {
-        steps.push(Step::FullAccess { mailbox: m.address.clone() });
-        if m.send_as {
-            steps.push(Step::SendAs { mailbox: m.address.clone() });
-        }
-    }
-    steps
-}
-
-/// Display names for distribution list IDs (falls back to the ID).
-pub async fn list_names(state: &AppState, ids: &[String]) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for id in ids {
-        let name = graph::get(state, &format!("/groups/{}?$select=displayName", seg(id))).await.map(|g| s(&g, "displayName")).unwrap_or_default();
-        out.push((id.clone(), if name.is_empty() { id.clone() } else { name }));
-    }
-    out
-}
-
-/// Runs the Exchange steps for newly created users in the background. Exchange
-/// usually sees a new account within a few minutes, so steps that fail because
-/// the account isn't there yet are retried every 30 seconds for up to 10 minutes.
-/// Stops if you switch to another tenant. Emits `exchange-followup` per user when
-/// finished, and audits every step.
-pub fn spawn_followup(app: AppHandle, who: SessionInfo, upns: Vec<String>, dls: Vec<(String, String)>, shared: Vec<SharedAccess>) {
-    let steps = steps_for(&dls, &shared);
-    if steps.is_empty() || upns.is_empty() {
-        return;
-    }
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<AppState>();
-        // (user, step, last error)
-        let mut pending: Vec<(String, Step, String)> = upns.iter().flat_map(|u| steps.iter().map(move |st| (u.clone(), st.clone(), String::new()))).collect();
-        let mut done: HashMap<String, Vec<String>> = HashMap::new();
-        let mut failed: HashMap<String, Vec<String>> = HashMap::new();
-        let mut stopped = false;
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        for round in 0..FOLLOWUP_ROUNDS {
-            if state.who().await.tenant_id != who.tenant_id {
-                stopped = true;
-                break;
-            }
-            let mut next = Vec::new();
-            for (upn, step, _) in pending {
-                match step.run(&app, &state, &upn).await {
-                    Ok(()) => {
-                        audit::record(&app, &who, step.audit_action(), &upn, true, &format!("{} (new account)", step.label()));
-                        done.entry(upn).or_default().push(step.label());
-                    }
-                    Err(e) if not_there_yet(&e) && round + 1 < FOLLOWUP_ROUNDS => next.push((upn, step, e)),
-                    Err(e) => {
-                        audit::record(&app, &who, step.audit_action(), &upn, false, &format!("{}: {e}", step.label()));
-                        failed.entry(upn).or_default().push(format!("{}: {e}", step.label()));
-                    }
-                }
-            }
-            pending = next;
-            if pending.is_empty() {
-                break;
-            }
-            tokio::time::sleep(FOLLOWUP_GAP).await;
-        }
-        for (upn, step, e) in pending {
-            let why = if stopped {
-                "stopped because you switched tenant; add it from their lookup page".to_string()
-            } else {
-                format!("Exchange still didn't have the account after 10 minutes ({e}). Does it have an Exchange Online licence?")
-            };
-            audit::record(&app, &who, step.audit_action(), &upn, false, &format!("{}: {why}", step.label()));
-            failed.entry(upn).or_default().push(format!("{}: {why}", step.label()));
-        }
-        for upn in &upns {
-            let _ = app.emit("exchange-followup", json!({
-                "user": upn,
-                "tenant": who.tenant_name,
-                "done": done.get(upn).cloned().unwrap_or_default(),
-                "failed": failed.get(upn).cloned().unwrap_or_default(),
-            }));
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,19 +204,25 @@ mod tests {
     }
 
     #[test]
-    fn followup_steps() {
-        let st = steps_for(
-            &[("g1".into(), "All staff".into())],
-            &[SharedAccess { address: "sales@contoso.com".into(), send_as: true }, SharedAccess { address: "hr@contoso.com".into(), send_as: false }],
-        );
-        let labels: Vec<String> = st.iter().map(Step::label).collect();
-        assert_eq!(labels, ["distribution list All staff", "Full Access to sales@contoso.com", "Send As on sales@contoso.com", "Full Access to hr@contoso.com"]);
+    fn group_tally() {
+        let g = |id: &str, name: &str| json!({ "@odata.type": "#microsoft.graph.group", "id": id, "displayName": name, "groupTypes": [], "securityEnabled": true, "mailEnabled": false });
+        let role = json!({ "@odata.type": "#microsoft.graph.directoryRole", "id": "r1", "displayName": "Global Administrator" });
+        let a = json!({ "value": [g("1", "Sales"), g("2", "Sydney"), role] });
+        let b = json!({ "value": [g("1", "Sales")] });
+        let out = tally_groups(&[&a, &b]);
+        let got: Vec<(String, u64)> = out.iter().map(|x| (s(x, "displayName"), x["count"].as_u64().unwrap())).collect();
+        assert_eq!(got, [("Sales".to_string(), 2), ("Sydney".to_string(), 1)]);
+        assert_eq!(out[0]["kind"], "Security");
     }
 
     #[test]
-    fn retryable_errors() {
-        assert!(not_there_yet("Couldn't find object \"jo@contoso.com\". Please make sure that it was spelled correctly"));
-        assert!(not_there_yet("The operation couldn't be performed because object 'jo' couldn't be found"));
-        assert!(!not_there_yet("Access is denied"));
+    fn licence_tally_counts_direct_only() {
+        let u = |states: Value| json!({ "licenseAssignmentStates": states });
+        let users = [
+            u(json!([{ "skuId": "e3", "assignedByGroup": null, "state": "Active" }, { "skuId": "visio", "assignedByGroup": "g1", "state": "Active" }])),
+            u(json!([{ "skuId": "e3", "assignedByGroup": null, "state": "Active" }])),
+            u(json!([{ "skuId": "e5", "assignedByGroup": null, "state": "Error" }])),
+        ];
+        assert_eq!(tally_licences(&users), [json!({ "skuId": "e3", "count": 2 })]);
     }
 }
