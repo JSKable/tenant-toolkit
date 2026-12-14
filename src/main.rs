@@ -23,6 +23,7 @@ mod msp;
 mod tenants;
 mod onboarding;
 mod quarantine;
+mod reports;
 mod session;
 mod signins;
 mod state;
@@ -155,6 +156,9 @@ fn main() {
             quarantine::add_allow_block,
             quarantine::remove_allow_block,
             intune::intune_dashboard,
+            reports::list_entra_apps,
+            reports::app_access_report,
+            reports::device_report,
             intune::bulk_device_action,
             intune::intune_policies,
             intune::policy_device_statuses,

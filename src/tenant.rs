@@ -106,7 +106,7 @@ pub async fn tenant_overview(state: State<'_, AppState>) -> Res<Value> {
 /// reviews. Sign-in data needs Entra ID P1/P2; mailbox type needs an Exchange
 /// admin role. Either can be missing, in which case the result says why.
 #[tauri::command]
-pub async fn users_report(app: AppHandle, state: State<'_, AppState>, include_mailboxes: bool) -> Res<Value> {
+pub async fn users_report(app: AppHandle, state: State<'_, AppState>, include_mailboxes: bool, include_deleted: Option<bool>) -> Res<Value> {
     use std::collections::HashMap;
     let st: &AppState = &state;
     const BASE: &str = "id,userPrincipalName,displayName,mail,accountEnabled,userType,createdDateTime,assignedLicenses,onPremisesSyncEnabled,onPremisesSamAccountName";
@@ -155,6 +155,8 @@ pub async fn users_report(app: AppHandle, state: State<'_, AppState>, include_ma
                 "userPrincipalName": s(u, "userPrincipalName"),
                 "displayName": s(u, "displayName"),
                 "mail": s(u, "mail"),
+                "status": user_status(u),
+                "deleted": Value::Null,
                 "enabled": u["accountEnabled"],
                 "userType": s(u, "userType"),
                 "created": u["createdDateTime"],
@@ -168,10 +170,41 @@ pub async fn users_report(app: AppHandle, state: State<'_, AppState>, include_ma
             })
         })
         .collect();
+
+    // Offboarded accounts that were deleted are only in the recycle bin, for 30 days.
+    let mut deleted_note = Value::Null;
+    if include_deleted.unwrap_or(false) {
+        let path = "/directory/deletedItems/microsoft.graph.user?$select=id,displayName,userPrincipalName,mail,userType,createdDateTime,deletedDateTime,onPremisesSyncEnabled,onPremisesSamAccountName&$top=999";
+        match graph::get_all(st, path, false, 20_000).await {
+            Ok(list) => rows.extend(list.iter().map(|u| {
+                json!({
+                    "userPrincipalName": clean_upn(&s(u, "id"), &s(u, "userPrincipalName")),
+                    "displayName": s(u, "displayName"),
+                    "mail": s(u, "mail"),
+                    "status": "Deleted",
+                    "deleted": u["deletedDateTime"],
+                    "enabled": false,
+                    "userType": s(u, "userType"),
+                    "created": u["createdDateTime"],
+                    "licensed": false,
+                    "synced": u["onPremisesSyncEnabled"].as_bool().unwrap_or(false),
+                    "samAccountName": s(u, "onPremisesSamAccountName"),
+                    "lastSignIn": Value::Null, "lastNonInteractive": Value::Null, "lastAnySignIn": Value::Null,
+                    "mailboxType": if have_mbx { "None" } else { "" },
+                })
+            })),
+            Err(e) => deleted_note = Value::String(format!("Deleted users aren't included: {e}")),
+        }
+    }
     rows.sort_by_key(|r| r["userPrincipalName"].as_str().unwrap_or("").to_lowercase());
     let who = state.who().await;
     crate::audit::record(&app, &who, "Export users report", &who.tenant_name, true, &format!("{} accounts", rows.len()));
-    Ok(json!({ "rows": rows, "signInNote": signin_note, "mailboxNote": mailbox_note }))
+    Ok(json!({ "rows": rows, "signInNote": signin_note, "mailboxNote": mailbox_note, "deletedNote": deleted_note }))
+}
+
+/// "Active" or "Blocked" (sign-in disabled, the usual first offboarding step).
+fn user_status(u: &Value) -> &'static str {
+    if u["accountEnabled"].as_bool().unwrap_or(true) { "Active" } else { "Blocked" }
 }
 
 fn health_hint(e: String) -> String {
@@ -391,5 +424,12 @@ mod tests {
             "megan@contoso.com"
         );
         assert_eq!(super::clean_upn("x", "megan@contoso.com"), "megan@contoso.com");
+    }
+
+    #[test]
+    fn status_from_sign_in_flag() {
+        use serde_json::json;
+        assert_eq!(super::user_status(&json!({ "accountEnabled": true })), "Active");
+        assert_eq!(super::user_status(&json!({ "accountEnabled": false })), "Blocked");
     }
 }
