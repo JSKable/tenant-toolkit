@@ -15,6 +15,8 @@ const ICONS = {
   mail: '<rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="m3.5 7 8.5 6 8.5-6"/>',
   userPlus: '<circle cx="10" cy="8" r="4"/><path d="M2.5 21a7.5 7.5 0 0 1 15 0"/><path d="M19 8v6M16 11h6"/>',
   userMinus: '<circle cx="10" cy="8" r="4"/><path d="M2.5 21a7.5 7.5 0 0 1 15 0"/><path d="M16 11h6"/>',
+  bell: '<path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/>',
+  undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/>',
   logout: '<path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3"/><path d="M10 17l-5-5 5-5"/><path d="M5 12h11"/>',
   sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
   moon: '<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
@@ -66,15 +68,60 @@ function hydrateIcons(root = document) {
   });
 }
 
-function toast(msg, type = 'info') {
+/**
+ * Short message in the corner. Everything except `log: false` is also kept in the
+ * notifications panel. `undo`: an async function; adds an Undo button for 8 seconds.
+ */
+function toast(msg, type = 'info', { undo, log = true } = {}) {
   const el = document.createElement('div');
   el.className = `toast ${type}`;
-  el.innerHTML = icon(type === 'success' ? 'check' : type === 'error' ? 'alert' : 'info') + `<span>${esc(msg)}</span>`;
+  el.innerHTML = icon(type === 'success' ? 'check' : type === 'error' ? 'alert' : 'info') + `<span>${esc(msg)}</span>`
+    + (undo ? `<button class="btn sm ghost toast-undo">${icon('undo', 'sm')}Undo</button>` : '');
   $('#toasts').append(el);
-  setTimeout(() => {
-    el.classList.add('out');
-    setTimeout(() => el.remove(), 300);
-  }, type === 'error' ? 7000 : 3600);
+  // At most three at a time; older ones are still in the notifications panel.
+  [...$('#toasts').children].filter((x) => !x.classList.contains('out')).slice(0, -3).forEach((x) => { x.classList.add('out'); setTimeout(() => x.remove(), 300); });
+  const close = () => { el.classList.add('out'); setTimeout(() => el.remove(), 300); };
+  const timer = setTimeout(close, undo ? 8000 : type === 'error' ? 7000 : 3000);
+  if (undo) {
+    $('.toast-undo', el).addEventListener('click', async (e) => {
+      e.currentTarget.disabled = true;
+      clearTimeout(timer);
+      try { await undo(); toast('Undone', 'success'); } catch (err) { toast(`Couldn't undo: ${err}`, 'error'); }
+      close();
+    });
+  }
+  if (log) logNote(msg, type);
+}
+
+// ------------------------------------------------------------------ notifications panel
+const notes = { items: JSON.parse(localStorage.getItem('tt-notes') || '[]'), unread: 0 };
+function logNote(msg, type) {
+  notes.items.unshift({ msg: String(msg), type, time: new Date().toISOString(), tenant: app.session?.tenantName || '' });
+  notes.items.length = Math.min(notes.items.length, 80);
+  localStorage.setItem('tt-notes', JSON.stringify(notes.items));
+  if ($('#notes-panel')?.classList.contains('hidden')) notes.unread++;
+  drawNotes();
+}
+function drawNotes() {
+  const badge = $('#notes-count');
+  if (!badge) return;
+  badge.textContent = notes.unread > 9 ? '9+' : notes.unread;
+  badge.classList.toggle('hidden', !notes.unread);
+  const panel = $('#notes-panel');
+  if (panel.classList.contains('hidden')) return;
+  panel.innerHTML = `<div class="notes-head"><b>Notifications</b><span class="spacer"></span>
+      ${notes.items.length ? '<button class="btn sm ghost" data-notes-clear>Clear</button>' : ''}</div>
+    <div class="notes-list">${notes.items.length ? notes.items.map((n) => `<div class="note ${n.type}">
+      ${icon(n.type === 'success' ? 'check' : n.type === 'error' ? 'alert' : 'info', 'sm')}
+      <div><div>${esc(n.msg)}</div><span class="sub">${esc(ago(n.time))}${n.tenant ? ' · ' + esc(n.tenant) : ''}</span></div></div>`).join('')
+      : '<div class="picker-msg">Nothing yet. Results of background work, like Exchange steps for new accounts, show up here.</div>'}</div>`;
+}
+function toggleNotes(force) {
+  const panel = $('#notes-panel');
+  const open = force ?? panel.classList.contains('hidden');
+  panel.classList.toggle('hidden', !open);
+  if (open) { notes.unread = 0; drawNotes(); }
+  drawNotes();
 }
 
 async function copy(text, label = 'Copied to clipboard') {
@@ -88,7 +135,7 @@ async function copy(text, label = 'Copied to clipboard') {
     document.execCommand('copy');
     ta.remove();
   }
-  toast(label, 'success');
+  toast(label, 'success', { log: false });
 }
 
 /** Generic modal. `actions`: [{label, value, kind: 'primary'|'danger'|''}]. Resolves with the clicked value (null on cancel). */
@@ -96,7 +143,8 @@ function openModal({ title, body, actions = [{ label: 'Close', value: null }], w
   return new Promise((resolve) => {
     const back = document.createElement('div');
     back.className = 'modal-back';
-    back.innerHTML = `<div class="card modal ${wide ? 'wide' : ''}"><h3>${esc(title)}</h3><div class="modal-body">${body}</div>
+    const tenant = app.session ? `<div class="modal-tenant" title="The tenant this applies to"><span class="tdot"></span>${esc(app.session.tenantName || app.session.tenantId)}</div>` : '';
+    back.innerHTML = `<div class="card modal ${wide ? 'wide' : ''}">${tenant}<h3>${esc(title)}</h3><div class="modal-body">${body}</div>
       <div class="row">${actions.map((a, i) => `<button class="btn ${a.kind || ''}" data-a="${i}">${esc(a.label)}</button>`).join('')}</div></div>`;
     const done = (v) => {
       back.remove();
@@ -134,6 +182,19 @@ function avatar(name, size = '', id = '') {
   const a = PALETTE[h % PALETTE.length];
   const b = PALETTE[(h >>> 4) % PALETTE.length];
   return `<div class="avatar ${size}" ${id ? `id="${id}"` : ''} style="background:linear-gradient(135deg,${a},${b})">${esc(initials(name))}</div>`;
+}
+
+/** The tenant's colours, the same pair as its avatar, so it's recognisable everywhere. */
+function tenantColours(name) {
+  let h = 0;
+  for (const c of String(name || '')) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return [PALETTE[h % PALETTE.length], PALETTE[(h >>> 4) % PALETTE.length]];
+}
+function applyTenantColour(info) {
+  const [a, b] = tenantColours(info.tenantName || info.displayName);
+  document.documentElement.style.setProperty('--tenant-a', a);
+  document.documentElement.style.setProperty('--tenant-b', b);
+  $('#tenant-pill').innerHTML = `<span class="tdot"></span>${esc(info.tenantName || info.tenantId)}`;
 }
 
 function fmtDate(s) {
@@ -454,7 +515,7 @@ function userPicker(root, opts = {}) {
 }
 
 /** Several groups at once: a search box that adds chips. Dynamic and AD-synced groups can't take members, so they're refused. */
-function multiGroupPicker(root) {
+function multiGroupPicker(root, { onChange } = {}) {
   let chosen = [];
   root.innerHTML = '<div data-search></div><div class="chosen-list" data-list></div>';
   const list = $('[data-list]', root);
@@ -467,6 +528,7 @@ function multiGroupPicker(root) {
       if (chosen.some((x) => x.id === g.id)) return toast(`${g.displayName} is already on the list`, 'info');
       chosen.push(g);
       draw();
+      onChange?.();
       $('input', $('[data-search]', root))?.focus();
     },
   });
@@ -480,7 +542,7 @@ function multiGroupPicker(root) {
   }
   list.addEventListener('click', (e) => {
     const b = e.target.closest('[data-rm]');
-    if (b) { chosen.splice(+b.dataset.rm, 1); draw(); }
+    if (b) { chosen.splice(+b.dataset.rm, 1); draw(); onChange?.(); }
   });
   return {
     get: () => [...chosen],
@@ -489,7 +551,7 @@ function multiGroupPicker(root) {
 }
 
 /** Shared mailboxes to grant: Full Access always, Send As per mailbox. The list comes from Exchange once and is filtered locally. */
-function sharedMailboxPicker(root) {
+function sharedMailboxPicker(root, { onChange } = {}) {
   let chosen = [];
   root.innerHTML = '<div data-search></div><div class="chosen-list" data-list></div>';
   const list = $('[data-list]', root);
@@ -515,6 +577,7 @@ function sharedMailboxPicker(root) {
       if (chosen.some((x) => x.address === addr)) return toast(`${m.displayName} is already on the list`, 'info');
       chosen.push({ address: addr, displayName: m.displayName, sendAs: false });
       draw();
+      onChange?.();
     },
   });
   function draw() {
@@ -526,10 +589,10 @@ function sharedMailboxPicker(root) {
   }
   list.addEventListener('click', (e) => {
     const b = e.target.closest('[data-rm]');
-    if (b) { chosen.splice(+b.dataset.rm, 1); draw(); }
+    if (b) { chosen.splice(+b.dataset.rm, 1); draw(); onChange?.(); }
   });
   list.addEventListener('change', (e) => {
-    if (e.target.matches('[data-sa]')) chosen[+e.target.dataset.sa].sendAs = e.target.checked;
+    if (e.target.matches('[data-sa]')) { chosen[+e.target.dataset.sa].sendAs = e.target.checked; onChange?.(); }
   });
   return {
     get: () => chosen.map(({ address, sendAs }) => ({ address, sendAs })),
@@ -694,6 +757,7 @@ function enterApp(info) {
   $('#login-waiting').classList.add('hidden');
   $('#app').classList.remove('hidden');
   document.title = `Tenant Toolkit · ${info.tenantName || info.userPrincipalName}`;
+  applyTenantColour(info);
   loadDomains();
   loadSkus();
   loadExchangeQueue();
@@ -730,17 +794,56 @@ async function switchTo(id) {
   toggleAccountMenu(false);
   if (id === app.session?.profileId) return;
   const p = app.profiles.find((x) => x.id === id);
-  toast(`Switching to ${p?.tenantName || 'tenant'}…`, 'info');
+  toast(`Switching to ${p?.tenantName || 'tenant'}…`, 'info', { log: false });
   try {
     await invoke('switch_profile', { profileId: id, interactiveOk: true });
+    // Start clean so nothing from the last tenant can show under the new one's name,
+    // but come back to the same page and tab. The all-tenants report isn't per tenant, so it's kept.
+    sessionStorage.setItem('tt-restore', JSON.stringify({
+      view: $('.nav-item.active')?.dataset.view || 'lookup',
+      tabs: ['#dev-tabs', '#q-tabs', '#create-mode'].map((s) => [s, $(`${s} .active`)?.dataset.t || $(`${s} .active`)?.dataset.mode]).filter(([, v]) => v),
+      msp: msp.rows,
+      from: app.session?.tenantName,
+    }));
     location.reload();
   } catch (e) {
     if (!/cancelled/i.test(String(e))) toast(String(e), 'error');
   }
 }
 
+/** After switching tenant: back to the page and tabs you were on. */
+function restoreAfterSwitch(info) {
+  const saved = JSON.parse(sessionStorage.getItem('tt-restore') || 'null');
+  sessionStorage.removeItem('tt-restore');
+  if (!saved) return;
+  if (saved.msp?.length) msp.rows = saved.msp;
+  showView(saved.view);
+  for (const [sel, v] of saved.tabs || []) $(`${sel} [data-t="${v}"], ${sel} [data-mode="${v}"]`)?.click();
+  if (saved.view === 'msp' && msp.rows.length) { drawMsp(); $('#msp-export').disabled = false; }
+  toast(`Switched to ${info.tenantName || info.tenantId}`, 'success', { log: false });
+}
+
 // ------------------------------------------------------------------ all tenants (MSP report)
-const msp = { rows: [], running: false, open: new Set() };
+const msp = { rows: [], running: false, open: new Set(), sort: { key: 'tenantName', dir: 1 } };
+/** A short reason for a check that couldn't run, to show in the cell itself. */
+function mspShort(note) {
+  if (!note) return 'n/a';
+  if (/P1 or P2/.test(note)) return 'needs P1';
+  if (/Intune/.test(note)) return 'no Intune';
+  if (/allowed/.test(note)) return 'no access';
+  return 'failed';
+}
+const mspScore = (r) => (r.secureScore?.max ? Math.round((r.secureScore.current / r.secureScore.max) * 100) : null);
+const MSP_COLS = [
+  ['unusedLicences', 'Unused seats', 'licences', { warnOnly: true }],
+  ['blocked.count', 'Blocked but licensed', 'blocked', { warnOnly: true }],
+  ['noMfa.count', 'No MFA', 'noMfa', { warnOnly: true }],
+  ['noMfa.admins.count', 'Admins no MFA', 'noMfa', {}],
+  ['globalAdmins.count', 'Global admins', 'globalAdmins', { bad: (n) => n > 4 || n < 2, warnOnly: true }],
+  ['inactive.count', 'Inactive 90d', 'inactive', { warnOnly: true }],
+  ['devices.stale', 'Stale devices', 'devices', { warnOnly: true }],
+  ['devices.noncompliant', 'Non-compliant', 'devices', {}],
+];
 async function runMsp() {
   if (msp.running) return;
   msp.running = true;
@@ -765,7 +868,7 @@ async function runMsp() {
 const mspNum = (r, path) => path.split('.').reduce((v, k) => (v == null ? v : v[k]), r);
 function mspCell(r, path, note, { bad = (n) => n > 0, warnOnly = false } = {}) {
   const n = mspNum(r, path);
-  if (n == null) return `<td class="num"><span class="sub" title="${esc(r.notes?.[note] || '')}">—</span></td>`;
+  if (n == null) return `<td class="num"><span class="na" title="${esc(r.notes?.[note] || '')}">${esc(mspShort(r.notes?.[note]))}</span></td>`;
   return `<td class="num"><span class="${bad(n) ? (warnOnly ? 'txt-warn' : 'txt-danger') : ''}">${n.toLocaleString()}</span></td>`;
 }
 function mspList(title, list, line) {
@@ -790,8 +893,18 @@ function mspDetail(r) {
     ${notes.length ? `<div class="msp-notes">${notes.map(([k, v]) => `<span class="chip warn" title="${esc(v)}">${esc(MSP_NOTE[k] || k)}: ${esc(v)}</span>`).join('')}</div>` : ''}</div>`;
 }
 const MSP_NOTE = { licences: 'Licences', blocked: 'Blocked accounts', noMfa: 'MFA', globalAdmins: 'Admins', inactive: 'Inactive accounts', devices: 'Devices' };
+function mspSorted() {
+  const { key, dir } = msp.sort;
+  const val = (r) => (key === 'tenantName' ? String(r.tenantName).toLowerCase() : key === 'score' ? mspScore(r) : mspNum(r, key));
+  return [...msp.rows].sort((a, b) => {
+    if (a.ok !== b.ok) return a.ok ? -1 : 1; // tenants that need a sign-in go last
+    const x = val(a), y = val(b);
+    if (x == null || y == null) return x == null && y == null ? 0 : x == null ? 1 : -1; // checks that couldn't run go last
+    return (x < y ? -1 : x > y ? 1 : 0) * dir || String(a.tenantName).localeCompare(String(b.tenantName));
+  });
+}
 function drawMsp() {
-  const rows = [...msp.rows].sort((a, b) => String(a.tenantName).localeCompare(String(b.tenantName)));
+  const rows = mspSorted();
   const ok = rows.filter((r) => r.ok);
   const sum = (path) => ok.reduce((t, r) => t + (mspNum(r, path) || 0), 0);
   const tile = (label, value, sub, cls = '') => `<div class="card tile ${cls}"><span class="hint">${label}</span><b>${value}</b><span class="hint">${sub}</span></div>`;
@@ -804,9 +917,12 @@ function drawMsp() {
     tile('Stale devices', sum('devices.stale'), 'not seen for 30 days', sum('devices.stale') ? 'warn' : ''),
   ].join('');
   if (!rows.length) return;
+  const th = (key, label, num = true) => {
+    const on = msp.sort.key === key;
+    return `<th class="${num ? 'num ' : ''}sortable ${on ? 'sorted' : ''}" data-msp-sort="${key}" aria-sort="${on ? (msp.sort.dir > 0 ? 'ascending' : 'descending') : 'none'}">${esc(label)}${on ? (msp.sort.dir > 0 ? ' ↑' : ' ↓') : ''}</th>`;
+  };
   $('#msp-table').innerHTML = `<div class="card results"><div class="table-wrap"><table class="msp-table"><thead><tr>
-    <th>Tenant</th><th class="num">Unused seats</th><th class="num">Blocked but licensed</th><th class="num">No MFA</th><th class="num">Admins no MFA</th>
-    <th class="num">Global admins</th><th class="num">Inactive 90d</th><th class="num">Stale devices</th><th class="num">Non-compliant</th><th class="num">Secure Score</th><th></th></tr></thead><tbody>
+    ${th('tenantName', 'Tenant', false)}${MSP_COLS.map(([k, l]) => th(k, l)).join('')}${th('score', 'Secure Score')}<th></th></tr></thead><tbody>
     ${rows.map((r) => {
       if (!r.ok) return `<tr><td><b>${esc(r.tenantName)}</b><div class="sub">${esc(r.account)}</div></td>
         <td colspan="9"><span class="sub">${esc(r.error)}</span></td>
@@ -815,20 +931,13 @@ function drawMsp() {
       const pct = sc && sc.max ? Math.round((sc.current / sc.max) * 100) : null;
       return `<tr class="clickable" data-msp-row="${esc(r.tenantId)}">
         <td><b>${esc(r.tenantName)}</b><div class="sub">${esc(r.account)}</div></td>
-        ${mspCell(r, 'unusedLicences', 'licences', { warnOnly: true })}
-        ${mspCell(r, 'blocked.count', 'blocked', { warnOnly: true })}
-        ${mspCell(r, 'noMfa.count', 'noMfa', { warnOnly: true })}
-        ${mspCell(r, 'noMfa.admins.count', 'noMfa')}
-        ${mspCell(r, 'globalAdmins.count', 'globalAdmins', { bad: (n) => n > 4 || n < 2, warnOnly: true })}
-        ${mspCell(r, 'inactive.count', 'inactive', { warnOnly: true })}
-        ${mspCell(r, 'devices.stale', 'devices', { warnOnly: true })}
-        ${mspCell(r, 'devices.noncompliant', 'devices')}
+        ${MSP_COLS.map(([k, , note, o]) => mspCell(r, k, note, o)).join('')}
         <td class="num">${pct == null ? '<span class="sub">—</span>' : `<span class="${pct < 50 ? 'txt-warn' : ''}">${pct}%</span>`}</td>
         <td class="row-actions"><button class="btn sm ghost" data-msp-open="${esc(r.profileId)}" title="Switch to this tenant">Open</button></td></tr>
         ${msp.open.has(r.tenantId) ? `<tr class="detail-row"><td colspan="11">${mspDetail(r)}</td></tr>` : ''}`;
     }).join('')}
   </tbody></table></div></div>
-  <p class="hint" style="margin-top:10px">Click a tenant for names. A dash means the check couldn't run there; hover it for why. Global admins are flagged when there are fewer than 2 or more than 4.</p>`;
+  <p class="hint" style="margin-top:10px">Click a tenant for names, or a column heading to sort. "needs P1" and "no Intune" mean that check needs a licence the tenant doesn't have. Global admins are flagged when there are fewer than 2 or more than 4.</p>`;
 }
 function exportMsp() {
   const header = ['Tenant', 'Tenant ID', 'Account', 'Unused paid seats', 'Unused seats by licence', 'Blocked but licensed', 'Without MFA', 'Admins without MFA',
@@ -854,6 +963,7 @@ function showView(v) {
   if (v === 'devices' && !devState.loaded) runDeviceSearch('');
   if (v === 'overview' && !ov.loaded) loadOverview();
   if (v === 'msp' && !msp.rows.length && !msp.running) runMsp();
+  else if (v === 'msp' && msp.rows.length && !$('#msp-table').innerHTML) { drawMsp(); $('#msp-export').disabled = false; }
   if (v === 'create') drawExchangeQueue();
   if (v === 'recycle' && !rb.loaded) loadRecycle();
   if (v === 'shared' && !sm.loaded) loadShared();
@@ -965,6 +1075,14 @@ function renderUserDetail(d) {
       <span class="spacer"></span>
       <button class="btn sm danger-soft" data-act="offboard">${icon('userMinus', 'sm')}Offboard</button>
     </div>
+    <div class="detail-shortcuts">
+      <button class="btn sm ghost" data-mfa="tap">${icon('zap', 'sm')}Temporary Access Pass</button>
+      <button class="btn sm ghost" data-gadd>${icon('plus', 'sm')}Add to group</button>
+      ${u.mail ? `<button class="btn sm ghost" data-mbx="permissions">${icon('inbox', 'sm')}Mailbox</button>` : ''}
+      <button class="btn sm ghost" data-hub="like" title="Start a new account with this person's job details, manager, licences and groups">${icon('userPlus', 'sm')}New account like this</button>
+      <button class="btn sm ghost" data-hub="audit" title="What this app has changed for them">${icon('list', 'sm')}Activity log</button>
+      <button class="btn sm ghost" data-hub="entra" title="Changes to this account in Entra, by anyone">${icon('file', 'sm')}Entra audit log</button>
+    </div>
   </div>
   <div class="detail-body">
     <div class="section"><h4>Profile</h4>${kvGrid([
@@ -1018,15 +1136,11 @@ async function userAction(act) {
   const name = esc(u.displayName);
   try {
     if (act === 'block' || act === 'unblock') {
+      // Instant, with Undo: blocking someone is usually urgent and easy to reverse.
       const block = act === 'block';
-      if (!(await confirmModal({
-        title: block ? 'Block sign-in?' : 'Unblock sign-in?',
-        body: block ? `<b>${name}</b> won't be able to sign in. Existing sessions continue until they expire, so also revoke sessions to sign them out now.` : `<b>${name}</b> will be able to sign in again.`,
-        confirm: block ? 'Block sign-in' : 'Unblock', danger: block,
-      }))) return;
-      await invoke('set_account_enabled', { id: u.id, enabled: !block });
-      toast(block ? `Blocked sign-in for ${u.displayName}` : `Unblocked ${u.displayName}`, 'success');
-      selectUser(u.id, { keepScroll: true });
+      const set = async (enabled) => { await invoke('set_account_enabled', { id: u.id, enabled }); if (lookup.activeId === u.id) selectUser(u.id, { keepScroll: true }); };
+      await set(!block);
+      toast(block ? `Blocked sign-in for ${u.displayName}. Existing sessions carry on until they expire: revoke sessions to sign them out now.` : `Unblocked ${u.displayName}`, 'success', { undo: () => set(block) });
     } else if (act === 'revoke') {
       if (!(await confirmModal({ title: 'Revoke all sessions?', body: `Signs <b>${name}</b> out of every app and device. They'll need to sign in again.`, confirm: 'Revoke sessions', danger: true }))) return;
       await invoke('revoke_sessions', { id: u.id });
@@ -1046,6 +1160,26 @@ async function userAction(act) {
     }
   } catch (e) {
     toast(String(e), 'error');
+  }
+}
+
+/** Shortcuts from a user's page to other pages, already filled in for them. */
+function userShortcut(kind, u) {
+  const who = { id: u.id, displayName: u.displayName, userPrincipalName: u.userPrincipalName, accountEnabled: u.accountEnabled };
+  if (kind === 'like') {
+    showView('create');
+    $('#create-mode [data-mode=single]')?.click();
+    copyPick.set(who);
+    toast(`Filled in from ${u.displayName}: add the new person's name`, 'info', { log: false });
+    fval('givenName').focus();
+  } else if (kind === 'audit') {
+    showView('audit');
+    $('#audit-filter').value = u.userPrincipalName;
+    drawAudit();
+  } else if (kind === 'entra') {
+    showView('entraaudit');
+    ea.targetPick.set({ ...who, _k: 'user' });
+    runEntraAudit();
   }
 }
 
@@ -1115,10 +1249,13 @@ function groupRows(groups, memberId) {
     </div>`).join('')}</div>`;
 }
 
+/** Removes straight away; the message offers Undo, which adds them back. */
 async function removeFromGroup(groupId, groupName, memberId, memberName, refresh) {
-  if (!(await confirmModal({ title: 'Remove from group?', body: `Removes <b>${esc(memberName)}</b> from <b>${esc(groupName)}</b>. They lose any access, apps or policies that come from it.`, confirm: 'Remove', danger: true }))) return;
   try {
-    toast(await invoke('group_remove_member', { groupId, memberId }), 'success');
+    await invoke('group_remove_member', { groupId, memberId });
+    toast(`Removed ${memberName} from ${groupName}`, 'success', {
+      undo: async () => { await invoke('group_add_member', { groupId, memberId }); refresh?.(); },
+    });
     refresh?.();
   } catch (e) {
     toast(String(e), 'error');
@@ -1206,9 +1343,15 @@ async function groupModal(groupId, onChange) {
             await redraw();
           } else if (act === 'removeMember' || act === 'removeOwner') {
             const owner = act === 'removeOwner';
-            if (!(await confirmModal({ title: owner ? 'Remove owner?' : 'Remove member?', body: `Removes <b>${esc(b.dataset.mn)}</b> as ${owner ? 'an owner' : 'a member'} of <b>${esc(data.group.displayName)}</b>.`, confirm: 'Remove', danger: true }))) return;
-            if (owner) { await invoke('group_remove_owner', { groupId, userId: b.dataset.mid }); toast('Owner removed', 'success'); }
-            else toast(await invoke('group_remove_member', { groupId, memberId: b.dataset.mid }), 'success');
+            const mid = b.dataset.mid, mn = b.dataset.mn;
+            await invoke(owner ? 'group_remove_owner' : 'group_remove_member', owner ? { groupId, userId: mid } : { groupId, memberId: mid });
+            toast(`Removed ${mn} as ${owner ? 'an owner' : 'a member'} of ${data.group.displayName}`, 'success', {
+              undo: async () => {
+                await invoke(owner ? 'group_add_owner' : 'group_add_member', owner ? { groupId, userId: mid } : { groupId, memberId: mid });
+                changed = true;
+                if (m.isConnected) await redraw(); else onChange?.();
+              },
+            });
             await redraw();
           }
         } catch (err) {
@@ -1480,6 +1623,7 @@ async function onCopyFrom(u) {
       <div class="hint">${filled.length ? `Filled in ${esc(filled.join(', '))}.` : 'Nothing to fill in.'}${viaGroup ? ` ${viaGroup} licence${viaGroup > 1 ? 's come' : ' comes'} from groups and will follow the group memberships.` : ''}</div>
       ${copyGroupsHtml('Groups to copy')}
     </div>`;
+    updateSingleSummary();
   } catch (e) {
     el.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   }
@@ -1510,6 +1654,7 @@ async function onCopyRole(role) {
         ${filled.length ? `Filled in ${esc(filled.join(', '))}.` : 'They have no details in common to fill in.'} Anything held by at least half of them is ticked.</div>
       ${copyGroupsHtml('Groups people in this role are in')}
     </div>`;
+    updateSingleSummary();
   } catch (e) {
     el.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   }
@@ -3087,7 +3232,11 @@ const localInput = (d) => {
   const p = (n) => String(n).padStart(2, '0');
   return `${x.getFullYear()}-${p(x.getMonth() + 1)}-${p(x.getDate())}T${p(x.getHours())}:${p(x.getMinutes())}`;
 };
-const exoWait = (text = 'Connecting to Exchange Online…') => `<div class="picker-msg" style="padding:24px 4px"><span class="spinner sm"></span>${esc(text)}</div>`;
+/** Placeholder rows while Exchange Online answers, which usually takes 5 to 10 seconds. */
+const exoWait = (text = 'Connecting to Exchange Online…', rows = 4) => `<div class="exo-wait">
+  <div class="picker-msg"><span class="spinner sm"></span>${esc(text)}</div>
+  <div class="hint">Exchange Online usually answers in 5 to 10 seconds. The first time in a session, a browser window may open so you can sign in to it.</div>
+  ${Array.from({ length: rows }, (_, i) => `<div class="skel" style="width:${92 - i * 9}%"></div>`).join('')}</div>`;
 const CAL_LEVELS = [
   ['AvailabilityOnly', 'Free/busy only'], ['LimitedDetails', 'Free/busy, subject and location'], ['Reviewer', 'Can view all details'],
   ['Author', 'Can view and create; edit own'], ['Editor', 'Can view, create and edit everything'], ['Owner', 'Full control'], ['None', 'No access'],
@@ -3368,8 +3517,11 @@ async function mailboxModal(identity, title, tab = 'storage') {
         return refresh('perms');
       }
       if (t.dataset.prm) {
-        if (!(await confirmModal({ title: 'Remove permission?', body: `Removes <b>${esc(t.dataset.user)}</b>'s ${t.dataset.prm === 'fullAccess' ? 'Full Access' : t.dataset.prm === 'sendAs' ? 'Send As' : 'Send on Behalf'} permission on <b>${esc(title)}</b>.`, confirm: 'Remove', danger: true }))) return;
-        toast(await invoke('set_mailbox_permission', { identity, kind: t.dataset.prm, user: t.dataset.user, add: false, autoMapping: null }), 'success');
+        const kind = t.dataset.prm, user = t.dataset.user;
+        await invoke('set_mailbox_permission', { identity, kind, user, add: false, autoMapping: null });
+        toast(`Removed ${user}'s ${kind === 'fullAccess' ? 'Full Access' : kind === 'sendAs' ? 'Send As' : 'Send on Behalf'} on ${title}`, 'success', {
+          undo: async () => { await invoke('set_mailbox_permission', { identity, kind, user, add: true, autoMapping: kind === 'fullAccess' ? true : null }); refresh('perms'); },
+        });
         return refresh('perms');
       }
       if (t.dataset.calRm) {
@@ -3821,9 +3973,11 @@ async function dlModal(identity) {
       }
       if (t.dataset.dlrm) {
         const kind = t.dataset.dlrm;
-        if (!(await confirmModal({ title: kind === 'owner' ? 'Remove owner?' : 'Remove member?', body: `Removes <b>${esc(t.dataset.label)}</b> ${kind === 'owner' ? 'as an owner of' : 'from'} <b>${esc(x.displayName)}</b>.`, confirm: 'Remove', danger: true }))) return;
         t.disabled = true;
-        toast(await invoke(kind === 'owner' ? 'distribution_list_owner' : 'distribution_list_member', kind === 'owner' ? { identity, owner: t.dataset.who, add: false } : { identity, member: t.dataset.who, add: false }), 'success');
+        const who = t.dataset.who, label = t.dataset.label;
+        const change = (add) => invoke(kind === 'owner' ? 'distribution_list_owner' : 'distribution_list_member', kind === 'owner' ? { identity, owner: who, add } : { identity, member: who, add });
+        await change(false);
+        toast(`Removed ${label} ${kind === 'owner' ? 'as an owner of' : 'from'} ${x.displayName}`, 'success', { undo: async () => { await change(true); load(); } });
         return load();
       }
       if (t.hasAttribute('data-dldelete')) {
@@ -4186,7 +4340,7 @@ function entraAuditDetail(r) {
 }
 function initEntraAudit() {
   $('#ea-activities').innerHTML = EA_ACTIVITIES.map((a) => `<option value="${esc(a)}"></option>`).join('');
-  picker($('#ea-target'), {
+  ea.targetPick = picker($('#ea-target'), {
     placeholder: 'Search users or groups…',
     search: async (q) => {
       const [u, g] = await Promise.all([invoke('search_users', { query: q }).catch(() => []), invoke('search_groups', { query: q }).catch(() => [])]);
@@ -4474,6 +4628,26 @@ function collectSingle() {
     manager: el.manager.value.trim(),
   };
 }
+/** One line in the sticky bar: what pressing Create will do. */
+function updateSingleSummary() {
+  const el = $('#single-summary');
+  if (!el || !singleGroups || !singleSkus) return;
+  const u = collectSingle();
+  if (!u.userPrincipalName) { el.innerHTML = 'Fill in a name to see what will be created. A strong password is generated if you leave it blank.'; return; }
+  const lic = singleSkus.get().map((id) => app.skus.find((k) => k.skuId === id)).filter(Boolean).map((k) => skuName(k.skuPartNumber));
+  const g = groupOptions([...singleGroups.get(), ...copiedGroups()]);
+  const ng = g.extraGroupIds.length + g.distributionListIds.length;
+  const nm = singleShared.get().length;
+  const bits = [
+    lic.length ? esc(lic.length > 2 ? `${lic.length} licences` : lic.join(', ')) : '<span class="warn-text">no licence</span>',
+    ng && `${ng} group${ng > 1 ? 's' : ''}`,
+    nm && `${nm} shared mailbox${nm > 1 ? 'es' : ''}`,
+    u.manager && `manager ${esc(u.manager)}`,
+    !u.accountEnabled && '<span class="warn-text">sign-in blocked</span>',
+  ].filter(Boolean);
+  el.innerHTML = `Creates <b>${esc(u.userPrincipalName)}</b> · ${bits.join(' · ')}`;
+}
+
 function resetSingle() {
   const domain = fval('domain').value;
   form().reset();
@@ -4489,6 +4663,7 @@ function resetSingle() {
   singleShared.clear();
   singleSkus.clear();
   $('#single-result').innerHTML = '';
+  updateSingleSummary();
   fval('givenName').focus();
 }
 async function runSingle(dry) {
@@ -4496,6 +4671,7 @@ async function runSingle(dry) {
   if (!u.userPrincipalName) return toast('Enter a username', 'error');
   const groups = groupOptions([...singleGroups.get(), ...copiedGroups()]);
   const sharedMailboxes = singleShared.get();
+  if (!dry) await exchangeHeadsUp(groups.distributionListIds.length || sharedMailboxes.length);
   setBusy(true);
   const out = $('#single-result');
   out.innerHTML = '';
@@ -4604,6 +4780,12 @@ async function dismissExchange(ids, ask) {
   try { await invoke('dismiss_exchange_jobs', { ids }); } catch (e) { toast(String(e), 'error'); }
 }
 
+/** Before Exchange steps, say that a browser sign-in is coming, if it is, rather than surprising people with it. */
+async function exchangeHeadsUp(needed) {
+  if (!needed || (await invoke('exchange_signed_in').catch(() => true))) return;
+  toast('A browser window will open once so you can sign in to Exchange Online. It adds the new account to distribution lists and shared mailboxes.', 'info', { log: false });
+}
+
 // ------------------------------------------------------------------ create: bulk
 let bulkGroups, bulkShared, bulkSkus;
 let bulkRows = [];
@@ -4692,6 +4874,9 @@ async function runBulk(dry) {
   const sharedMailboxes = bulkShared.get();
   const rows = bulkPrepared();
   const lic = bulkSkus.get();
+  const needsExchange = groups.distributionListIds.length || sharedMailboxes.length || rows.some((r) => r.sharedMailboxes || r.sendAs || r.groups);
+  const exoNote = !dry && needsExchange && !(await invoke('exchange_signed_in').catch(() => true))
+    ? ' A browser window will open once so you can sign in to Exchange Online, which adds people to distribution lists and shared mailboxes.' : '';
   const also = [
     picked.length && `add them to ${picked.length === 1 ? `<b>${esc(picked[0].displayName)}</b>` : `<b>${picked.length}</b> groups`}`,
     sharedMailboxes.length && `give them access to <b>${sharedMailboxes.length}</b> shared mailbox${sharedMailboxes.length > 1 ? 'es' : ''}`,
@@ -4699,11 +4884,12 @@ async function runBulk(dry) {
   ].filter(Boolean);
   if (!dry && !(await confirmModal({
     title: 'Create accounts?',
-    body: `Create <b>${rows.length}</b> account${rows.length > 1 ? 's' : ''}${also.length ? `, ${also.join(', ')}` : ''}. Rows that fail validation are skipped.${groups.distributionListIds.length || sharedMailboxes.length ? ' Distribution list and shared mailbox changes finish in the background once Exchange sees the new accounts.' : ''}`,
+    body: `Create <b>${rows.length}</b> account${rows.length > 1 ? 's' : ''}${also.length ? `, ${also.join(', ')}` : ''}. Rows that fail validation are skipped.${groups.distributionListIds.length || sharedMailboxes.length ? ' Distribution list and shared mailbox changes finish in the background once Exchange sees the new accounts.' : ''}${exoNote}`,
     confirm: 'Create accounts',
   }))) return;
   setBusy(true);
   $('#bulk-results').innerHTML = '';
+  $('#bulk-fix').innerHTML = '';
   startProgress('#bulk-progress', 'Validating');
   try {
     const res = await invoke('create_users', { rows, options: { groupId: null, licenseSkuIds: lic, dryRun: dry, ...groups, sharedMailboxes } });
@@ -4718,6 +4904,7 @@ async function runBulk(dry) {
       ],
     });
     summarise(res, 'created');
+    renderBulkFixes(res, rows, dry);
     if (!dry && res.some((r) => r.status === 'success')) {
       toast('Export the results to keep the generated passwords', 'info');
       loadSkus();
@@ -4728,6 +4915,36 @@ async function runBulk(dry) {
     endProgress();
     setBusy(false);
   }
+}
+
+/** Rows that failed, as editable cells: fix them here and validate again instead of editing the CSV. */
+const FIX_FIELDS = [['displayName', 'Name'], ['userPrincipalName', 'Username'], ['usageLocation', 'Usage location'], ['manager', 'Manager'],
+  ['password', 'Password'], ['groups', 'Groups (;)'], ['sharedMailboxes', 'Shared mailboxes (;)'], ['sendAs', 'Send As (;)']];
+function renderBulkFixes(res, sent, dry) {
+  const el = $('#bulk-fix');
+  const bad = res.map((r, i) => ({ r, i })).filter(({ r }) => r.status === 'failed');
+  if (!bad.length) { el.innerHTML = ''; return; }
+  const optional = ['password', 'groups', 'sharedMailboxes', 'sendAs'];
+  const fields = FIX_FIELDS.filter(([k]) => !optional.includes(k) || bad.some(({ i }) => sent[i][k]));
+  el.innerHTML = `<div class="card results bulk-fix">
+    <div class="results-head"><h3>${icon('edit', 'sm')}Fix ${bad.length} row${bad.length > 1 ? 's' : ''}</h3>
+      <span class="hint">${dry ? 'Edit the cells, then validate again.' : "These weren't created. Edit them, then validate; only these rows are kept."}</span>
+      <span class="spacer"></span><button class="btn primary sm" id="bulk-fix-run">${icon('check', 'sm')}Validate again</button></div>
+    <div class="table-wrap"><table><thead><tr>${fields.map(([, l]) => `<th>${esc(l)}</th>`).join('')}</tr></thead><tbody>
+    ${bad.map(({ r, i }) => `<tr>${fields.map(([k]) => `<td><input type="text" spellcheck="false" data-fix="${i}" data-k="${k}" value="${esc(sent[i][k] ?? '')}" /></td>`).join('')}</tr>
+      <tr class="fix-msg"><td colspan="${fields.length}">${icon('alert', 'sm')}${esc(r.message)}</td></tr>`).join('')}
+    </tbody></table></div></div>`;
+  $('#bulk-fix-run').addEventListener('click', () => {
+    $$('[data-fix]', el).forEach((inp) => { bulkRows[+inp.dataset.fix][inp.dataset.k] = inp.value.trim(); });
+    if (!dry) {
+      // The rest were created: keep only the rows that failed.
+      bulkRows = bad.map(({ i }) => bulkRows[i]);
+      toast(`Kept the ${bulkRows.length} row${bulkRows.length > 1 ? 's' : ''} that weren't created. Press Create accounts once they pass.`, 'info', { log: false });
+    }
+    renderBulkPreview();
+    runBulk(true);
+  });
+  setTimeout(() => $('[data-fix]', el)?.focus(), 50);
 }
 
 // ------------------------------------------------------------------ licences (bulk)
@@ -5186,9 +5403,8 @@ async function siAction(act, id) {
     const u = await invoke('get_user_details', { id }).then((d) => d.user);
     const name = esc(u.displayName);
     if (act === 'unblock') {
-      if (!(await confirmModal({ title: 'Unblock sign-in?', body: `<b>${name}</b> will be able to sign in again.`, confirm: 'Unblock' }))) return;
       await invoke('set_account_enabled', { id, enabled: true });
-      toast(`Unblocked ${u.displayName}`, 'success');
+      toast(`Unblocked ${u.displayName}`, 'success', { undo: () => invoke('set_account_enabled', { id, enabled: false }) });
     } else if (act === 'reset') {
       await resetPasswordModal(u);
     } else if (act === 'revoke') {
@@ -5378,6 +5594,13 @@ async function init() {
     location.reload();
   });
   $('#account-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleAccountMenu(); });
+  $('#notes-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleNotes(); });
+  $('#notes-panel').addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (e.target.closest('[data-notes-clear]')) { notes.items = []; localStorage.removeItem('tt-notes'); drawNotes(); }
+  });
+  document.addEventListener('click', () => { if (!$('#notes-panel').classList.contains('hidden')) toggleNotes(false); });
+  drawNotes();
   $('#account-menu').addEventListener('click', (e) => {
     e.stopPropagation();
     const sw = e.target.closest('[data-switch]');
@@ -5423,6 +5646,8 @@ async function init() {
     const refresh = () => selectUser(u.id, { keepScroll: true });
     const mb = e.target.closest('[data-mbx]');
     if (mb) return mailboxModal(u.userPrincipalName, u.displayName, mb.dataset.mbx);
+    const hub = e.target.closest('[data-hub]');
+    if (hub) return userShortcut(hub.dataset.hub, u);
     const tr = e.target.closest('[data-trace]');
     if (tr) return openTrace({ recipient: tr.dataset.trace });
     const rm = e.target.closest('[data-gremove]');
@@ -5492,8 +5717,9 @@ async function init() {
   $('#copy-summary').addEventListener('change', (e) => {
     if (e.target.matches('[data-cg]')) copyGroups[+e.target.dataset.cg].include = e.target.checked;
   });
-  singleGroups = multiGroupPicker($('#single-groups'));
-  singleShared = sharedMailboxPicker($('#single-shared'));
+  singleGroups = multiGroupPicker($('#single-groups'), { onChange: updateSingleSummary });
+  singleShared = sharedMailboxPicker($('#single-shared'), { onChange: updateSingleSummary });
+  for (const ev of ['input', 'change']) $('#view-create').addEventListener(ev, () => setTimeout(updateSingleSummary));
   singleSkus = skuList($('#single-skus'), { compact: true });
   app.skuLists.push(singleSkus);
   fval('givenName').addEventListener('input', autoFill);
@@ -5538,6 +5764,13 @@ async function init() {
   $('#msp-table').addEventListener('click', (e) => {
     const o = e.target.closest('[data-msp-open]');
     if (o) { e.stopPropagation(); return switchTo(o.dataset.mspOpen); }
+    const s = e.target.closest('[data-msp-sort]');
+    if (s) {
+      const key = s.dataset.mspSort;
+      // Numbers start worst-first; names start A to Z.
+      msp.sort = msp.sort.key === key ? { key, dir: -msp.sort.dir } : { key, dir: key === 'tenantName' ? 1 : key === 'score' ? 1 : -1 };
+      return drawMsp();
+    }
     const row = e.target.closest('[data-msp-row]');
     if (!row) return;
     const id = row.dataset.mspRow;
@@ -5612,7 +5845,10 @@ async function init() {
 
   // ---- start: resume an open session (after a reload), else restore the saved sign-in
   const cur = await invoke('current_session').catch(() => null);
-  if (cur) return enterApp(cur);
+  if (cur) {
+    enterApp(cur);
+    return restoreAfterSwitch(cur);
+  }
   await showLogin();
   const last = app.profiles.find((p) => p.id === app.settings.lastProfile && p.remember);
   if (last) {

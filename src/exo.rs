@@ -90,6 +90,20 @@ pub async fn ensure_signed_in(app: &AppHandle, state: &AppState) -> Result<(), S
     token(app, state).await.map(|_| ())
 }
 
+/// Whether Exchange Online can be used without a browser sign-in: there's a token
+/// from this run, or a remembered one.
+#[tauri::command]
+pub async fn exchange_signed_in(state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let (has, remembered) = {
+        let g = state.session.lock().await;
+        match g.as_ref() {
+            Some(s) => (s.exo.is_some(), s.remember.then(|| s.info.profile_id.clone())),
+            None => return Ok(false),
+        }
+    };
+    Ok(has || remembered.is_some_and(|id| vault::load(&vault::exo_key(&id)).is_some()))
+}
+
 fn exo_error(body: &Value, status: u16) -> String {
     let detail = body["error"]["details"][0]["message"].as_str().unwrap_or("");
     let msg = body["error"]["message"].as_str().unwrap_or("");
