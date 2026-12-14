@@ -2,11 +2,13 @@ use crate::audit;
 use crate::auth;
 use crate::graph::{self, seg, BatchItem};
 use crate::state::{load_settings, save_settings, AppState, SessionInfo, Settings};
+use crate::exqueue::{list_names, steps_for};
+use crate::onboarding::SharedAccess;
 use rand::seq::SliceRandom;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, Manager, State};
 
@@ -748,6 +750,50 @@ pub struct NewUser {
     pub city: String,
     pub country: String,
     pub manager: String,
+    /// Bulk CSV: this person's own groups and distribution lists (names, emails or IDs, `;`-separated).
+    pub groups: String,
+    /// Bulk CSV: shared mailboxes to get Full Access to (`;`-separated).
+    pub shared_mailboxes: String,
+    /// Bulk CSV: shared mailboxes to get Full Access and Send As on (`;`-separated).
+    pub send_as: String,
+}
+
+/// Splits a `;`-separated CSV cell (new lines work too), trimming blanks.
+pub(crate) fn split_list(v: &str) -> Vec<String> {
+    v.split([';', '\n']).map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect()
+}
+
+/// Resolves group IDs, email addresses or exact display names to annotated groups.
+pub(crate) async fn resolve_groups(app: &AppHandle, state: &AppState, op: &str, inputs: &[String]) -> Vec<Res<Value>> {
+    let sel = "$select=id,displayName,mail,description,groupTypes,securityEnabled,mailEnabled,onPremisesSyncEnabled";
+    let total = inputs.len();
+    let items: Vec<BatchItem> = inputs
+        .iter()
+        .map(|x| {
+            if is_guid(x) {
+                BatchItem::get(format!("/groups/{}?{sel}", seg(x)))
+            } else {
+                let prop = if x.contains('@') { "mail" } else { "displayName" };
+                BatchItem::get(format!("/groups?$filter={}&{sel}", filter_eq(prop, x)))
+            }
+        })
+        .collect();
+    graph::batch(state, items, |d| emit_progress(app, op, d, total, "Finding groups"))
+        .await
+        .into_iter()
+        .zip(inputs)
+        .map(|(r, x)| {
+            if !r.ok() {
+                return Err(if r.status == 404 { "Group not found".into() } else { r.error() });
+            }
+            match r.body.get("value").and_then(Value::as_array) {
+                None => Ok(annotate_group(&r.body)),
+                Some(a) if a.len() == 1 => Ok(annotate_group(&a[0])),
+                Some(a) if a.len() > 1 => Err(format!("{} groups are called '{x}': use its email address or ID", a.len())),
+                Some(_) => Err("Group not found".into()),
+            }
+        })
+        .collect()
 }
 
 #[derive(Deserialize, Default)]
@@ -760,7 +806,7 @@ pub struct CreateOptions {
     pub distribution_list_ids: Vec<String>,
     pub license_sku_ids: Vec<String>,
     /// Shared mailboxes to give every new account Full Access (and optionally Send As) to.
-    pub shared_mailboxes: Vec<crate::onboarding::SharedAccess>,
+    pub shared_mailboxes: Vec<SharedAccess>,
     pub dry_run: bool,
 }
 
@@ -880,16 +926,67 @@ pub async fn create_users(
     if let Some(bad) = options.shared_mailboxes.iter().find(|m| !looks_like_email(&m.address)) {
         return Err(format!("'{}' isn't a valid shared mailbox address", bad.address));
     }
-    let exchange_steps = !options.distribution_list_ids.is_empty() || !options.shared_mailboxes.is_empty();
+
+    // Each row's own groups and shared mailboxes (bulk CSV columns).
+    let live = |results: &[RowResult]| -> Vec<usize> { (0..rows.len()).filter(|&i| results[i].status.is_empty()).collect() };
+    let mut row_groups: Vec<Vec<Value>> = vec![Vec::new(); rows.len()];
+    let mut row_shared: Vec<Vec<SharedAccess>> = vec![Vec::new(); rows.len()];
+    let tokens = dedupe(live(&results).iter().flat_map(|&i| split_list(&rows[i].groups)).collect());
+    let found: HashMap<String, Res<Value>> = if tokens.is_empty() {
+        HashMap::new()
+    } else {
+        tokens.iter().map(|x| x.to_lowercase()).zip(resolve_groups(&app, &state, op, &tokens).await).collect()
+    };
+    for i in live(&results) {
+        let mut errors = Vec::new();
+        for x in split_list(&rows[i].groups) {
+            match found.get(&x.to_lowercase()) {
+                Some(Ok(g)) if g["dynamic"] == true || g["synced"] == true => errors.push(format!("Group '{x}': {}", s(g, "reason"))),
+                Some(Ok(g)) => {
+                    if !row_groups[i].iter().any(|h| h["id"] == g["id"]) {
+                        row_groups[i].push(g.clone());
+                    }
+                }
+                Some(Err(e)) => errors.push(format!("Group '{x}': {e}")),
+                None => errors.push(format!("Group '{x}': not found")),
+            }
+        }
+        for (cell, send_as) in [(&rows[i].shared_mailboxes, false), (&rows[i].send_as, true)] {
+            for a in split_list(cell) {
+                let address = a.to_lowercase();
+                if !looks_like_email(&address) {
+                    errors.push(format!("'{a}' isn't a valid shared mailbox address"));
+                } else {
+                    row_shared[i].push(SharedAccess { address, send_as });
+                }
+            }
+        }
+        if !errors.is_empty() {
+            results[i].set("failed", errors.join("; "));
+        }
+    }
+    let common_exchange = !options.distribution_list_ids.is_empty() || !options.shared_mailboxes.is_empty();
+    let exchange_steps = |i: usize| common_exchange || !row_shared[i].is_empty() || row_groups[i].iter().any(|g| g["manageable"] != true);
 
     let to_create: Vec<usize> = (0..rows.len()).filter(|&i| results[i].status.is_empty()).collect();
     if options.dry_run {
-        let note = if exchange_steps && options.license_sku_ids.is_empty() {
-            "Valid: will be created. Distribution lists and shared mailboxes need Exchange to see the account; make sure it gets an Exchange Online licence (directly or through a group)."
-        } else {
-            "Valid: will be created"
-        };
         for &i in &to_create {
+            let mut extras = Vec::new();
+            if !row_groups[i].is_empty() {
+                let names: Vec<String> = row_groups[i].iter().map(|g| s(g, "displayName")).collect();
+                extras.push(format!("groups: {}", names.join(", ")));
+            }
+            if !row_shared[i].is_empty() {
+                let names: Vec<String> = row_shared[i].iter().map(|m| if m.send_as { format!("{} (Send As)", m.address) } else { m.address.clone() }).collect();
+                extras.push(format!("shared mailboxes: {}", names.join(", ")));
+            }
+            let mut note = "Valid: will be created".to_string();
+            if !extras.is_empty() {
+                note.push_str(&format!(" · {}", extras.join(" · ")));
+            }
+            if exchange_steps(i) && options.license_sku_ids.is_empty() {
+                note.push_str(". Distribution lists and shared mailboxes need Exchange to see the account; make sure it gets an Exchange Online licence (directly or through a group).");
+            }
             results[i].set("ready", note);
         }
         return Ok(results);
@@ -974,59 +1071,81 @@ pub async fn create_users(
         }
     }
 
-    if let Some(gid) = options.group_id.as_deref().filter(|g| !g.is_empty()) {
-        if !created.is_empty() {
-            let ids: Vec<String> = created.iter().map(|&i| results[i].object_id.clone()).collect();
-            let outcome = add_members(&app, &state, op, gid, &ids).await;
-            for (k, (ok, msg)) in outcome.into_iter().enumerate() {
-                let row = &mut results[created[k]];
-                if ok {
-                    row.message.push_str(" · added to group");
-                } else {
-                    row.message.push_str(&format!(" · group add failed: {msg}"));
-                }
+    // Groups Graph can change: the ones picked for everyone plus each row's own.
+    let common: Vec<String> = dedupe(options.group_id.iter().chain(&options.extra_group_ids).cloned().collect())
+        .into_iter()
+        .filter(|g| !g.is_empty())
+        .collect();
+    let mut wants: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for &i in &created {
+        let own = row_groups[i].iter().filter(|g| g["manageable"] == true).map(|g| s(g, "id"));
+        for gid in dedupe(common.iter().cloned().chain(own).collect()) {
+            wants.entry(gid).or_default().push(i);
+        }
+    }
+    let mut added: HashMap<usize, usize> = HashMap::new();
+    let mut group_errors: HashMap<usize, Vec<String>> = HashMap::new();
+    for (gid, idx) in &wants {
+        let ids: Vec<String> = idx.iter().map(|&i| results[i].object_id.clone()).collect();
+        for (k, (ok, msg)) in add_members(&app, &state, op, gid, &ids).await.into_iter().enumerate() {
+            if ok {
+                *added.entry(idx[k]).or_default() += 1;
+            } else {
+                group_errors.entry(idx[k]).or_default().push(msg);
             }
         }
     }
-
-    // Extra groups (picked, or copied from another user or a role) that Graph can change.
-    let extra: Vec<String> = dedupe(options.extra_group_ids.clone())
-        .into_iter()
-        .filter(|g| !g.is_empty() && Some(g.as_str()) != options.group_id.as_deref())
-        .collect();
-    if !created.is_empty() && !extra.is_empty() {
-        let mut added = vec![0usize; created.len()];
-        let mut failed: Vec<Vec<String>> = vec![Vec::new(); created.len()];
-        let ids: Vec<String> = created.iter().map(|&i| results[i].object_id.clone()).collect();
-        for gid in &extra {
-            for (k, (ok, msg)) in add_members(&app, &state, op, gid, &ids).await.into_iter().enumerate() {
-                if ok { added[k] += 1 } else { failed[k].push(msg) }
-            }
+    for &i in &created {
+        let n = added.get(&i).copied().unwrap_or(0);
+        let failed = group_errors.remove(&i).unwrap_or_default();
+        if n == 0 && failed.is_empty() {
+            continue;
         }
-        for (k, &i) in created.iter().enumerate() {
-            let row = &mut results[i];
-            row.message.push_str(&format!(" · added to {} group{}", added[k], if added[k] == 1 { "" } else { "s" }));
-            if !failed[k].is_empty() {
-                row.message.push_str(&format!(" ({} failed: {})", failed[k].len(), failed[k].join("; ")));
-            }
+        let row = &mut results[i];
+        row.message.push_str(&format!(" · added to {n} group{}", if n == 1 { "" } else { "s" }));
+        if !failed.is_empty() {
+            row.message.push_str(&format!(" ({} failed: {})", failed.len(), failed.join("; ")));
         }
     }
 
     // Distribution lists and shared mailboxes go through Exchange, which takes a few
-    // minutes to see a new account, so they finish in the background.
-    if !created.is_empty() && exchange_steps {
-        let dl_ids = dedupe(options.distribution_list_ids.clone());
-        let dls = crate::onboarding::list_names(&state, &dl_ids).await;
-        let n = dls.len() + options.shared_mailboxes.len();
+    // minutes to see a new account. They're queued and finish in the background,
+    // even if the app is closed and opened again.
+    if created.iter().any(|&i| exchange_steps(i)) {
+        let common_dls = list_names(&state, &dedupe(options.distribution_list_ids.clone())).await;
+        let mut work = Vec::new();
+        let mut queued_rows = Vec::new();
         for &i in &created {
-            results[i].message.push_str(&format!(
-                " · {n} distribution list / shared mailbox change{} will finish in the background once Exchange sees the account (usually a few minutes)",
-                if n == 1 { "" } else { "s" }
-            ));
+            let mut dls = common_dls.clone();
+            for g in row_groups[i].iter().filter(|g| g["manageable"] != true) {
+                if !dls.iter().any(|(id, _)| *id == s(g, "id")) {
+                    dls.push((s(g, "id"), s(g, "displayName")));
+                }
+            }
+            let shared: Vec<SharedAccess> = options.shared_mailboxes.iter().chain(&row_shared[i]).cloned().collect();
+            let steps = steps_for(&dls, &shared);
+            if !steps.is_empty() {
+                queued_rows.push((i, steps.len()));
+                work.push((results[i].user_principal_name.clone(), steps));
+            }
         }
-        let upns = created.iter().map(|&i| results[i].user_principal_name.clone()).collect();
-        let who = state.who().await;
-        crate::onboarding::spawn_followup(app.clone(), who, upns, dls, options.shared_mailboxes.clone());
+        // Sign in to Exchange now, while you're here, so the queue can run on its own.
+        let signin = crate::exo::ensure_signed_in(&app, &state).await.err();
+        let queued = crate::exqueue::enqueue(&app, &state, work).await;
+        for (i, n) in queued_rows {
+            let row = &mut results[i];
+            match &queued {
+                Ok(_) => row.message.push_str(&format!(
+                    " · {n} Exchange change{} queued: {} once Exchange sees the account (usually a few minutes), even if you close the app",
+                    if n == 1 { "" } else { "s" },
+                    if n == 1 { "it finishes" } else { "they finish" }
+                )),
+                Err(e) => row.message.push_str(&format!(" · Exchange changes couldn't be queued: {e}")),
+            }
+            if let Some(e) = &signin {
+                row.message.push_str(&format!(" (Exchange sign-in didn't finish: {e}. Press Retry under Exchange steps once signed in.)"));
+            }
+        }
     }
 
     if !options.license_sku_ids.is_empty() && !created.is_empty() {

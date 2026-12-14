@@ -69,6 +69,7 @@
     </div>
     <nav class="nav">
       <button class="nav-item" data-view="overview"><svg class="i" data-icon="home"></svg>Overview</button>
+      <button class="nav-item" data-view="msp"><svg class="i" data-icon="list"></svg>All tenants</button>
       <button class="nav-item active" data-view="lookup"><svg class="i" data-icon="user"></svg>User lookup</button>
       <button class="nav-item" data-view="signins"><svg class="i" data-icon="activity"></svg>Sign-in logs</button>
       <button class="nav-item" data-view="entraaudit"><svg class="i" data-icon="file"></svg>Entra audit log</button>
@@ -81,7 +82,7 @@
       <div class="nav-label">Bulk actions</div>
       <button class="nav-item" data-view="group"><svg class="i" data-icon="users"></svg>Group membership</button>
       <button class="nav-item" data-view="invite"><svg class="i" data-icon="mail"></svg>Invite guests</button>
-      <button class="nav-item" data-view="create"><svg class="i" data-icon="userPlus"></svg>Create accounts</button>
+      <button class="nav-item" data-view="create"><svg class="i" data-icon="userPlus"></svg>Create accounts<span class="nav-count hidden" id="exq-count" title="Exchange steps still to finish"></span></button>
       <button class="nav-item" data-view="licenses"><svg class="i" data-icon="badge"></svg>Licences</button>
       <div class="nav-label">Lifecycle</div>
       <button class="nav-item" data-view="offboard"><svg class="i" data-icon="userMinus"></svg>Offboard user</button>
@@ -356,6 +357,17 @@
     </section>
 
     <!-- ---------------- OVERVIEW ---------------- -->
+    <section class="view" id="view-msp">
+      <header class="view-head">
+        <div><h1>All tenants</h1><p>What needs attention across every tenant you've saved, without switching between them.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm" id="msp-export" disabled><svg class="i sm" data-icon="download"></svg>Export CSV</button>
+        <button class="btn primary sm" id="msp-run"><svg class="i sm" data-icon="refresh"></svg>Run report</button>
+      </header>
+      <div id="msp-tiles" class="tiles"></div>
+      <div id="msp-table"></div>
+    </section>
+
     <section class="view" id="view-overview">
       <header class="view-head">
         <div><h1 id="ov-title">Overview</h1><p>Is Microsoft 365 healthy, and what needs attention in this tenant.</p></div>
@@ -466,6 +478,7 @@
           <button data-mode="bulk"><svg class="i sm" data-icon="users"></svg>Bulk (CSV)</button>
         </div>
       </header>
+      <div id="exq-panel"></div>
 
       <!-- single -->
       <div id="create-single">
