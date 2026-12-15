@@ -531,7 +531,12 @@ fn evaluate(
             (st, pol)
         })
         .collect();
-    let policy_list: Vec<String> = applied.iter().map(|(st, _)| format!("{} ({})", s(st, "displayName"), policy_state_label(&s(st, "state")))).collect();
+    // A device compliant overall passes all its policies, whatever Intune's per-policy result says so far.
+    let device_ok = s(device, "complianceState") == "compliant";
+    let policy_list: Vec<String> = applied
+        .iter()
+        .map(|(st, _)| format!("{} ({})", s(st, "displayName"), if device_ok { "Compliant" } else { policy_state_label(&s(st, "state")) }))
+        .collect();
 
     let mut results = HashMap::new();
     let mut issues: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -900,11 +905,12 @@ mod tests {
     fn compliant_device_passes_checks_its_policy_includes() {
         // Intune's per-policy result can lag or read oddly; a device compliant overall passes every required setting.
         let d = json!({ "osVersion": "26.5.2 (25F84)", "isEncrypted": true, "complianceState": "compliant" });
-        let (c, issues, _) = evaluate(&d, &states("unknown"), &mac_policy(), None);
+        let (c, issues, applied) = evaluate(&d, &states("unknown"), &mac_policy(), None);
         assert_eq!(c["password"], "Compliant");
         assert_eq!(c["protection"], "Compliant");
         assert_eq!(c["screenlock"], "Not checked by policy");
         assert!(issues.is_empty());
+        assert_eq!(applied, ["CP-BYOD-macOS (Compliant)", "Default Device Compliance Policy (Compliant)"]);
     }
 
     #[test]
