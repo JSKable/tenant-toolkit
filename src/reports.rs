@@ -385,6 +385,11 @@ enrolledDateTime,lastSyncDateTime,managedDeviceOwnerType,deviceEnrollmentType,jo
 }
 
 // ---------------------------------------------------------------- compliance by check (e.g. BYOD laptops)
+//
+// Intune leaves the per-setting results empty on a device's own policy states, so a
+// check's result is worked out from, in order: the tenant-wide per-setting compliance
+// data, the policy's overall result for the device, and what the device itself reports
+// (OS version against the policy's minimum, the encryption flag).
 
 /// The checks a client usually asks about, and the compliance policy settings behind each.
 const CHECKS: [(&str, &str, &[&str]); 5] = [
@@ -393,6 +398,7 @@ const CHECKS: [(&str, &str, &[&str]); 5] = [
     ("protection", "Endpoint protection", &[
         "defenderenabled", "antivirusrequired", "antispywarerequired", "rtpenabled", "signatureoutofdate", "defenderversion",
         "devicethreatprotectionenabled", "devicethreatprotectionrequiredsecuritylevel", "activefirewallrequired", "firewallenabled",
+        "gatekeeperallowedappsource", "systemintegrityprotectionenabled",
     ]),
     ("password", "Password complexity", &[
         "passwordrequired", "passwordminimumlength", "passwordrequiredtype", "passwordminimumcharactersetcount", "passwordblocksimple",
@@ -400,6 +406,13 @@ const CHECKS: [(&str, &str, &[&str]); 5] = [
     ]),
     ("screenlock", "Screen lock after inactivity", &["passwordminutesofinactivitybeforelock", "passwordrequiredtounlockfromidle"]),
 ];
+
+/// Settings of the built-in Default Device Compliance Policy, which fail a device for reasons outside the five checks.
+const DEFAULT_POLICY_KEYS: [&str; 4] = ["requireremaincontact", "hascompliancepolicy", "requiredeviceinventory", "requireuserexistence"];
+
+fn check_of(key: &str) -> Option<&'static str> {
+    CHECKS.iter().find(|(_, _, keys)| keys.contains(&key)).map(|(id, _, _)| *id)
+}
 
 /// "Windows10CompliancePolicy.BitLockerEnabled" -> "bitlockerenabled".
 fn setting_key(v: &Value) -> String {
@@ -415,8 +428,6 @@ fn setting_label(key: &str) -> String {
         "validoperatingsystembuildranges" => "OS build not in an allowed range".into(),
         "bitlockerenabled" => "BitLocker off".into(),
         "storagerequireencryption" | "requireencryption" => "Storage not encrypted".into(),
-        "securebootenabled" => "Secure Boot off".into(),
-        "codeintegrityenabled" => "Code integrity off".into(),
         "defenderenabled" => "Microsoft Defender off".into(),
         "antivirusrequired" => "No antivirus".into(),
         "antispywarerequired" => "No antispyware".into(),
@@ -425,6 +436,8 @@ fn setting_label(key: &str) -> String {
         "defenderversion" => "Defender out of date".into(),
         "devicethreatprotectionenabled" | "devicethreatprotectionrequiredsecuritylevel" => "Defender for Endpoint risk too high".into(),
         "activefirewallrequired" | "firewallenabled" => "Firewall off".into(),
+        "gatekeeperallowedappsource" => "Gatekeeper not set to the required app sources".into(),
+        "systemintegrityprotectionenabled" => "System Integrity Protection off".into(),
         "passwordrequired" => "No password required".into(),
         "passwordminimumlength" => "Password too short".into(),
         "passwordrequiredtype" | "passwordminimumcharactersetcount" => "Password not complex enough".into(),
@@ -433,8 +446,8 @@ fn setting_label(key: &str) -> String {
         "passwordpreviouspasswordblockcount" => "Password reuse not blocked".into(),
         "passwordminutesofinactivitybeforelock" => "Screen lock timeout too long".into(),
         "passwordrequiredtounlockfromidle" => "No password after idle".into(),
-        "requireremaincontact" => "Hasn't checked in for too long".into(),
-        "requiredeviceinventory" | "hascompliancepolicy" => "No compliance policy assigned".into(),
+        "requireremaincontact" => "Hasn't checked in with Intune for too long".into(),
+        "hascompliancepolicy" | "requiredeviceinventory" => "No compliance policy assigned".into(),
         "requireuserexistence" => "Enrolled user no longer exists".into(),
         other => other.to_string(),
     }
@@ -444,50 +457,268 @@ fn bad_state(state: &str) -> bool {
     matches!(state, "nonCompliant" | "error" | "conflict")
 }
 
-/// One result per check from a device's compliance policy states: "Compliant",
-/// "Not compliant: <why>", "Not evaluated yet", or "Not checked by policy".
-/// Also every failing setting (including ones outside the five checks).
-fn check_results(policies: &[Value]) -> (HashMap<&'static str, String>, Vec<String>) {
-    let settings: Vec<(String, String)> = policies
-        .iter()
-        .flat_map(|p| p["settingStates"].as_array().cloned().unwrap_or_default())
-        .map(|x| (setting_key(&x), s(&x, "state")))
-        .collect();
-    let mut out = HashMap::new();
-    for (id, _, keys) in CHECKS {
-        let mine: Vec<&(String, String)> = settings.iter().filter(|(k, _)| keys.contains(&k.as_str())).collect();
-        let failing: Vec<String> = mine.iter().filter(|(_, st)| bad_state(st)).map(|(k, _)| setting_label(k)).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-        let result = if !failing.is_empty() {
-            format!("Not compliant: {}", failing.join("; "))
-        } else if mine.iter().any(|(_, st)| matches!(st.as_str(), "compliant" | "remediated")) {
-            "Compliant".to_string()
-        } else if mine.iter().any(|(_, st)| matches!(st.as_str(), "unknown" | "")) {
-            "Not evaluated yet".to_string()
-        } else {
-            "Not checked by policy".to_string()
-        };
-        out.insert(id, result);
+/// Whether a compliance policy property is switched on (as opposed to "not configured").
+fn configured(key: &str, v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().unwrap_or(0.0) > 0.0,
+        Value::String(x) => !x.is_empty() && !matches!(x.as_str(), "deviceDefault" | "notConfigured" | "unavailable" | "notSet"),
+        Value::Array(a) => key == "validoperatingsystembuildranges" && !a.is_empty(),
+        _ => false,
     }
-    let issues: Vec<String> = settings
-        .iter()
-        .filter(|(_, st)| bad_state(st))
-        .map(|(k, _)| setting_label(k))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    (out, issues)
 }
 
-/// Compliance per check for each device in scope, from the settings the device's
-/// compliance policies evaluate. `scope`: "byod" (personal Windows and Mac computers),
-/// "personal" (every personal device) or "computers" (every Windows and Mac computer).
+/// A compliance policy: its name and the check settings it turns on (key, value as set).
+#[derive(Default, Debug)]
+struct Policy {
+    name: String,
+    settings: Vec<(String, Value)>,
+}
+
+fn read_policy(p: &Value) -> Policy {
+    let settings = p
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .map(|(k, v)| (k.to_lowercase(), v))
+                .filter(|(k, v)| check_of(k).is_some() && configured(k, v))
+                .map(|(k, v)| (k, v.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Policy { name: s(p, "displayName"), settings }
+}
+
+/// "15.6.1 (24G90)" -> [15, 6, 1]; "10.0.26100.2314" -> [10, 0, 26100, 2314].
+fn version_parts(v: &str) -> Vec<u64> {
+    v.split_whitespace().next().unwrap_or("").split('.').map_while(|p| p.parse().ok()).collect()
+}
+
+fn version_below(device: &str, minimum: &str) -> Option<bool> {
+    let (d, m) = (version_parts(device), version_parts(minimum));
+    if d.is_empty() || m.is_empty() {
+        return None;
+    }
+    Some(d < m)
+}
+
+fn policy_state_label(state: &str) -> &'static str {
+    match state {
+        "compliant" => "Compliant",
+        "nonCompliant" => "Not compliant",
+        "error" => "Error",
+        "conflict" => "Conflict",
+        "remediated" => "Remediated",
+        _ => "Not evaluated yet",
+    }
+}
+
+/// The result of each check for one device, every failing setting, and the policies
+/// that apply to it with their result. `states` is the device's policy states;
+/// `setting_states` the per-setting results Intune holds for this device (key -> states).
+fn evaluate(
+    device: &Value,
+    states: &[Value],
+    policies: &HashMap<String, Policy>,
+    setting_states: Option<&HashMap<String, Vec<String>>>,
+) -> (HashMap<&'static str, String>, Vec<String>, Vec<String>) {
+    // Policies the device is actually evaluated against (Intune also lists ones for other platforms as not applicable).
+    let applied: Vec<(&Value, Option<&Policy>)> = states
+        .iter()
+        .filter(|st| !matches!(s(st, "state").as_str(), "notApplicable" | "notAssigned"))
+        .map(|st| {
+            let pol = policies.get(&s(st, "id")).or_else(|| policies.values().find(|p| p.name == s(st, "displayName")));
+            (st, pol)
+        })
+        .collect();
+    let policy_list: Vec<String> = applied.iter().map(|(st, _)| format!("{} ({})", s(st, "displayName"), policy_state_label(&s(st, "state")))).collect();
+
+    let mut results = HashMap::new();
+    let mut issues: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut explained_policies: HashSet<String> = HashSet::new();
+    for (id, _, keys) in CHECKS {
+        // The settings for this check in the policies that apply, with the policy's result.
+        let mine: Vec<(&String, &Value, String, String)> = applied
+            .iter()
+            .filter_map(|(st, pol)| pol.map(|p| (st, p)))
+            .flat_map(|(st, p)| p.settings.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(move |(k, v)| (k, v, s(st, "state"), p.name.clone())))
+            .collect();
+        if mine.is_empty() {
+            results.insert(id, if applied.is_empty() { "No compliance policy applies".to_string() } else { "Not checked by policy".to_string() });
+            continue;
+        }
+
+        // 1. Intune's own per-setting result.
+        let per_setting: Vec<(&String, &String)> = setting_states
+            .map(|m| mine.iter().filter_map(|(k, _, _, _)| m.get(*k).map(|v| v.iter().map(move |st| (*k, st)))).flatten().collect())
+            .unwrap_or_default();
+        let failing: std::collections::BTreeSet<String> = per_setting.iter().filter(|(_, st)| bad_state(st)).map(|(k, _)| setting_label(k)).collect();
+        if !failing.is_empty() {
+            for (_, _, _, pname) in &mine {
+                explained_policies.insert(pname.clone());
+            }
+            issues.extend(failing.iter().cloned());
+            results.insert(id, format!("Not compliant: {}", failing.into_iter().collect::<Vec<_>>().join("; ")));
+            continue;
+        }
+        if per_setting.iter().any(|(_, st)| matches!(st.as_str(), "compliant" | "remediated")) {
+            results.insert(id, "Compliant".to_string());
+            continue;
+        }
+
+        // 2. Every policy that checks this passes: so does the check.
+        if mine.iter().all(|(_, _, st, _)| matches!(st.as_str(), "compliant" | "remediated")) {
+            results.insert(id, "Compliant".to_string());
+            continue;
+        }
+
+        // 3. What the device reports, for the checks it can answer.
+        let derived = match id {
+            "updates" => {
+                let os = s(device, "osVersion");
+                let below: Vec<String> = mine
+                    .iter()
+                    .filter(|(k, _, _, _)| matches!(k.as_str(), "osminimumversion" | "osminimumbuildversion"))
+                    .filter_map(|(_, v, _, _)| v.as_str())
+                    .filter(|min| version_below(&os, min) == Some(true))
+                    .map(|min| format!("OS {} is below the minimum {min}", version_parts(&os).iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".")))
+                    .collect();
+                let has_min = mine.iter().any(|(k, _, _, _)| matches!(k.as_str(), "osminimumversion" | "osminimumbuildversion"));
+                if !below.is_empty() {
+                    Some(format!("Not compliant: {}", below.join("; ")))
+                } else if has_min && !version_parts(&os).is_empty() && mine.iter().all(|(k, _, _, _)| matches!(k.as_str(), "osminimumversion" | "osminimumbuildversion")) {
+                    Some("Compliant".to_string())
+                } else {
+                    None
+                }
+            }
+            "encryption" => match device["isEncrypted"].as_bool() {
+                Some(true) => Some("Compliant".to_string()),
+                Some(false) => Some("Not compliant: not encrypted".to_string()),
+                None => None,
+            },
+            _ => None,
+        };
+        if let Some(r) = derived {
+            if let Some(why) = r.strip_prefix("Not compliant: ") {
+                issues.insert(why.to_string());
+                for (_, _, _, pname) in &mine {
+                    explained_policies.insert(pname.clone());
+                }
+            }
+            results.insert(id, r);
+            continue;
+        }
+        if mine.iter().any(|(_, _, st, _)| matches!(st.as_str(), "unknown" | "")) {
+            results.insert(id, "Not evaluated yet".to_string());
+            continue;
+        }
+        let failing_policies: std::collections::BTreeSet<String> = mine.iter().filter(|(_, _, st, _)| bad_state(st)).map(|(_, _, _, n)| n.clone()).collect();
+        results.insert(id, format!("Unknown: {} is not compliant, but Intune doesn't say which setting failed", failing_policies.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    // Default Device Compliance Policy failures (not checked in, no policy, user gone).
+    if let Some(m) = setting_states {
+        for k in DEFAULT_POLICY_KEYS {
+            if m.get(k).is_some_and(|v| v.iter().any(|st| bad_state(st))) {
+                issues.insert(setting_label(k));
+                explained_policies.insert("Default Device Compliance Policy".to_string());
+            }
+        }
+    }
+    // Policies that fail for a reason none of the checks explains.
+    for (st, _) in &applied {
+        let name = s(st, "displayName");
+        if bad_state(&s(st, "state")) && !explained_policies.contains(&name) {
+            issues.insert(format!("{name}: not compliant"));
+        }
+    }
+    (results, issues.into_iter().collect(), policy_list)
+}
+
+/// Per-setting results Intune keeps tenant-wide: device id -> setting key -> states.
+/// Best effort: some tenants return nothing here.
+async fn setting_states_by_device(st: &AppState, run: &Run<'_>) -> Result<HashMap<String, HashMap<String, Vec<String>>>, String> {
+    let summaries = graph::get_all(st, "/deviceManagement/deviceCompliancePolicySettingStateSummaries?$top=999", false, 2000).await?;
+    let mut out: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
+    let wanted: Vec<&Value> = summaries
+        .iter()
+        .filter(|x| {
+            let k = setting_key(x);
+            check_of(&k).is_some() || DEFAULT_POLICY_KEYS.contains(&k.as_str())
+        })
+        .collect();
+    for (i, sum) in wanted.iter().enumerate() {
+        run.check()?;
+        run.progress(format!("Reading compliance settings: {} of {}", i + 1, wanted.len()));
+        let key = setting_key(sum);
+        let path = format!("/deviceManagement/deviceCompliancePolicySettingStateSummaries/{}/deviceComplianceSettingStates?$select=deviceId,state&$top=999", seg(&s(sum, "id")));
+        for d in graph::get_all(st, &path, false, 50_000).await.unwrap_or_default() {
+            out.entry(s(&d, "deviceId")).or_default().entry(key.clone()).or_default().push(s(&d, "state"));
+        }
+    }
+    Ok(out)
+}
+
+/// The five checks for one device, for its device page: the same logic as the report,
+/// with Intune's per-setting data read for just this device (best effort).
+pub(crate) async fn device_checks(st: &AppState, device: &Value, states: &[Value]) -> Value {
+    let (policy_list, summaries) = tokio::join!(
+        graph::get_all(st, "/deviceManagement/deviceCompliancePolicies?$top=999", false, 2000),
+        graph::get_all(st, "/deviceManagement/deviceCompliancePolicySettingStateSummaries?$top=999", false, 2000),
+    );
+    let policies: HashMap<String, Policy> = match policy_list {
+        Ok(list) => list.iter().map(|p| (s(p, "id"), read_policy(p))).collect(),
+        Err(e) => return json!({ "note": format!("Couldn't read the compliance policies: {e}") }),
+    };
+    let id = s(device, "id");
+    let wanted: Vec<(String, String)> = summaries
+        .unwrap_or_default()
+        .iter()
+        .map(|x| (setting_key(x), s(x, "id")))
+        .filter(|(k, _)| check_of(k).is_some() || DEFAULT_POLICY_KEYS.contains(&k.as_str()))
+        .collect();
+    let filter = urlencoding::encode(&format!("deviceId eq '{id}'")).into_owned();
+    let items: Vec<BatchItem> = wanted
+        .iter()
+        .map(|(_, sid)| BatchItem::get(format!("/deviceManagement/deviceCompliancePolicySettingStateSummaries/{}/deviceComplianceSettingStates?$filter={filter}&$select=deviceId,state", seg(sid))))
+        .collect();
+    let mut per: HashMap<String, Vec<String>> = HashMap::new();
+    for ((key, _), r) in wanted.iter().zip(graph::batch(st, items, |_| {}).await) {
+        if r.ok() {
+            for x in r.body["value"].as_array().into_iter().flatten().filter(|x| s(x, "deviceId") == id) {
+                per.entry(key.clone()).or_default().push(s(x, "state"));
+            }
+        }
+    }
+    let (checks, issues, _) = evaluate(device, states, &policies, if per.is_empty() { None } else { Some(&per) });
+    json!({
+        "checks": CHECKS.iter().map(|(cid, label, _)| json!({ "id": cid, "label": label, "result": checks[cid] })).collect::<Vec<_>>(),
+        "issues": issues,
+    })
+}
+
+/// Compliance per check for each device in scope. `scope`: "byod" (personal Windows and
+/// Mac computers), "personal" (every personal device) or "computers" (every Windows and Mac computer).
 #[tauri::command]
 pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>, scope: String) -> Res<Value> {
     let st: &AppState = &state;
     let run = Run::new(&app, "checks");
-    run.progress("Reading devices…");
+    run.progress("Reading devices and compliance policies…");
     let sel = "id,deviceName,userPrincipalName,userDisplayName,serialNumber,operatingSystem,osVersion,complianceState,isEncrypted,lastSyncDateTime,managedDeviceOwnerType,joinType,model,manufacturer";
-    let devices = graph::get_all(st, &format!("{BETA}{DEVICES}?$select={sel}&$top=1000"), false, 50_000).await.map_err(hint)?;
+    let devices_path = format!("{BETA}{DEVICES}?$select={sel}&$top=1000");
+    let (devices, policy_list) = tokio::join!(
+        graph::get_all(st, &devices_path, false, 50_000),
+        graph::get_all(st, "/deviceManagement/deviceCompliancePolicies?$top=999", false, 2000),
+    );
+    let devices = devices.map_err(hint)?;
+    let mut notes: Vec<String> = Vec::new();
+    let policies: HashMap<String, Policy> = match policy_list {
+        Ok(list) => list.iter().map(|p| (s(p, "id"), read_policy(p))).collect(),
+        Err(e) => {
+            notes.push(format!("Couldn't read the compliance policies ({e}), so checks can't be matched to policy settings."));
+            HashMap::new()
+        }
+    };
     let total = devices.len();
     let personal = |d: &Value| s(d, "managedDeviceOwnerType") == "personal";
     let mut chosen: Vec<&Value> = devices
@@ -500,11 +731,17 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         .collect();
     chosen.sort_by_key(|d| s(d, "deviceName").to_lowercase());
 
+    let per_setting = match setting_states_by_device(st, &run).await {
+        Ok(m) => m,
+        Err(e) if e == "Cancelled" => return Err(e),
+        Err(_) => HashMap::new(),
+    };
+
     let mut states: Vec<Option<Vec<Value>>> = Vec::with_capacity(chosen.len());
     let mut failed = 0;
     for (i, chunk) in chosen.chunks(100).enumerate() {
         run.check()?;
-        run.progress(format!("Reading compliance settings: {} of {} devices", (i * 100).min(chosen.len()), chosen.len()));
+        run.progress(format!("Reading each device's policy results: {} of {} devices", (i * 100).min(chosen.len()), chosen.len()));
         let items: Vec<BatchItem> = chunk.iter().map(|d| BatchItem::get(format!("{DEVICES}/{}/deviceCompliancePolicyStates", seg(&s(d, "id"))))).collect();
         for r in graph::batch(st, items, |_| {}).await {
             if r.ok() {
@@ -522,16 +759,15 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         .iter()
         .zip(states.iter())
         .map(|(d, pol)| {
-            let (checks, issues) = match pol {
-                Some(p) => check_results(p),
-                None => (CHECKS.iter().map(|(id, _, _)| (*id, "Couldn't read".to_string())).collect(), vec![]),
+            let (checks, issues, applied) = match pol {
+                Some(p) => evaluate(d, p, &policies, per_setting.get(&s(d, "id"))),
+                None => (CHECKS.iter().map(|(id, _, _)| (*id, "Couldn't read".to_string())).collect(), vec![], vec![]),
             };
             for (id, v) in &checks {
                 if v == "Not checked by policy" {
                     *not_checked.entry(id).or_default() += 1;
                 }
             }
-            let policies: Vec<String> = pol.as_ref().map(|p| p.iter().map(|x| s(x, "displayName")).filter(|n| !n.is_empty()).collect()).unwrap_or_default();
             json!({
                 "deviceName": s(d, "deviceName"), "primaryUser": s(d, "userDisplayName"), "primaryUserUpn": s(d, "userPrincipalName"),
                 "serialNumber": s(d, "serialNumber"), "os": os_name(&s(d, "operatingSystem"), &s(d, "osVersion")), "osVersion": s(d, "osVersion"),
@@ -541,20 +777,19 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
                 "password": checks["password"], "screenlock": checks["screenlock"],
                 "encryptedNow": match d["isEncrypted"].as_bool() { Some(true) => "Encrypted", Some(false) => "Not encrypted", None => "Unknown" },
                 "issues": issues.join("; "),
-                "policies": policies.join("; "),
+                "policies": applied.join("; "),
                 "lastCheckIn": d["lastSyncDateTime"],
             })
         })
         .collect();
 
-    let mut notes: Vec<String> = Vec::new();
     if failed > 0 {
-        notes.push(format!("Couldn't read the compliance settings of {failed} devices."));
+        notes.push(format!("Couldn't read the compliance results of {failed} devices."));
     }
     for (id, label, _) in CHECKS {
         let n = not_checked.get(id).copied().unwrap_or(0);
         if n > 0 && n == rows.len() {
-            notes.push(format!("{label} isn't checked by any compliance policy assigned to these devices, so Intune can't report on it. Add it to the compliance policy to include it."));
+            notes.push(format!("{label} isn't checked by any compliance policy that applies to these devices, so Intune can't report on it. Add it to the compliance policy to include it."));
         } else if n > 0 {
             notes.push(format!("{label} isn't checked for {n} of {} devices (their compliance policy doesn't include it).", rows.len()));
         }
@@ -596,25 +831,77 @@ mod tests {
         assert!(!is_computer(&json!({ "operatingSystem": "Windows Holographic" })));
     }
 
+    fn mac_policy() -> HashMap<String, Policy> {
+        let p = json!({ "@odata.type": "#microsoft.graph.macOSCompliancePolicy", "id": "p-mac", "displayName": "CP-BYOD-macOS",
+            "osMinimumVersion": "15.0", "storageRequireEncryption": true, "firewallEnabled": true, "passwordRequired": true,
+            "passwordMinimumLength": 8, "passwordRequiredType": "deviceDefault", "passwordMinutesOfInactivityBeforeLock": null,
+            "gatekeeperAllowedAppSource": "notConfigured", "systemIntegrityProtectionEnabled": false });
+        HashMap::from([("p-mac".to_string(), read_policy(&p))])
+    }
+    fn states(mac: &str) -> Vec<Value> {
+        vec![
+            json!({ "id": "p-win", "displayName": "CP-BYOD-Windows10/11", "state": "notApplicable" }),
+            json!({ "id": "p-mac", "displayName": "CP-BYOD-macOS", "state": mac }),
+            json!({ "id": "p-def", "displayName": "Default Device Compliance Policy", "state": "compliant" }),
+        ]
+    }
+
     #[test]
-    fn checks_from_policy_settings() {
-        let pol = json!([
-            { "displayName": "BYOD Windows", "settingStates": [
-                { "setting": "Windows10CompliancePolicy.BitLockerEnabled", "state": "nonCompliant" },
-                { "setting": "Windows10CompliancePolicy.OsMinimumVersion", "state": "compliant" },
-                { "setting": "Windows10CompliancePolicy.DefenderEnabled", "state": "compliant" },
-                { "setting": "Windows10CompliancePolicy.PasswordMinimumLength", "state": "unknown" },
-            ] },
-            { "displayName": "Default Device Compliance Policy", "settingStates": [
-                { "setting": "DefaultDeviceCompliancePolicy.RequireRemainContact", "state": "nonCompliant" },
-            ] },
-        ]);
-        let (c, issues) = check_results(pol.as_array().unwrap());
-        assert_eq!(c["encryption"], "Not compliant: BitLocker off");
+    fn reads_configured_policy_settings() {
+        let pols = mac_policy();
+        let mut keys: Vec<&str> = pols["p-mac"].settings.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort();
+        assert_eq!(keys, ["firewallenabled", "osminimumversion", "passwordminimumlength", "passwordrequired", "storagerequireencryption"]);
+    }
+
+    #[test]
+    fn compliant_policy_passes_its_checks() {
+        let d = json!({ "osVersion": "15.6.1 (24G90)", "isEncrypted": true });
+        let (c, issues, applied) = evaluate(&d, &states("compliant"), &mac_policy(), None);
         assert_eq!(c["updates"], "Compliant");
+        assert_eq!(c["encryption"], "Compliant");
         assert_eq!(c["protection"], "Compliant");
-        assert_eq!(c["password"], "Not evaluated yet");
+        assert_eq!(c["password"], "Compliant");
         assert_eq!(c["screenlock"], "Not checked by policy");
-        assert_eq!(issues, vec!["BitLocker off".to_string(), "Hasn't checked in for too long".to_string()]);
+        assert!(issues.is_empty());
+        assert_eq!(applied, ["CP-BYOD-macOS (Compliant)", "Default Device Compliance Policy (Compliant)"]);
+    }
+
+    #[test]
+    fn failing_policy_explained_by_device_or_per_setting_data() {
+        let d = json!({ "osVersion": "14.6.1 (23G93)", "isEncrypted": true });
+        let (c, issues, _) = evaluate(&d, &states("nonCompliant"), &mac_policy(), None);
+        assert_eq!(c["updates"], "Not compliant: OS 14.6.1 is below the minimum 15.0");
+        assert_eq!(c["encryption"], "Compliant");
+        assert!(c["protection"].starts_with("Unknown: CP-BYOD-macOS is not compliant"));
+        assert_eq!(issues, ["OS 14.6.1 is below the minimum 15.0"]);
+
+        let per = HashMap::from([("firewallenabled".to_string(), vec!["nonCompliant".to_string()]), ("passwordrequired".to_string(), vec!["compliant".to_string()])]);
+        let (c, issues, _) = evaluate(&d, &states("nonCompliant"), &mac_policy(), Some(&per));
+        assert_eq!(c["protection"], "Not compliant: Firewall off");
+        assert_eq!(c["password"], "Compliant");
+        assert!(issues.contains(&"Firewall off".to_string()));
+    }
+
+    #[test]
+    fn unexplained_failure_is_listed() {
+        let d = json!({ "osVersion": "15.6.1", "isEncrypted": true });
+        let s = vec![json!({ "id": "p-def", "displayName": "Default Device Compliance Policy", "state": "nonCompliant" })];
+        let (c, issues, _) = evaluate(&d, &s, &mac_policy(), None);
+        assert_eq!(c["updates"], "Not checked by policy");
+        assert_eq!(issues, ["Default Device Compliance Policy: not compliant"]);
+        let per = HashMap::from([("requireremaincontact".to_string(), vec!["nonCompliant".to_string()])]);
+        let (_, issues, _) = evaluate(&d, &s, &mac_policy(), Some(&per));
+        assert_eq!(issues, ["Hasn't checked in with Intune for too long"]);
+        let (c, _, _) = evaluate(&d, &[], &mac_policy(), None);
+        assert_eq!(c["updates"], "No compliance policy applies");
+    }
+
+    #[test]
+    fn versions() {
+        assert_eq!(version_below("14.6.1 (23G93)", "15.0"), Some(true));
+        assert_eq!(version_below("15.0", "15.0"), Some(false));
+        assert_eq!(version_below("10.0.26100.2314", "10.0.22631.0"), Some(false));
+        assert_eq!(version_below("", "15.0"), None);
     }
 }

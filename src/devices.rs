@@ -132,6 +132,11 @@ pub async fn get_device(state: State<'_, AppState>, id: String) -> Res<Value> {
     let p_conf = format!("{DEVICES}/{did}/deviceConfigurationStates");
     let (dev, comp, conf) = tokio::join!(graph::get(st, &p_dev), graph::get(st, &p_comp), graph::get(st, &p_conf));
     let dev = dev.map_err(hint)?;
+    // Intune leaves the per-setting results on these states empty, so the checks are worked out separately.
+    let checks = match &comp {
+        Ok(v) => crate::reports::device_checks(st, &dev, v["value"].as_array().map(|a| a.as_slice()).unwrap_or_default()).await,
+        Err(_) => Value::Null,
+    };
     let (compliance, compliance_note) = policy_states(comp);
     let (configuration, configuration_note) = policy_states(conf);
 
@@ -170,6 +175,7 @@ pub async fn get_device(state: State<'_, AppState>, id: String) -> Res<Value> {
         "device": dev,
         "compliance": compliance,
         "complianceNote": compliance_note,
+        "checks": checks,
         "configuration": configuration,
         "configurationNote": configuration_note,
         "bitlocker": bitlocker,
