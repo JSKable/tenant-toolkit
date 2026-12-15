@@ -765,3 +765,15 @@ td .q-pre { max-height: 200px; max-width: 520px; }
 /* keep toasts clear of the sticky create bar */
 body:has(#view-create.active) #toasts { bottom: 96px; }
 .foot-actions .btn.icon { flex: 0 0 auto; }
+
+/* Reports view */
+.report-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+.report-group { grid-column: 1 / -1; padding: 10px 2px 0; }
+.report-card { padding: 16px 18px; display: flex; flex-direction: column; gap: 8px; }
+.report-card .report-head { display: flex; align-items: center; gap: 10px; font-size: 15px; }
+.report-card .report-head .i { color: var(--accent); }
+.report-card p { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.5; flex: 1; }
+.report-card .btn { align-self: flex-start; }
+.check-summary { width: 100%; border-collapse: collapse; margin-bottom: 8px; font-size: 13px; }
+.check-summary th, .check-summary td { text-align: left; padding: 5px 8px; border-bottom: 1px solid var(--border); }
+.check-summary b.bad { color: var(--danger, #e5484d); }
