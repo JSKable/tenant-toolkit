@@ -72,6 +72,7 @@
     </div>
     <nav class="nav">
       <button class="nav-item" data-view="overview"><svg class="i" data-icon="home"></svg>Overview</button>
+      <button class="nav-item" data-view="reports"><svg class="i" data-icon="download"></svg>Reports</button>
       <button class="nav-item" data-view="msp"><svg class="i" data-icon="list"></svg>All tenants</button>
       <button class="nav-item active" data-view="lookup"><svg class="i" data-icon="user"></svg>User lookup</button>
       <button class="nav-item" data-view="signins"><svg class="i" data-icon="activity"></svg>Sign-in logs</button>
@@ -371,6 +372,13 @@
       </header>
       <div id="msp-tiles" class="tiles"></div>
       <div id="msp-table"></div>
+    </section>
+
+    <section class="view" id="view-reports">
+      <header class="view-head">
+        <div><h1>Reports</h1><p>Client-ready CSV exports for this tenant, all in one place.</p></div>
+      </header>
+      <div id="rp-grid" class="report-grid"></div>
     </section>
 
     <section class="view" id="view-overview">

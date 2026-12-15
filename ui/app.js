@@ -3239,7 +3239,7 @@ async function appAccessModal() {
         .catch((e) => { $('#aa-list', m).innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`; });
     },
     actions: [
-      { label: 'Cancel', value: null },
+      cancelReport,
       {
         label: 'Export CSV', kind: 'primary',
         value: (m) => {
@@ -3256,9 +3256,11 @@ async function runAppAccess(m, ids) {
   const status = $('#aa-status', m);
   const btn = $('.btn.primary', m);
   btn.disabled = true;
-  status.innerHTML = `<div class="picker-msg"><span class="spinner sm"></span>Reading assignments${$('#aa-signins', m).checked ? ' and sign-ins' : ''} for ${ids.length} app${ids.length === 1 ? '' : 's'}…</div>`;
+  m.dataset.running = '1';
+  const stop = await trackReport('app-access', status, `Reading ${ids.length} app${ids.length === 1 ? '' : 's'}…`);
   try {
     const r = await invoke('app_access_report', { appIds: ids, expandGroups: $('#aa-expand', m).checked, signInDays: $('#aa-signins', m).checked ? 30 : null });
+    stop();
     const header = ['App', 'SingleSignOn', 'AssignmentRequired', 'Type', 'Name', 'UserPrincipalName', 'Access', 'Role', 'LastSignIn'];
     const lines = r.rows.map((x) => [x.app, x.sso, x.assignmentRequired ? 'True' : 'False', x.kind, x.name, x.userPrincipalName, x.access, x.role, reportDate(x.lastSignIn)].map(csvCell));
     const tenant = slug(app.session?.tenantName || 'tenant');
@@ -3266,11 +3268,127 @@ async function runAppAccess(m, ids) {
     status.innerHTML = `${(r.notes || []).map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
       <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} rows. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
   } catch (e) {
-    status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+    stop();
+    status.innerHTML = String(e) === 'Cancelled' ? `<div class="alert info">${icon('info', 'sm')}<span>Stopped.</span></div>` : `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   } finally {
     btn.disabled = false;
+    delete m.dataset.running;
   }
 }
+
+// ------------------------------------------------------------------ long reports: progress and stop
+/** Shows "report-progress" events for `report` in `el` (with a Stop button) until the returned function is called. */
+async function trackReport(report, el, first) {
+  el.innerHTML = `<div class="picker-msg"><span class="spinner sm"></span><span class="rp-progress">${esc(first)}</span>
+    <button class="btn sm ghost" data-stop style="margin-left:auto">Stop</button></div>`;
+  $('[data-stop]', el).addEventListener('click', (e) => { e.target.disabled = true; e.target.textContent = 'Stopping…'; invoke('cancel_report'); });
+  const stop = await listen('report-progress', (e) => {
+    if (e.payload?.report !== report) return;
+    const t = $('.rp-progress', el);
+    if (t) t.textContent = e.payload.text;
+  });
+  return stop;
+}
+/** Modal "Cancel" that also stops a report still running in it. */
+const cancelReport = { label: 'Cancel', value: (m) => { if (m.dataset.running) invoke('cancel_report'); return null; } };
+
+// ------------------------------------------------------------------ compliance checks (BYOD) report
+const CHECK_COLS = [
+  ['deviceName', 'Device name'], ['primaryUser', 'Primary user'], ['primaryUserUpn', 'Primary user UPN'], ['serialNumber', 'Serial number'],
+  ['ownership', 'Ownership'], ['os', 'OS'], ['osVersion', 'OS version'], ['compliance', 'Overall compliance'],
+  ['updates', 'OS updates'], ['encryption', 'Encryption (BitLocker / FileVault)'], ['protection', 'Endpoint protection'],
+  ['password', 'Password complexity'], ['screenlock', 'Screen lock after inactivity'], ['encryptedNow', 'Encrypted (reported by device)'],
+  ['issues', 'All failing settings'], ['policies', 'Compliance policies'], ['lastCheckIn', 'Last check-in', true],
+];
+const CHECK_NAMES = { updates: 'OS updates', encryption: 'Encryption', protection: 'Endpoint protection', password: 'Password complexity', screenlock: 'Screen lock' };
+async function checksReportModal() {
+  await openModal({
+    title: 'Compliance checks report',
+    wide: true,
+    body: `<div class="stack">
+      <span class="hint">Which devices pass or fail each check: <b>OS updates</b>, <b>encryption</b> (BitLocker or FileVault), <b>endpoint protection</b> (Defender, antivirus, firewall), <b>password complexity</b> and <b>screen lock</b>. Results come from the settings in each device's Intune compliance policies.</span>
+      <label class="radio-row"><input type="radio" name="crs" value="byod" checked /><div><b>BYOD computers</b><div class="hint">Personal Windows and Mac devices enrolled in Intune.</div></div></label>
+      <label class="radio-row"><input type="radio" name="crs" value="personal" /><div><b>All personal devices</b><div class="hint">Including personal phones and tablets.</div></div></label>
+      <label class="radio-row"><input type="radio" name="crs" value="computers" /><div><b>All computers</b><div class="hint">Corporate and personal Windows and Mac devices.</div></div></label>
+      <span class="hint">Each check reads <i>Compliant</i>, <i>Not compliant</i> with the reason, <i>Not evaluated yet</i>, or <i>Not checked by policy</i> when the device's compliance policy doesn't include that setting. OS updates are measured against the policy's minimum OS version.</span>
+      <div id="cr-status"></div>
+    </div>`,
+    actions: [cancelReport, { label: 'Export CSV', kind: 'primary', value: (m) => { runChecksReport(m); return undefined; } }],
+  });
+}
+async function runChecksReport(m) {
+  const status = $('#cr-status', m);
+  const btn = $('.btn.primary', m);
+  const scope = $('input[name=crs]:checked', m)?.value || 'byod';
+  btn.disabled = true;
+  m.dataset.running = '1';
+  const stop = await trackReport('checks', status, 'Reading devices…');
+  try {
+    const r = await invoke('compliance_checks_report', { scope });
+    stop();
+    if (!r.rows.length) {
+      status.innerHTML = `<div class="alert warn">${icon('alert', 'sm')}<span>No ${scope === 'computers' ? 'computers' : 'personal devices'} are enrolled in Intune (${r.total} devices in total). BYOD devices that are only registered with Entra ID, without Intune enrolment, can't be reported on.</span></div>`;
+      return;
+    }
+    const value = ([k, , date], d) => (date ? reportDate(d[k]) : d[k] ?? '');
+    const tenant = slug(app.session?.tenantName || 'tenant');
+    const saved = await saveCsv(`${tenant}-${scope === 'byod' ? 'byod' : scope}-compliance-checks-${stamp()}.csv`, CHECK_COLS.map((c) => c[1]), r.rows.map((d) => CHECK_COLS.map((c) => csvCell(value(c, d)))));
+    const summary = Object.entries(CHECK_NAMES).map(([k, label]) => {
+      const ok = r.rows.filter((d) => d[k] === 'Compliant').length;
+      const bad = r.rows.filter((d) => String(d[k]).startsWith('Not compliant')).length;
+      return `<tr><td>${esc(label)}</td><td>${ok}</td><td>${bad ? `<b class="bad">${bad}</b>` : 0}</td><td>${r.rows.length - ok - bad}</td></tr>`;
+    }).join('');
+    status.innerHTML = `${(r.notes || []).map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
+      <table class="check-summary"><thead><tr><th>Check</th><th>Compliant</th><th>Not compliant</th><th>Other</th></tr></thead><tbody>${summary}</tbody></table>
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${r.rows.filter((d) => d.compliance === 'Compliant').length} compliant overall. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+    $('.row', m)?.scrollIntoView({ block: 'end', behavior: 'smooth' });
+  } catch (e) {
+    stop();
+    status.innerHTML = String(e) === 'Cancelled' ? `<div class="alert info">${icon('info', 'sm')}<span>Stopped.</span></div>` : `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+    delete m.dataset.running;
+  }
+}
+
+// ------------------------------------------------------------------ Reports view
+const REPORTS = [
+  { group: 'People and access' },
+  { id: 'users', icon: 'users', title: 'Users report', text: 'Every account with its status (active, blocked or deleted), last sign-in, licence and mailbox type. Can include offboarded users still in the recycle bin.', run: () => exportUsersModal() },
+  { id: 'apps', icon: 'key', title: 'App access', text: 'Apps that sign in with Entra ID, who is assigned to each and when they last signed in.', run: () => appAccessModal() },
+  { group: 'Devices' },
+  { id: 'devices', icon: 'laptop', title: 'Device report', text: 'Laptops and desktops with primary user, serial, OS version, compliance, encryption, enrolment and check-in dates, and fully or partially managed.', run: () => deviceReportModal() },
+  { id: 'checks', icon: 'shield', title: 'Compliance checks (BYOD)', text: 'Pass or fail per device for OS updates, encryption, endpoint protection, password complexity and screen lock.', run: () => checksReportModal() },
+  { id: 'rawdevices', icon: 'download', title: 'All devices (raw)', text: 'Every Intune device with its raw Intune fields, for your own analysis.', run: () => exportAllDevicesRaw() },
+  { group: 'Across tenants' },
+  { id: 'msp', icon: 'list', title: 'All tenants', text: 'Health, licences, MFA and risky accounts for every saved tenant, side by side.', run: () => showView('msp') },
+];
+function drawReports() {
+  $('#rp-grid').innerHTML = REPORTS.map((r) => (r.group
+    ? `<div class="nav-label report-group">${esc(r.group)}</div>`
+    : `<div class="card report-card"><div class="report-head">${icon(r.icon)}<b>${esc(r.title)}</b></div><p>${esc(r.text)}</p>
+        <button class="btn sm" data-report="${r.id}">${r.id === 'msp' ? 'Open' : 'Create report'}</button></div>`)).join('');
+}
+async function exportAllDevicesRaw() {
+  if (!dc.rows.length) {
+    toast('Reading every Intune device…', 'info');
+    try {
+      dc.rows = await invoke('intune_dashboard');
+      dc.at = new Date();
+    } catch (e) {
+      return toast(String(e), 'error');
+    }
+  }
+  exportDevices();
+}
+function initReports() {
+  drawReports();
+  $('#rp-grid').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-report]');
+    if (b) REPORTS.find((r) => r.id === b.dataset.report)?.run();
+  });
+}
+
 
 function initOverview() {
   $('#ov-refresh').addEventListener('click', loadOverview);
@@ -5811,6 +5929,7 @@ async function init() {
   // devices, overview, recycle bin
   initDevices();
   initOverview();
+  initReports();
   initRecycle();
   initTrace();
   initShared();

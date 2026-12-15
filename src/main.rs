@@ -159,6 +159,8 @@ fn main() {
             reports::list_entra_apps,
             reports::app_access_report,
             reports::device_report,
+            reports::compliance_checks_report,
+            reports::cancel_report,
             intune::bulk_device_action,
             intune::intune_policies,
             intune::policy_device_statuses,
