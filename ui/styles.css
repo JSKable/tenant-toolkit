@@ -795,3 +795,8 @@ body:has(#view-create.active) #toasts { bottom: 96px; }
 .off-st.ok { background: color-mix(in srgb, var(--success) 18%, transparent); color: var(--success); }
 .off-st.err { background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); }
 .off-st .spinner { width: 14px; height: 14px; border-width: 2px; }
+
+/* Device page: compliance checks */
+.check-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-bottom: 10px; }
+.check-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: 13px; }
+.check-item .hint { flex-basis: 100%; font-size: 12px; }

@@ -659,6 +659,44 @@ async fn setting_states_by_device(st: &AppState, run: &Run<'_>) -> Result<HashMa
     Ok(out)
 }
 
+/// The five checks for one device, for its device page: the same logic as the report,
+/// with Intune's per-setting data read for just this device (best effort).
+pub(crate) async fn device_checks(st: &AppState, device: &Value, states: &[Value]) -> Value {
+    let (policy_list, summaries) = tokio::join!(
+        graph::get_all(st, "/deviceManagement/deviceCompliancePolicies?$top=999", false, 2000),
+        graph::get_all(st, "/deviceManagement/deviceCompliancePolicySettingStateSummaries?$top=999", false, 2000),
+    );
+    let policies: HashMap<String, Policy> = match policy_list {
+        Ok(list) => list.iter().map(|p| (s(p, "id"), read_policy(p))).collect(),
+        Err(e) => return json!({ "note": format!("Couldn't read the compliance policies: {e}") }),
+    };
+    let id = s(device, "id");
+    let wanted: Vec<(String, String)> = summaries
+        .unwrap_or_default()
+        .iter()
+        .map(|x| (setting_key(x), s(x, "id")))
+        .filter(|(k, _)| check_of(k).is_some() || DEFAULT_POLICY_KEYS.contains(&k.as_str()))
+        .collect();
+    let filter = urlencoding::encode(&format!("deviceId eq '{id}'")).into_owned();
+    let items: Vec<BatchItem> = wanted
+        .iter()
+        .map(|(_, sid)| BatchItem::get(format!("/deviceManagement/deviceCompliancePolicySettingStateSummaries/{}/deviceComplianceSettingStates?$filter={filter}&$select=deviceId,state", seg(sid))))
+        .collect();
+    let mut per: HashMap<String, Vec<String>> = HashMap::new();
+    for ((key, _), r) in wanted.iter().zip(graph::batch(st, items, |_| {}).await) {
+        if r.ok() {
+            for x in r.body["value"].as_array().into_iter().flatten().filter(|x| s(x, "deviceId") == id) {
+                per.entry(key.clone()).or_default().push(s(x, "state"));
+            }
+        }
+    }
+    let (checks, issues, _) = evaluate(device, states, &policies, if per.is_empty() { None } else { Some(&per) });
+    json!({
+        "checks": CHECKS.iter().map(|(cid, label, _)| json!({ "id": cid, "label": label, "result": checks[cid] })).collect::<Vec<_>>(),
+        "issues": issues,
+    })
+}
+
 /// Compliance per check for each device in scope. `scope`: "byod" (personal Windows and
 /// Mac computers), "personal" (every personal device) or "computers" (every Windows and Mac computer).
 #[tauri::command]

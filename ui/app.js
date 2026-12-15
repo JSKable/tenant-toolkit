@@ -2044,6 +2044,23 @@ function policyList(items, note, { onlyProblems = false } = {}) {
     }).join('')}</div>` : ''}
     ${onlyProblems && okCount ? `<div class="hint" style="margin-top:${shown.length ? 8 : 0}px">${okCount} ${okCount === 1 ? 'policy' : 'policies'} applied without problems.</div>` : ''}`;
 }
+/** The five checks on the device page: result chip per check, then why it isn't compliant. */
+function deviceChecks(c) {
+  if (!c) return '';
+  if (c.note) return `<div class="hint" style="margin-bottom:8px">${esc(c.note)}</div>`;
+  const chip = (r) => {
+    if (r === 'Compliant') return ['success', 'Compliant'];
+    if (r.startsWith('Not compliant')) return ['danger', 'Not compliant'];
+    if (r.startsWith('Unknown') || r === 'Not evaluated yet') return ['warn', r.startsWith('Unknown') ? 'Unknown' : r];
+    return ['', r];
+  };
+  return `<div class="check-list">${c.checks.map((k) => {
+      const [cls, label] = chip(k.result);
+      const why = k.result.startsWith('Not compliant: ') ? k.result.slice(15) : k.result.startsWith('Unknown: ') ? k.result.slice(9) : '';
+      return `<div class="check-item"><span>${esc(k.label)}</span><span class="chip ${cls}">${esc(label)}</span>${why ? `<div class="hint">${esc(why)}</div>` : ''}</div>`;
+    }).join('')}</div>
+    ${c.issues?.length ? `<div class="alert warn" style="margin:8px 0 10px">${icon('alert', 'sm')}<span><b>Why it isn't compliant:</b> ${c.issues.map(esc).join(' · ')}</span></div>` : ''}`;
+}
 /** "Windows10CompliancePolicy.BitLockerEnabled" -> "Bit locker enabled"; acronyms are kept. */
 function friendlySetting(s) {
   const words = String(s || '').split('.').pop()
@@ -2066,6 +2083,8 @@ const VOLUME = { operatingSystemVolume: 'Operating system drive', fixedDataVolum
 
 function renderDevice(x) {
   const d = x.device;
+  // Intune also lists compliance policies for other platforms as "not applicable": leave those out.
+  const applied = x.compliance?.filter((p) => !['notApplicable', 'notAssigned'].includes(p.state));
   const os = osOf(d);
   const stale = daysSince(d.lastSyncDateTime);
   const acts = devActionsFor(d);
@@ -2116,7 +2135,7 @@ function renderDevice(x) {
       ['Intune device ID', `<span class="mono">${esc(d.id)}</span>`, true],
       ['Entra device ID', d.azureADDeviceId && !/^0{8}-/.test(d.azureADDeviceId) ? `<span class="mono">${esc(d.azureADDeviceId)}</span>` : '', true],
     ])}</div>
-    <div class="section"><h4>${icon('shield', 'sm')}Compliance <span class="count">${x.compliance?.length ?? 0}</span></h4>${policyList(x.compliance, x.complianceNote)}</div>
+    <div class="section"><h4>${icon('shield', 'sm')}Compliance <span class="count">${applied?.length ?? 0}</span></h4>${deviceChecks(x.checks)}${policyList(applied, x.complianceNote)}</div>
     <div class="section"><h4>Configuration profiles <span class="count">${x.configuration?.length ?? 0}</span></h4>${policyList(x.configuration, x.configurationNote, { onlyProblems: true })}</div>
     ${os === 'windows' ? `
     <div class="section"><h4>${icon('lock', 'sm')}BitLocker recovery keys <span class="count">${x.bitlocker?.length ?? 0}</span></h4>
