@@ -1181,11 +1181,12 @@ pub async fn create_users(
 #[tauri::command]
 pub async fn save_text_file(app: AppHandle, file_name: String, content: String) -> Res<Option<String>> {
     use tauri_plugin_dialog::DialogExt;
+    let (label, ext) = if file_name.ends_with(".json") { ("JSON file", "json") } else { ("CSV file", "csv") };
     let picked = app
         .dialog()
         .file()
         .set_file_name(&file_name)
-        .add_filter("CSV file", &["csv"])
+        .add_filter(label, &[ext])
         .blocking_save_file();
     let Some(fp) = picked else { return Ok(None) };
     let path = fp.into_path().map_err(|e| e.to_string())?;
