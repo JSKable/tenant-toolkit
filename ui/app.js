@@ -3298,7 +3298,7 @@ const CHECK_COLS = [
   ['ownership', 'Ownership'], ['os', 'OS'], ['osVersion', 'OS version'], ['compliance', 'Overall compliance'],
   ['updates', 'OS updates'], ['encryption', 'Encryption (BitLocker / FileVault)'], ['protection', 'Endpoint protection'],
   ['password', 'Password complexity'], ['screenlock', 'Screen lock after inactivity'], ['encryptedNow', 'Encrypted (reported by device)'],
-  ['issues', 'All failing settings'], ['policies', 'Compliance policies'], ['lastCheckIn', 'Last check-in', true],
+  ['issues', 'Why not compliant'], ['policies', 'Compliance policies applied (result)'], ['lastCheckIn', 'Last check-in', true],
 ];
 const CHECK_NAMES = { updates: 'OS updates', encryption: 'Encryption', protection: 'Endpoint protection', password: 'Password complexity', screenlock: 'Screen lock' };
 async function checksReportModal() {
@@ -3310,7 +3310,7 @@ async function checksReportModal() {
       <label class="radio-row"><input type="radio" name="crs" value="byod" checked /><div><b>BYOD computers</b><div class="hint">Personal Windows and Mac devices enrolled in Intune.</div></div></label>
       <label class="radio-row"><input type="radio" name="crs" value="personal" /><div><b>All personal devices</b><div class="hint">Including personal phones and tablets.</div></div></label>
       <label class="radio-row"><input type="radio" name="crs" value="computers" /><div><b>All computers</b><div class="hint">Corporate and personal Windows and Mac devices.</div></div></label>
-      <span class="hint">Each check reads <i>Compliant</i>, <i>Not compliant</i> with the reason, <i>Not evaluated yet</i>, or <i>Not checked by policy</i> when the device's compliance policy doesn't include that setting. OS updates are measured against the policy's minimum OS version.</span>
+      <span class="hint">Each check reads <i>Compliant</i>, <i>Not compliant</i> with the reason, <i>Not evaluated yet</i>, or <i>Not checked by policy</i> when the compliance policy that applies to the device doesn't include that setting. OS updates are measured against the policy's minimum OS version. When Intune doesn't say which setting failed, the device's own OS version and encryption status are used, and anything still unclear reads <i>Unknown</i>.</span>
       <div id="cr-status"></div>
     </div>`,
     actions: [cancelReport, { label: 'Export CSV', kind: 'primary', value: (m) => { runChecksReport(m); return undefined; } }],
