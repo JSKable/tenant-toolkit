@@ -397,12 +397,12 @@ pub async fn remove_all(state: &AppState, uid: &str) -> Res<String> {
         _ => 0,
     });
     let mut failed = Vec::new();
-    let mut removed = 0;
+    let mut removed: Vec<String> = Vec::new();
     for pass in 0..2 {
         let mut again = Vec::new();
         for m in todo {
             match delete_method(state, uid, m["kind"].as_str().unwrap_or(""), m["id"].as_str().unwrap_or("")).await {
-                Ok(()) => removed += 1,
+                Ok(()) => removed.push(s(m, "name")),
                 Err(_) if pass == 0 => again.push(m),
                 Err(e) => failed.push(format!("{} ({e})", s(m, "name"))),
             }
@@ -412,10 +412,11 @@ pub async fn remove_all(state: &AppState, uid: &str) -> Res<String> {
             break;
         }
     }
+    let list = if removed.is_empty() { "none".to_string() } else { removed.join(", ") };
     if failed.is_empty() {
-        Ok(format!("Removed {removed} MFA method(s)"))
+        Ok(format!("Removed {} MFA method(s): {list}", removed.len()))
     } else {
-        Err(format!("Removed {removed}; failed: {}", failed.join(", ")))
+        Err(format!("Removed {} ({list}); failed: {}", removed.len(), failed.join(", ")))
     }
 }
 

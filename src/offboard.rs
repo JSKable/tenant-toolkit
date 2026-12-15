@@ -107,7 +107,7 @@ async fn remove_groups(app: &AppHandle, state: &AppState, uid: &str, upn: &str) 
         return Ok("Not a member of any groups".into());
     }
 
-    let mut removed = 0usize;
+    let mut removed: Vec<String> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     let mut via_graph: Vec<&Value> = Vec::new();
@@ -128,7 +128,7 @@ async fn remove_groups(app: &AppHandle, state: &AppState, uid: &str, upn: &str) 
         .collect();
     for (k, r) in graph::batch(state, items, |_| {}).await.into_iter().enumerate() {
         if r.ok() || r.status == 404 {
-            removed += 1;
+            removed.push(s(via_graph[k], "displayName"));
         } else {
             failed.push(format!("{} ({})", s(via_graph[k], "displayName"), r.error()));
         }
@@ -142,12 +142,15 @@ async fn remove_groups(app: &AppHandle, state: &AppState, uid: &str, upn: &str) 
         }))
         .await;
         match r {
-            Ok(_) => removed += 1,
+            Ok(_) => removed.push(s(g, "displayName")),
             Err(e) => failed.push(format!("{} ({e})", s(g, "displayName"))),
         }
     }
 
-    let mut msg = format!("Removed from {removed} of {} groups", groups.len());
+    let mut msg = format!("Removed from {} of {} groups", removed.len(), groups.len());
+    if !removed.is_empty() {
+        msg.push_str(&format!(": {}", removed.join(", ")));
+    }
     if !skipped.is_empty() {
         msg.push_str(&format!("; skipped dynamic/synced: {}", skipped.join(", ")));
     }
@@ -175,7 +178,12 @@ async fn remove_licenses(state: &AppState, uid: &str) -> Res<String> {
     if !direct.is_empty() {
         graph::post(state, &format!("/users/{uid}/assignLicense"), &json!({ "addLicenses": [], "removeLicenses": direct })).await?;
     }
+    let names = crate::licensing::sku_names(state).await;
+    let named: Vec<String> = direct.iter().map(|id| names.get(&id.to_lowercase()).cloned().unwrap_or_else(|| id.clone())).collect();
     let mut msg = format!("Removed {} directly assigned licence(s)", direct.len());
+    if !named.is_empty() {
+        msg.push_str(&format!(": {}", named.join(", ")));
+    }
     if inherited > 0 {
         msg.push_str(&format!(
             "; {inherited} licence(s) come from group membership and drop off when the user leaves those groups"
