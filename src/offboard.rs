@@ -183,3 +183,41 @@ async fn remove_licenses(state: &AppState, uid: &str) -> Res<String> {
     }
     Ok(msg)
 }
+
+/// Checks a pasted or imported list before bulk offboarding: who each entry is,
+/// whether they're already blocked or synced from AD, and any admin roles they hold.
+#[tauri::command]
+pub async fn offboard_check(app: AppHandle, state: State<'_, AppState>, inputs: Vec<String>) -> Res<Vec<Value>> {
+    let st: &AppState = &state;
+    let resolved = crate::commands::resolve_users(&app, st, "offboard", &inputs).await;
+    let ids: Vec<String> = resolved.iter().filter_map(|r| r.as_ref().ok().map(|u| s(u, "id"))).collect();
+    let items = ids
+        .iter()
+        .map(|id| BatchItem::get(format!("/users/{}/memberOf/microsoft.graph.directoryRole?$select=displayName", seg(id))))
+        .collect();
+    let roles: std::collections::HashMap<String, Vec<String>> = ids
+        .iter()
+        .cloned()
+        .zip(graph::batch(st, items, |_| {}).await)
+        .map(|(id, r)| (id, r.body["value"].as_array().into_iter().flatten().map(|x| s(x, "displayName")).collect()))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    Ok(inputs
+        .iter()
+        .zip(resolved)
+        .map(|(input, r)| match r {
+            Ok(u) => {
+                let id = s(&u, "id");
+                json!({
+                    "input": input, "found": true, "duplicate": !seen.insert(id.clone()),
+                    "id": id.clone(), "displayName": s(&u, "displayName"), "userPrincipalName": s(&u, "userPrincipalName"),
+                    "jobTitle": s(&u, "jobTitle"), "userType": s(&u, "userType"),
+                    "enabled": u["accountEnabled"].as_bool().unwrap_or(true),
+                    "synced": u["onPremisesSyncEnabled"].as_bool().unwrap_or(false),
+                    "roles": roles.get(&id).cloned().unwrap_or_default(),
+                })
+            }
+            Err(e) => json!({ "input": input, "found": false, "error": e }),
+        })
+        .collect())
+}

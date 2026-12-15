@@ -662,14 +662,30 @@
       </header>
       <div class="grid-2">
         <div class="card card-pad stack">
-          <div class="step-head" style="margin-bottom:2px"><span class="step-num">1</span><h3>Who's leaving?</h3></div>
-          <div id="off-picker"></div>
-          <div id="off-summary"></div>
+          <div class="step-head" style="margin-bottom:2px"><span class="step-num">1</span><h3>Who's leaving?</h3><span class="spacer"></span>
+            <div class="seg" id="off-mode"><button class="active" data-mode="one"><svg class="i sm" data-icon="user"></svg>One person</button><button data-mode="many"><svg class="i sm" data-icon="users"></svg>A list</button></div>
+          </div>
+          <div id="off-one" class="stack">
+            <div id="off-picker"></div>
+            <div id="off-summary"></div>
+          </div>
+          <div id="off-many" class="stack hidden">
+            <div class="mt-row"><span class="hint">Paste email addresses or usernames, one per line, or import a CSV.</span><span class="spacer"></span>
+              <button class="btn sm ghost" id="off-import"><svg class="i sm" data-icon="upload"></svg>Import CSV</button>
+              <button class="btn sm ghost" id="off-clear"><svg class="i sm" data-icon="x"></svg>Clear</button>
+            </div>
+            <textarea id="off-list" spellcheck="false" placeholder="jane.doe@contoso.com&#10;john.smith@contoso.com"></textarea>
+            <div class="mt-row"><span class="hint"><b id="off-count">0</b> unique entries</span><span class="spacer"></span>
+              <button class="btn sm" id="off-check"><svg class="i sm" data-icon="check"></svg>Check list</button></div>
+            <div id="off-progress"></div>
+            <div id="off-checked"></div>
+          </div>
         </div>
         <div class="card card-pad">
           <div class="step-head"><span class="step-num">2</span><h3>Steps</h3></div>
           <div class="checklist" id="off-steps"></div>
           <div id="off-ooo" class="stack" style="margin-top:14px">
+            <span class="hint">Write <b>{name}</b> to put in the person's name, handy when offboarding a list.</span>
             <label class="field">Automatic reply (internal)
               <textarea id="off-msg-int" class="plain" style="min-height:70px" placeholder="Thanks for your email. I've left the company; please contact …"></textarea>
             </label>

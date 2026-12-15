@@ -5237,16 +5237,16 @@ async function runLicenses(dry) {
 // ------------------------------------------------------------------ offboarding
 let offPick;
 const OFF_STEPS = [
-  { id: 'block', title: 'Block sign-in', desc: 'Stops new sign-ins straight away.', on: true },
-  { id: 'revoke', title: 'Sign out everywhere', desc: 'Revokes sessions and refresh tokens on every device and app.', on: true },
-  { id: 'resetPassword', title: 'Reset password', desc: 'Sets a random password that nobody knows.', on: true },
-  { id: 'retireDevices', title: 'Retire personal devices', desc: 'Removes company email, apps and data from their own phones and PCs in Intune. Company-owned devices are listed but left for you to reassign or wipe.', on: true },
-  { id: 'removeMfa', title: 'Remove MFA methods', desc: 'Deletes their phones, Authenticator app and passkeys, so nothing on their devices can approve a sign-in.', on: true },
-  { id: 'autoReply', title: 'Set an automatic reply', desc: 'An out-of-office reply for internal and external senders.', on: false, exo: true },
-  { id: 'convertShared', title: 'Convert to shared mailbox', desc: 'Keeps the mailbox without a licence (up to 50 GB). Runs before licences are removed.', on: true, exo: true },
-  { id: 'hideGal', title: 'Hide from address lists', desc: 'Removes them from the global address list.', on: true, exo: true },
-  { id: 'removeGroups', title: 'Remove from all groups', desc: 'Security, Microsoft 365 and distribution groups. Dynamic and AD-synced groups are skipped.', on: true },
-  { id: 'removeLicenses', title: 'Remove licences', desc: 'Removes directly assigned licences and frees the seats.', on: true },
+  { id: 'block', short: 'Block', title: 'Block sign-in', desc: 'Stops new sign-ins straight away.', on: true },
+  { id: 'revoke', short: 'Sign out', title: 'Sign out everywhere', desc: 'Revokes sessions and refresh tokens on every device and app.', on: true },
+  { id: 'resetPassword', short: 'Password', title: 'Reset password', desc: 'Sets a random password that nobody knows.', on: true },
+  { id: 'retireDevices', short: 'Devices', title: 'Retire personal devices', desc: 'Removes company email, apps and data from their own phones and PCs in Intune. Company-owned devices are listed but left for you to reassign or wipe.', on: true },
+  { id: 'removeMfa', short: 'MFA', title: 'Remove MFA methods', desc: 'Deletes their phones, Authenticator app and passkeys, so nothing on their devices can approve a sign-in.', on: true },
+  { id: 'autoReply', short: 'Auto-reply', title: 'Set an automatic reply', desc: 'An out-of-office reply for internal and external senders.', on: false, exo: true },
+  { id: 'convertShared', short: 'Shared mailbox', title: 'Convert to shared mailbox', desc: 'Keeps the mailbox without a licence (up to 50 GB). Runs before licences are removed.', on: true, exo: true },
+  { id: 'hideGal', short: 'Hide', title: 'Hide from address lists', desc: 'Removes them from the global address list.', on: true, exo: true },
+  { id: 'removeGroups', short: 'Groups', title: 'Remove from all groups', desc: 'Security, Microsoft 365 and distribution groups. Dynamic and AD-synced groups are skipped.', on: true },
+  { id: 'removeLicenses', short: 'Licences', title: 'Remove licences', desc: 'Removes directly assigned licences and frees the seats.', on: true },
 ];
 function renderOffSteps() {
   $('#off-steps').innerHTML = OFF_STEPS.map((s) => `<label class="check-row">
@@ -5284,12 +5284,13 @@ async function onOffUser(u) {
   }
 }
 async function runOffboard() {
-  const u = offPick.get();
-  if (!u) return toast('Choose the user to offboard', 'error');
   const steps = OFF_STEPS.filter((s) => $(`#off-steps [data-step=${s.id}]`).checked);
   if (!steps.length) return toast('Choose at least one step', 'error');
-  const options = { internalMessage: $('#off-msg-int').value, externalMessage: $('#off-msg-ext').value };
-  if (steps.some((s) => s.id === 'autoReply') && !options.internalMessage.trim()) return toast('Enter the automatic reply message', 'error');
+  if (steps.some((s) => s.id === 'autoReply') && !$('#off-msg-int').value.trim()) return toast('Enter the automatic reply message', 'error');
+  if (offBulk.mode === 'many') return runOffboardBulk(steps);
+  const u = offPick.get();
+  if (!u) return toast('Choose the user to offboard', 'error');
+  const options = offOptions(u.displayName);
   if (!(await confirmModal({
     title: `Offboard ${u.displayName}?`,
     body: `These steps will run in order:<br>${steps.map((s) => `• ${esc(s.title)}`).join('<br>')}`,
@@ -5328,6 +5329,143 @@ async function runOffboard() {
   exp.classList.remove('hidden');
   exp.addEventListener('click', () => saveCsv(`offboard-${slug(u.userPrincipalName)}-${stamp()}.csv`, ['user', 'step', 'outcome', 'detail'],
     report.map(([o, t, m]) => [csvCell(u.userPrincipalName), csvCell(t), csvCell(o), csvCell(m)])));
+}
+
+// ------------------------------------------------------------------ offboarding: a list of people
+const offBulk = { mode: 'one', checked: null, key: '', stop: false, running: false };
+const offInputs = () => parseIdentifiers($('#off-list').value);
+/** The automatic reply with {name} filled in. */
+function offOptions(name) {
+  const fill = (v) => v.replace(/\{name\}/gi, name || '');
+  return { internalMessage: fill($('#off-msg-int').value), externalMessage: fill($('#off-msg-ext').value) };
+}
+function setOffMode(mode) {
+  offBulk.mode = mode;
+  $$('#off-mode button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
+  $('#off-one').classList.toggle('hidden', mode !== 'one');
+  $('#off-many').classList.toggle('hidden', mode !== 'many');
+  $('#off-results').innerHTML = '';
+  updateOffCount();
+}
+function updateOffCount() {
+  const inputs = offInputs();
+  $('#off-count').textContent = inputs.length;
+  if (offBulk.checked && offBulk.key !== inputs.join('\n').toLowerCase()) {
+    $('#off-checked').innerHTML = `<div class="alert info">${icon('info', 'sm')}<span>The list has changed. It's checked again when you start, or click Check list.</span></div>`;
+    offBulk.checked = null;
+  }
+  // Once checked, count only the people who were found.
+  const n = offBulk.checked ? offBulk.checked.filter((x) => x.found && !x.duplicate).length : inputs.length;
+  $('#off-run').lastChild.textContent = offBulk.mode === 'many' ? (n ? `Offboard ${n} ${n === 1 ? 'person' : 'people'}` : 'Offboard people') : 'Start offboarding';
+}
+async function checkOffList() {
+  const inputs = offInputs();
+  if (!inputs.length) { toast('Add at least one email address', 'error'); return null; }
+  $('#off-checked').innerHTML = '';
+  startProgress('#off-progress', 'Looking up people');
+  try {
+    offBulk.checked = await invoke('offboard_check', { inputs });
+    offBulk.key = inputs.join('\n').toLowerCase();
+    drawOffChecked();
+    updateOffCount();
+    return offBulk.checked;
+  } catch (e) {
+    $('#off-checked').innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+    return null;
+  } finally {
+    $('#off-progress').innerHTML = '';
+  }
+}
+function drawOffChecked() {
+  const list = offBulk.checked || [];
+  const found = list.filter((x) => x.found && !x.duplicate);
+  const missing = list.filter((x) => !x.found);
+  const n = (f) => found.filter(f).length;
+  const chips = (x) => [
+    x.enabled ? '' : '<span class="chip">Already blocked</span>',
+    x.synced ? '<span class="chip warn">Synced from AD</span>' : '',
+    x.userType === 'Guest' ? '<span class="chip">Guest</span>' : '',
+    x.roles?.length ? `<span class="chip warn" title="${esc(x.roles.join(', '))}">${icon('shield', 'sm')}${x.roles.length} admin role${x.roles.length > 1 ? 's' : ''}</span>` : '',
+    x.duplicate ? '<span class="chip">Listed twice: done once</span>' : '',
+  ].join('');
+  $('#off-checked').innerHTML = `
+    <div class="chip-row" style="margin-bottom:8px"><span class="chip success">${found.length} found</span>
+      ${missing.length ? `<span class="chip danger">${missing.length} not found</span>` : ''}
+      ${n((x) => x.synced) ? `<span class="chip warn">${n((x) => x.synced)} synced from AD</span>` : ''}
+      ${n((x) => x.roles?.length) ? `<span class="chip warn">${n((x) => x.roles?.length)} with admin roles</span>` : ''}</div>
+    ${n((x) => x.synced) ? `<div class="alert warn" style="margin-bottom:8px">${icon('alert', 'sm')}<span>Accounts synced from on-premises AD must be blocked and have their password reset in Active Directory; those two steps will fail for them here.</span></div>` : ''}
+    <div class="off-check-list">${list.map((x) => (x.found
+      ? `<div class="off-check-row">${avatar(x.displayName, 'sm')}<div class="txt"><b>${esc(x.displayName)}</b><span>${esc(x.userPrincipalName)}${x.jobTitle ? ' · ' + esc(x.jobTitle) : ''}</span></div><div class="chip-row">${chips(x)}</div></div>`
+      : `<div class="off-check-row bad">${icon('x', 'sm')}<div class="txt"><b class="mono">${esc(x.input)}</b><span>${esc(x.error || 'Not found')}: skipped</span></div></div>`)).join('')}</div>`;
+}
+async function runOffboardBulk(steps) {
+  let list = offBulk.checked;
+  if (!list || offBulk.key !== offInputs().join('\n').toLowerCase()) list = await checkOffList();
+  if (!list) return;
+  const people = list.filter((x) => x.found && !x.duplicate);
+  const missing = list.filter((x) => !x.found).length;
+  if (!people.length) return toast('Nobody on the list was found', 'error');
+  const roles = people.filter((x) => x.roles?.length).length;
+  const ok = await openModal({
+    title: `Offboard ${people.length} ${people.length === 1 ? 'person' : 'people'}?`,
+    body: `<div class="stack"><span>For each person, these steps run in order:<br>${steps.map((s) => `• ${esc(s.title)}`).join('<br>')}</span>
+      ${missing ? `<span class="hint">${missing} entr${missing === 1 ? 'y wasn’t' : 'ies weren’t'} found and will be skipped.</span>` : ''}
+      ${roles ? `<div class="alert warn">${icon('shield', 'sm')}<span>${roles} of them hold admin roles. Remove those in Entra too.</span></div>` : ''}
+      <span>Type <b>${people.length}</b> to confirm.</span><input type="text" id="off-confirm" autocomplete="off" /></div>`,
+    actions: [{ label: 'Cancel', value: null }, { label: 'Start offboarding', kind: 'danger', value: (m) => ($('#off-confirm', m).value.trim() === String(people.length) ? true : (toast(`Type ${people.length} to confirm`, 'error'), undefined)) }],
+  });
+  if (!ok) return;
+
+  setBusy(true);
+  offBulk.stop = false;
+  offBulk.running = true;
+  const out = $('#off-results');
+  const cell = (cls, title, ic) => `<span class="off-st ${cls}" title="${esc(title)}">${ic}</span>`;
+  out.innerHTML = `<div class="card results"><div class="results-head"><h3>Offboarding ${people.length} ${people.length === 1 ? 'person' : 'people'}</h3>
+      <span class="hint" id="off-bulk-status"></span><span class="spacer"></span>
+      <button class="btn sm ghost" data-stop>Stop after this person</button>
+      <button class="btn sm hidden" data-export>${icon('download', 'sm')}Export report</button></div>
+    <div class="table-wrap"><table class="off-grid"><thead><tr><th>Person</th>${steps.map((s) => `<th title="${esc(s.title)}">${esc(s.short)}</th>`).join('')}<th>Problems</th></tr></thead>
+    <tbody>${people.map((p, i) => `<tr data-p="${i}"><td><b>${esc(p.displayName)}</b><div class="sub">${esc(p.userPrincipalName)}</div></td>
+      ${steps.map((s) => `<td data-s="${s.id}">${cell('wait', 'Waiting', icon('dot', 'sm'))}</td>`).join('')}<td class="sub" data-problems></td></tr>`).join('')}</tbody></table></div></div>`;
+  out.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('[data-stop]', out).addEventListener('click', (e) => { offBulk.stop = true; e.target.disabled = true; e.target.textContent = 'Stopping…'; });
+
+  const report = [];
+  let done = 0, failedPeople = 0;
+  for (const [i, p] of people.entries()) {
+    if (offBulk.stop) break;
+    $('#off-bulk-status').textContent = `${i + 1} of ${people.length}: ${p.displayName}`;
+    const row = $(`tr[data-p="${i}"]`, out);
+    const problems = [];
+    for (const s of steps) {
+      const td = $(`[data-s=${s.id}]`, row);
+      td.innerHTML = cell('run', 'Running', '<span class="spinner sm"></span>');
+      try {
+        const msg = await invoke('offboard_step', { id: p.id, step: s.id, options: offOptions(p.displayName) });
+        td.innerHTML = cell('ok', msg, icon('check', 'sm'));
+        report.push([p.userPrincipalName, p.displayName, s.title, 'success', msg]);
+      } catch (e) {
+        td.innerHTML = cell('err', String(e), icon('x', 'sm'));
+        problems.push(`${s.short}: ${e}`);
+        report.push([p.userPrincipalName, p.displayName, s.title, 'failed', String(e)]);
+      }
+    }
+    $('[data-problems]', row).textContent = problems.join(' · ');
+    if (problems.length) failedPeople++;
+    done++;
+  }
+  const skipped = people.slice(done);
+  skipped.forEach((p) => steps.forEach((s) => report.push([p.userPrincipalName, p.displayName, s.title, 'not run', 'Stopped before this person'])));
+  list.filter((x) => !x.found).forEach((x) => report.push([x.input, '', '', 'not found', x.error || 'Not found']));
+  offBulk.running = false;
+  setBusy(false);
+  $('[data-stop]', out).remove();
+  $('#off-bulk-status').textContent = `${done} of ${people.length} done${skipped.length ? `, ${skipped.length} not started` : ''}${failedPeople ? ` · ${failedPeople} with problems` : ''}`;
+  toast(failedPeople ? `Offboarding finished: ${failedPeople} of ${done} had a failed step` : `Offboarded ${done} ${done === 1 ? 'person' : 'people'}`, failedPeople ? 'error' : 'success');
+  const exp = $('[data-export]', out);
+  exp.classList.remove('hidden');
+  exp.addEventListener('click', () => saveCsv(`offboard-${people.length}-people-${stamp()}.csv`, ['user', 'name', 'step', 'outcome', 'detail'], report.map((r) => r.map((c) => csvCell(c)))));
 }
 
 // ------------------------------------------------------------------ sign-in logs
@@ -6076,6 +6214,11 @@ async function init() {
   renderOffSteps();
   $('#off-steps').addEventListener('change', syncOoo);
   $('#off-run').addEventListener('click', runOffboard);
+  $('#off-mode').addEventListener('click', (e) => { const b = e.target.closest('[data-mode]'); if (b && !offBulk.running) setOffMode(b.dataset.mode); });
+  $('#off-list').addEventListener('input', updateOffCount);
+  $('#off-import').addEventListener('click', () => importUsersCsv($('#off-list'), updateOffCount));
+  $('#off-clear').addEventListener('click', () => { $('#off-list').value = ''; offBulk.checked = null; $('#off-checked').innerHTML = ''; updateOffCount(); });
+  $('#off-check').addEventListener('click', checkOffList);
 
   // activity log
   $('#audit-filter').addEventListener('input', drawAudit);
