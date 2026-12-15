@@ -83,6 +83,7 @@ fn main() {
             users::reset_password,
             users::revoke_sessions,
             offboard::offboard_step,
+            offboard::offboard_check,
             signins::get_sign_ins,
             signins::sign_in_health,
             signins::dismiss_user_risk,

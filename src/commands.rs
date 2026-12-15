@@ -150,7 +150,7 @@ pub(crate) fn pick_single(body: &Value) -> Res<Value> {
 
 /// Resolves UPNs, email addresses, object IDs or mail nicknames to user objects.
 pub(crate) async fn resolve_users(app: &AppHandle, state: &AppState, op: &str, inputs: &[String]) -> Vec<Res<Value>> {
-    let sel = "$select=id,displayName,userPrincipalName,mail,userType,usageLocation,assignedLicenses";
+    let sel = "$select=id,displayName,userPrincipalName,mail,userType,usageLocation,assignedLicenses,accountEnabled,onPremisesSyncEnabled,jobTitle";
     let total = inputs.len();
     let items: Vec<BatchItem> = inputs
         .iter()
