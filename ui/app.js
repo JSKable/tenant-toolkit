@@ -5305,6 +5305,8 @@ async function runOffboard() {
       <div class="txt"><b>${esc(s.title)}</b><div>Waiting</div></div></div>`).join('')}</div></div>`;
   out.scrollIntoView({ behavior: 'smooth', block: 'start' });
   const report = [];
+  const rec = offRecord(u);
+  rec.before = await offSnapshot(u.id);
   for (const s of steps) {
     const row = $(`[data-run=${s.id}]`, out);
     row.querySelector('.st').innerHTML = '<span class="spinner sm"></span>';
@@ -5315,21 +5317,67 @@ async function runOffboard() {
       row.querySelector('.st').innerHTML = icon('check', 'sm');
       row.querySelector('.txt div').textContent = msg;
       report.push(['success', s.title, msg]);
+      rec.steps[s.id] = { ok: true, msg };
     } catch (e) {
       row.classList.add('err');
       row.querySelector('.st').innerHTML = icon('x', 'sm');
       row.querySelector('.txt div').textContent = String(e);
       report.push(['failed', s.title, String(e)]);
+      rec.steps[s.id] = { ok: false, msg: String(e) };
     }
   }
+  rec.after = await offSnapshot(u.id);
   setBusy(false);
   const failed = report.filter((r) => r[0] === 'failed').length;
+  rec.result = failed ? 'Completed with problems' : 'Completed';
   toast(failed ? `Offboarding finished with ${failed} failed step${failed > 1 ? 's' : ''}` : `Offboarded ${u.displayName}`, failed ? 'error' : 'success');
   const exp = $('[data-export]', out);
   exp.classList.remove('hidden');
-  exp.addEventListener('click', () => saveCsv(`offboard-${slug(u.userPrincipalName)}-${stamp()}.csv`, ['user', 'step', 'outcome', 'detail'],
-    report.map(([o, t, m]) => [csvCell(u.userPrincipalName), csvCell(t), csvCell(o), csvCell(m)])));
+  exp.addEventListener('click', () => saveOffReport([rec], `offboard-${slug(u.userPrincipalName)}-${stamp()}.csv`));
 }
+
+// ------------------------------------------------------------------ offboarding report (one row per account)
+/** The account as it is now (groups, licences, roles, manager); null if it can't be read. */
+async function offSnapshot(id) {
+  try { return await invoke('get_user_details', { id }); } catch { return null; }
+}
+function offRecord(p) {
+  return { upn: p.userPrincipalName, name: p.displayName, id: p.id, startedAt: new Date(), by: app.session?.userPrincipalName || '', steps: {}, before: null, after: null, result: '' };
+}
+const licNames = (d) => (d?.licenses || []).map((l) => skuName(l.skuPartNumber));
+const groupNames = (d) => (d?.groups || []).map((g) => g.displayName);
+const minus = (a, b) => a.filter((x) => !b.includes(x));
+const OFF_REPORT_HEAD = ['UserPrincipalName', 'DisplayName', 'JobTitle', 'Department', 'Manager', 'OffboardedAt', 'OffboardedBy', 'Result', 'SignInNow',
+  ...OFF_STEPS.map((s) => s.title),
+  'LicencesBefore', 'LicencesRemoved', 'LicencesStillAssigned', 'GroupsBefore', 'GroupsRemoved', 'GroupsStillMember', 'AdminRolesStillHeld', 'Problems'];
+function offReportRow(r) {
+  const u = r.before?.user || {};
+  const after = r.after;
+  const join = (a) => a.join('; ');
+  const stillLic = (after?.licenses || []).map((l) => `${skuName(l.skuPartNumber)}${l.viaGroup && !l.direct ? ' (via group)' : ''}`);
+  const problems = Object.entries(r.steps).filter(([, v]) => v && !v.ok).map(([k, v]) => `${OFF_STEPS.find((s) => s.id === k)?.short}: ${v.msg}`);
+  if (r.before && !r.after && r.result !== 'Not found') problems.push("Couldn't read the account after offboarding");
+  const stepCell = (s) => {
+    const v = r.steps[s.id];
+    if (r.result === 'Not found') return '';
+    if (v === undefined) return 'Not selected';
+    if (v === null) return 'Not run (stopped)';
+    return v.ok ? v.msg : `Failed: ${v.msg}`;
+  };
+  return [
+    r.upn, r.name, u.jobTitle || '', u.department || '', r.before?.manager ? `${r.before.manager.displayName} (${r.before.manager.userPrincipalName})` : '',
+    r.result === 'Not found' ? '' : reportDate(r.startedAt.toISOString()), r.by, r.result,
+    after ? (after.user.accountEnabled ? 'Enabled' : 'Blocked') : '',
+    ...OFF_STEPS.map(stepCell),
+    join(licNames(r.before)), after ? join(minus(licNames(r.before), licNames(after))) : '', after ? join(stillLic) : '',
+    r.before ? String(groupNames(r.before).length) : '', after ? join(minus(groupNames(r.before), groupNames(after))) : '', after ? join(groupNames(after)) : '',
+    after ? join(after.roles || []) : '', join(problems),
+  ].map((c) => csvCell(c));
+}
+function saveOffReport(records, fileName) {
+  return saveCsv(fileName, OFF_REPORT_HEAD, records.map(offReportRow));
+}
+
 
 // ------------------------------------------------------------------ offboarding: a list of people
 const offBulk = { mode: 'one', checked: null, key: '', stop: false, running: false };
@@ -5424,6 +5472,7 @@ async function runOffboardBulk(steps) {
   out.innerHTML = `<div class="card results"><div class="results-head"><h3>Offboarding ${people.length} ${people.length === 1 ? 'person' : 'people'}</h3>
       <span class="hint" id="off-bulk-status"></span><span class="spacer"></span>
       <button class="btn sm ghost" data-stop>Stop after this person</button>
+      <button class="btn sm ghost hidden" data-steplog>${icon('list', 'sm')}Step log</button>
       <button class="btn sm hidden" data-export>${icon('download', 'sm')}Export report</button></div>
     <div class="table-wrap"><table class="off-grid"><thead><tr><th>Person</th>${steps.map((s) => `<th title="${esc(s.title)}">${esc(s.short)}</th>`).join('')}<th>Problems</th></tr></thead>
     <tbody>${people.map((p, i) => `<tr data-p="${i}"><td><b>${esc(p.displayName)}</b><div class="sub">${esc(p.userPrincipalName)}</div></td>
@@ -5432,9 +5481,14 @@ async function runOffboardBulk(steps) {
   $('[data-stop]', out).addEventListener('click', (e) => { offBulk.stop = true; e.target.disabled = true; e.target.textContent = 'Stopping…'; });
 
   const report = [];
+  const records = people.map((p) => { const r = offRecord(p); steps.forEach((s) => { r.steps[s.id] = null; }); r.result = 'Not started (stopped)'; return r; });
   let done = 0, failedPeople = 0;
   for (const [i, p] of people.entries()) {
     if (offBulk.stop) break;
+    const rec = records[i];
+    rec.startedAt = new Date();
+    $('#off-bulk-status').textContent = `${i + 1} of ${people.length}: ${p.displayName} (reading account)`;
+    rec.before = await offSnapshot(p.id);
     $('#off-bulk-status').textContent = `${i + 1} of ${people.length}: ${p.displayName}`;
     const row = $(`tr[data-p="${i}"]`, out);
     const problems = [];
@@ -5445,19 +5499,27 @@ async function runOffboardBulk(steps) {
         const msg = await invoke('offboard_step', { id: p.id, step: s.id, options: offOptions(p.displayName) });
         td.innerHTML = cell('ok', msg, icon('check', 'sm'));
         report.push([p.userPrincipalName, p.displayName, s.title, 'success', msg]);
+        rec.steps[s.id] = { ok: true, msg };
       } catch (e) {
         td.innerHTML = cell('err', String(e), icon('x', 'sm'));
         problems.push(`${s.short}: ${e}`);
         report.push([p.userPrincipalName, p.displayName, s.title, 'failed', String(e)]);
+        rec.steps[s.id] = { ok: false, msg: String(e) };
       }
     }
     $('[data-problems]', row).textContent = problems.join(' · ');
+    $('#off-bulk-status').textContent = `${i + 1} of ${people.length}: ${p.displayName} (checking the result)`;
+    rec.after = await offSnapshot(p.id);
+    rec.result = problems.length ? 'Completed with problems' : 'Completed';
     if (problems.length) failedPeople++;
     done++;
   }
   const skipped = people.slice(done);
   skipped.forEach((p) => steps.forEach((s) => report.push([p.userPrincipalName, p.displayName, s.title, 'not run', 'Stopped before this person'])));
-  list.filter((x) => !x.found).forEach((x) => report.push([x.input, '', '', 'not found', x.error || 'Not found']));
+  list.filter((x) => !x.found).forEach((x) => {
+    report.push([x.input, '', '', 'not found', x.error || 'Not found']);
+    records.push({ ...offRecord({ userPrincipalName: x.input, displayName: '' }), result: 'Not found', steps: {} });
+  });
   offBulk.running = false;
   setBusy(false);
   $('[data-stop]', out).remove();
@@ -5465,7 +5527,10 @@ async function runOffboardBulk(steps) {
   toast(failedPeople ? `Offboarding finished: ${failedPeople} of ${done} had a failed step` : `Offboarded ${done} ${done === 1 ? 'person' : 'people'}`, failedPeople ? 'error' : 'success');
   const exp = $('[data-export]', out);
   exp.classList.remove('hidden');
-  exp.addEventListener('click', () => saveCsv(`offboard-${people.length}-people-${stamp()}.csv`, ['user', 'name', 'step', 'outcome', 'detail'], report.map((r) => r.map((c) => csvCell(c)))));
+  exp.addEventListener('click', () => saveOffReport(records, `offboard-report-${people.length}-people-${stamp()}.csv`));
+  const log = $('[data-steplog]', out);
+  log.classList.remove('hidden');
+  log.addEventListener('click', () => saveCsv(`offboard-step-log-${stamp()}.csv`, ['user', 'name', 'step', 'outcome', 'detail'], report.map((r) => r.map((c) => csvCell(c)))));
 }
 
 // ------------------------------------------------------------------ sign-in logs

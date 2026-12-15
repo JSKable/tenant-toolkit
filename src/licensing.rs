@@ -29,7 +29,7 @@ pub async fn list_skus(state: State<'_, AppState>) -> Res<Vec<Value>> {
     Ok(out)
 }
 
-async fn sku_names(state: &AppState) -> HashMap<String, String> {
+pub(crate) async fn sku_names(state: &AppState) -> HashMap<String, String> {
     graph::get(state, "/subscribedSkus?$select=skuId,skuPartNumber")
         .await
         .ok()
