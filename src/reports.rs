@@ -544,7 +544,16 @@ fn evaluate(
             .flat_map(|(st, p)| p.settings.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(move |(k, v)| (k, v, s(st, "state"), p.name.clone())))
             .collect();
         if mine.is_empty() {
-            results.insert(id, if applied.is_empty() { "No compliance policy applies".to_string() } else { "Not checked by policy".to_string() });
+            let mut r = if applied.is_empty() { "No compliance policy applies".to_string() } else { "Not checked by policy".to_string() };
+            // Say what the device reports, so the gap in the policy doesn't read as a failure.
+            if id == "encryption" {
+                match device["isEncrypted"].as_bool() {
+                    Some(true) => r.push_str(" (device reports encrypted)"),
+                    Some(false) => r.push_str(" (device reports not encrypted)"),
+                    None => {}
+                }
+            }
+            results.insert(id, r);
             continue;
         }
 
@@ -566,8 +575,9 @@ fn evaluate(
             continue;
         }
 
-        // 2. Every policy that checks this passes: so does the check.
-        if mine.iter().all(|(_, _, st, _)| matches!(st.as_str(), "compliant" | "remediated")) {
+        // 2. Every policy that checks this passes, or the device is compliant overall
+        //    (which it can't be while a required setting fails): so does the check.
+        if s(device, "complianceState") == "compliant" || mine.iter().all(|(_, _, st, _)| matches!(st.as_str(), "compliant" | "remediated")) {
             results.insert(id, "Compliant".to_string());
             continue;
         }
@@ -662,8 +672,9 @@ async fn setting_states_by_device(st: &AppState, run: &Run<'_>) -> Result<HashMa
 /// The five checks for one device, for its device page: the same logic as the report,
 /// with Intune's per-setting data read for just this device (best effort).
 pub(crate) async fn device_checks(st: &AppState, device: &Value, states: &[Value]) -> Value {
+    let policies_path = format!("{BETA}/deviceManagement/deviceCompliancePolicies?$top=999");
     let (policy_list, summaries) = tokio::join!(
-        graph::get_all(st, "/deviceManagement/deviceCompliancePolicies?$top=999", false, 2000),
+        graph::get_all(st, &policies_path, false, 2000),
         graph::get_all(st, "/deviceManagement/deviceCompliancePolicySettingStateSummaries?$top=999", false, 2000),
     );
     let policies: HashMap<String, Policy> = match policy_list {
@@ -706,9 +717,11 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     run.progress("Reading devices and compliance policies…");
     let sel = "id,deviceName,userPrincipalName,userDisplayName,serialNumber,operatingSystem,osVersion,complianceState,isEncrypted,lastSyncDateTime,managedDeviceOwnerType,joinType,model,manufacturer";
     let devices_path = format!("{BETA}{DEVICES}?$select={sel}&$top=1000");
+    // Beta: v1.0 leaves out the Defender, antivirus and firewall settings of Windows policies.
+    let policies_path = format!("{BETA}/deviceManagement/deviceCompliancePolicies?$top=999");
     let (devices, policy_list) = tokio::join!(
         graph::get_all(st, &devices_path, false, 50_000),
-        graph::get_all(st, "/deviceManagement/deviceCompliancePolicies?$top=999", false, 2000),
+        graph::get_all(st, &policies_path, false, 2000),
     );
     let devices = devices.map_err(hint)?;
     let mut notes: Vec<String> = Vec::new();
@@ -764,7 +777,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
                 None => (CHECKS.iter().map(|(id, _, _)| (*id, "Couldn't read".to_string())).collect(), vec![], vec![]),
             };
             for (id, v) in &checks {
-                if v == "Not checked by policy" {
+                if v.starts_with("Not checked by policy") {
                     *not_checked.entry(id).or_default() += 1;
                 }
             }
@@ -881,6 +894,26 @@ mod tests {
         assert_eq!(c["protection"], "Not compliant: Firewall off");
         assert_eq!(c["password"], "Compliant");
         assert!(issues.contains(&"Firewall off".to_string()));
+    }
+
+    #[test]
+    fn compliant_device_passes_checks_its_policy_includes() {
+        // Intune's per-policy result can lag or read oddly; a device compliant overall passes every required setting.
+        let d = json!({ "osVersion": "26.5.2 (25F84)", "isEncrypted": true, "complianceState": "compliant" });
+        let (c, issues, _) = evaluate(&d, &states("unknown"), &mac_policy(), None);
+        assert_eq!(c["password"], "Compliant");
+        assert_eq!(c["protection"], "Compliant");
+        assert_eq!(c["screenlock"], "Not checked by policy");
+        assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn encryption_not_in_policy_says_what_the_device_reports() {
+        let mut pols = mac_policy();
+        pols.get_mut("p-mac").unwrap().settings.retain(|(k, _)| k != "storagerequireencryption");
+        let d = json!({ "osVersion": "26.5.2", "isEncrypted": true, "complianceState": "compliant" });
+        let (c, _, _) = evaluate(&d, &states("compliant"), &pols, None);
+        assert_eq!(c["encryption"], "Not checked by policy (device reports encrypted)");
     }
 
     #[test]
