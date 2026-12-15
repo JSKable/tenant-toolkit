@@ -3360,6 +3360,16 @@ async function runChecksReport(m) {
     status.innerHTML = `${(r.notes || []).map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
       <table class="check-summary"><thead><tr><th>Check</th><th>Compliant</th><th>Not compliant</th><th>Other</th></tr></thead><tbody>${summary}</tbody></table>
       <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${r.rows.filter((d) => d.compliance === 'Compliant').length} compliant overall. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+    if (r.diagnostics) {
+      status.insertAdjacentHTML('beforeend', `<div class="mt-row" style="margin-top:8px"><span class="hint">A result looks wrong? Save the raw Intune data behind this report and send it to whoever supports Tenant Toolkit. It has no user names or serial numbers.</span>
+        <button class="btn sm ghost" data-diag>${icon('download', 'sm')}Save diagnostics</button></div>`);
+      $('[data-diag]', status).addEventListener('click', async () => {
+        try {
+          const path = await invoke('save_text_file', { fileName: `${tenant}-compliance-diagnostics-${stamp()}.json`, content: JSON.stringify(r.diagnostics, null, 2) });
+          if (path) toast(`Saved ${path}`, 'success');
+        } catch (e) { toast(String(e), 'error'); }
+      });
+    }
     $('.row', m)?.scrollIntoView({ block: 'end', behavior: 'smooth' });
   } catch (e) {
     stop();

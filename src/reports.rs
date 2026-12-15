@@ -472,7 +472,31 @@ fn configured(key: &str, v: &Value) -> bool {
 #[derive(Default, Debug)]
 struct Policy {
     name: String,
+    /// "windows", "macos" or "" (other platforms).
+    platform: &'static str,
     settings: Vec<(String, Value)>,
+}
+
+fn platform_of_policy(odata_type: &str) -> &'static str {
+    let t = odata_type.to_lowercase();
+    if t.contains("windows10") {
+        "windows"
+    } else if t.contains("macos") {
+        "macos"
+    } else {
+        ""
+    }
+}
+
+fn platform_of_device(d: &Value) -> &'static str {
+    let os = s(d, "operatingSystem").to_lowercase();
+    if os.contains("windows") {
+        "windows"
+    } else if os.contains("mac") {
+        "macos"
+    } else {
+        ""
+    }
 }
 
 fn read_policy(p: &Value) -> Policy {
@@ -486,7 +510,7 @@ fn read_policy(p: &Value) -> Policy {
                 .collect()
         })
         .unwrap_or_default();
-    Policy { name: s(p, "displayName"), settings }
+    Policy { name: s(p, "displayName"), platform: platform_of_policy(&s(p, "@odata.type")), settings }
 }
 
 /// "15.6.1 (24G90)" -> [15, 6, 1]; "10.0.26100.2314" -> [10, 0, 26100, 2314].
@@ -509,6 +533,7 @@ fn policy_state_label(state: &str) -> &'static str {
         "error" => "Error",
         "conflict" => "Conflict",
         "remediated" => "Remediated",
+        "notApplicable" | "notAssigned" => "Not reported",
         _ => "Not evaluated yet",
     }
 }
@@ -522,13 +547,18 @@ fn evaluate(
     policies: &HashMap<String, Policy>,
     setting_states: Option<&HashMap<String, Vec<String>>>,
 ) -> (HashMap<&'static str, String>, Vec<String>, Vec<String>) {
-    // Policies the device is actually evaluated against (Intune also lists ones for other platforms as not applicable).
+    // Policies the device is evaluated against. Intune lists policies for other platforms as
+    // not applicable; a policy for the device's own platform counts even when Intune
+    // (sometimes, mid re-evaluation) reports it as not applicable.
+    let platform = platform_of_device(device);
     let applied: Vec<(&Value, Option<&Policy>)> = states
         .iter()
-        .filter(|st| !matches!(s(st, "state").as_str(), "notApplicable" | "notAssigned"))
         .map(|st| {
             let pol = policies.get(&s(st, "id")).or_else(|| policies.values().find(|p| p.name == s(st, "displayName")));
             (st, pol)
+        })
+        .filter(|(st, pol)| {
+            !matches!(s(st, "state").as_str(), "notApplicable" | "notAssigned") || pol.is_some_and(|p| !platform.is_empty() && p.platform == platform)
         })
         .collect();
     // A device compliant overall passes all its policies, whatever Intune's per-policy result says so far.
@@ -546,7 +576,14 @@ fn evaluate(
         let mine: Vec<(&String, &Value, String, String)> = applied
             .iter()
             .filter_map(|(st, pol)| pol.map(|p| (st, p)))
-            .flat_map(|(st, p)| p.settings.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(move |(k, v)| (k, v, s(st, "state"), p.name.clone())))
+            .flat_map(|(st, p)| {
+                // An own-platform policy Intune reports as not applicable: its result is unknown.
+                let state = match s(st, "state").as_str() {
+                    "notApplicable" | "notAssigned" => "unknown".to_string(),
+                    other => other.to_string(),
+                };
+                p.settings.iter().filter(|(k, _)| keys.contains(&k.as_str())).map(move |(k, v)| (k, v, state.clone(), p.name.clone()))
+            })
             .collect();
         if mine.is_empty() {
             let mut r = if applied.is_empty() { "No compliance policy applies".to_string() } else { "Not checked by policy".to_string() };
@@ -640,12 +677,15 @@ fn evaluate(
             }
         }
     }
-    // Policies that fail for a reason none of the checks explains.
+    // Policies that fail for a reason none of the checks explains (none, if the device is compliant).
     for (st, _) in &applied {
         let name = s(st, "displayName");
-        if bad_state(&s(st, "state")) && !explained_policies.contains(&name) {
+        if !device_ok && bad_state(&s(st, "state")) && !explained_policies.contains(&name) {
             issues.insert(format!("{name}: not compliant"));
         }
+    }
+    if !device_ok && s(device, "complianceState") == "noncompliant" && issues.is_empty() {
+        issues.insert("Intune hasn't reported which policy or setting failed".to_string());
     }
     (results, issues.into_iter().collect(), policy_list)
 }
@@ -730,6 +770,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     );
     let devices = devices.map_err(hint)?;
     let mut notes: Vec<String> = Vec::new();
+    let raw_policies = policy_list.as_ref().map(|l| Value::Array(l.clone())).unwrap_or_else(|e| Value::String(e.clone()));
     let policies: HashMap<String, Policy> = match policy_list {
         Ok(list) => list.iter().map(|p| (s(p, "id"), read_policy(p))).collect(),
         Err(e) => {
@@ -812,9 +853,24 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
             notes.push(format!("{label} isn't checked for {n} of {} devices (their compliance policy doesn't include it).", rows.len()));
         }
     }
+    // Raw data behind the report, to work out a result that looks wrong. No user names or serials.
+    let v1_policies = graph::get_all(st, "/deviceManagement/deviceCompliancePolicies?$top=999", false, 2000).await;
+    let diagnostics = json!({
+        "generated": Utc::now().to_rfc3339(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "policiesBeta": raw_policies,
+        "policiesV1": v1_policies.map(Value::Array).unwrap_or_else(Value::String),
+        "readAs": policies.iter().map(|(id, p)| json!({ "id": id, "name": p.name, "platform": p.platform, "settings": p.settings.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>() })).collect::<Vec<_>>(),
+        "devices": chosen.iter().zip(states.iter()).map(|(d, pol)| json!({
+            "id": s(d, "id"), "deviceName": s(d, "deviceName"), "operatingSystem": s(d, "operatingSystem"), "osVersion": s(d, "osVersion"),
+            "complianceState": s(d, "complianceState"), "isEncrypted": d["isEncrypted"], "lastSyncDateTime": d["lastSyncDateTime"],
+            "policyStates": pol, "perSetting": per_setting.get(&s(d, "id")),
+        })).collect::<Vec<_>>(),
+        "perSettingDevices": per_setting.len(),
+    });
     let who = state.who().await;
     crate::audit::record(&app, &who, "Export compliance checks report", &who.tenant_name, true, &format!("{} of {total} devices ({scope})", rows.len()));
-    Ok(json!({ "rows": rows, "total": total, "notes": notes }))
+    Ok(json!({ "rows": rows, "total": total, "notes": notes, "diagnostics": diagnostics }))
 }
 
 #[cfg(test)]
@@ -920,6 +976,41 @@ mod tests {
         let d = json!({ "osVersion": "26.5.2", "isEncrypted": true, "complianceState": "compliant" });
         let (c, _, _) = evaluate(&d, &states("compliant"), &pols, None);
         assert_eq!(c["encryption"], "Not checked by policy (device reports encrypted)");
+    }
+
+    #[test]
+    fn own_platform_policy_reported_not_applicable_still_counts() {
+        // MacBook Air: compliant, but Intune listed its macOS policy as not applicable.
+        let s_na = vec![
+            json!({ "id": "p-mac", "displayName": "CP-BYOD-macOS", "state": "notApplicable" }),
+            json!({ "id": "p-def", "displayName": "Default Device Compliance Policy", "state": "compliant" }),
+        ];
+        let ok = json!({ "operatingSystem": "macOS", "osVersion": "26.6.2", "isEncrypted": true, "complianceState": "compliant" });
+        let (c, issues, applied) = evaluate(&ok, &s_na, &mac_policy(), None);
+        assert_eq!(c["password"], "Compliant");
+        assert_eq!(c["updates"], "Compliant");
+        assert!(issues.is_empty());
+        assert_eq!(applied[0], "CP-BYOD-macOS (Compliant)");
+        // Same, but not compliant: nothing to go on except the device's own OS version.
+        let bad = json!({ "operatingSystem": "macOS", "osVersion": "26.6.2", "isEncrypted": true, "complianceState": "noncompliant" });
+        let (c, issues, applied) = evaluate(&bad, &s_na, &mac_policy(), None);
+        assert_eq!(c["password"], "Not evaluated yet");
+        assert_eq!(c["updates"], "Compliant");
+        assert_eq!(issues, ["Intune hasn't reported which policy or setting failed"]);
+        assert_eq!(applied[0], "CP-BYOD-macOS (Not reported)");
+        // A Windows device never picks up the macOS policy.
+        let win = json!({ "operatingSystem": "Windows", "osVersion": "10.0.26300.1", "complianceState": "compliant" });
+        let (c, _, applied) = evaluate(&win, &s_na, &mac_policy(), None);
+        assert_eq!(c["password"], "Not checked by policy");
+        assert_eq!(applied, ["Default Device Compliance Policy (Compliant)"]);
+    }
+
+    #[test]
+    fn compliant_device_lists_no_failures() {
+        // MMSUR-593857: compliant overall while Intune still has the policy as not compliant.
+        let d = json!({ "operatingSystem": "macOS", "osVersion": "26.1", "isEncrypted": true, "complianceState": "compliant" });
+        let (_, issues, _) = evaluate(&d, &states("nonCompliant"), &mac_policy(), None);
+        assert!(issues.is_empty());
     }
 
     #[test]
