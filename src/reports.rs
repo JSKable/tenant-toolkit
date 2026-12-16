@@ -398,7 +398,7 @@ const CHECKS: [(&str, &str, &[&str]); 5] = [
     ("protection", "Endpoint protection", &[
         "defenderenabled", "antivirusrequired", "antispywarerequired", "rtpenabled", "signatureoutofdate", "defenderversion",
         "devicethreatprotectionenabled", "devicethreatprotectionrequiredsecuritylevel", "activefirewallrequired", "firewallenabled",
-        "gatekeeperallowedappsource", "systemintegrityprotectionenabled",
+        "gatekeeperallowedappsource", "systemintegrityprotectionenabled", "devicecompliancepolicyscript",
     ]),
     ("password", "Password complexity", &[
         "passwordrequired", "passwordminimumlength", "passwordrequiredtype", "passwordminimumcharactersetcount", "passwordblocksimple",
@@ -409,6 +409,8 @@ const CHECKS: [(&str, &str, &[&str]); 5] = [
 
 /// Settings of the built-in Default Device Compliance Policy, which fail a device for reasons outside the five checks.
 const DEFAULT_POLICY_KEYS: [&str; 4] = ["requireremaincontact", "hascompliancepolicy", "requiredeviceinventory", "requireuserexistence"];
+
+const NO_OWN_POLICY: &str = "Not evaluated: no Windows or macOS compliance policy reported for this device yet";
 
 fn check_of(key: &str) -> Option<&'static str> {
     CHECKS.iter().find(|(_, _, keys)| keys.contains(&key)).map(|(id, _, _)| *id)
@@ -437,6 +439,7 @@ fn setting_label(key: &str) -> String {
         "devicethreatprotectionenabled" | "devicethreatprotectionrequiredsecuritylevel" => "Defender for Endpoint risk too high".into(),
         "activefirewallrequired" | "firewallenabled" => "Firewall off".into(),
         "gatekeeperallowedappsource" => "Gatekeeper not set to the required app sources".into(),
+        "devicecompliancepolicyscript" => "Custom compliance check failed (e.g. Defender health)".into(),
         "systemintegrityprotectionenabled" => "System Integrity Protection off".into(),
         "passwordrequired" => "No password required".into(),
         "passwordminimumlength" => "Password too short".into(),
@@ -464,6 +467,8 @@ fn configured(key: &str, v: &Value) -> bool {
         Value::Number(n) => n.as_f64().unwrap_or(0.0) > 0.0,
         Value::String(x) => !x.is_empty() && !matches!(x.as_str(), "deviceDefault" | "notConfigured" | "unavailable" | "notSet"),
         Value::Array(a) => key == "validoperatingsystembuildranges" && !a.is_empty(),
+        // Custom compliance (a script and rules), e.g. Defender health on macOS.
+        Value::Object(_) => key == "devicecompliancepolicyscript",
         _ => false,
     }
 }
@@ -586,7 +591,15 @@ fn evaluate(
             })
             .collect();
         if mine.is_empty() {
-            let mut r = if applied.is_empty() { "No compliance policy applies".to_string() } else { "Not checked by policy".to_string() };
+            let own = applied.iter().any(|(_, pol)| pol.is_some_and(|p| !platform.is_empty() && p.platform == platform));
+            let mut r = if applied.is_empty() {
+                "No compliance policy applies".to_string()
+            } else if !own && !platform.is_empty() {
+                // Only the Default policy: Intune hasn't evaluated the device against a Windows or macOS policy.
+                NO_OWN_POLICY.to_string()
+            } else {
+                "Not checked by policy".to_string()
+            };
             // Say what the device reports, so the gap in the policy doesn't read as a failure.
             if id == "encryption" {
                 match device["isEncrypted"].as_bool() {
@@ -665,8 +678,14 @@ fn evaluate(
             results.insert(id, "Not evaluated yet".to_string());
             continue;
         }
-        let failing_policies: std::collections::BTreeSet<String> = mine.iter().filter(|(_, _, st, _)| bad_state(st)).map(|(_, _, _, n)| n.clone()).collect();
-        results.insert(id, format!("Unknown: {} is not compliant, but Intune doesn't say which setting failed", failing_policies.into_iter().collect::<Vec<_>>().join(", ")));
+        let failing: Vec<String> = mine
+            .iter()
+            .filter(|(_, _, st, _)| bad_state(st))
+            .map(|(_, _, st, n)| if st == "nonCompliant" { format!("{n} is not compliant") } else { format!("{n} reported an error") })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        results.insert(id, format!("Unknown: {}, but Intune doesn't say which setting", failing.join("; ")));
     }
     // Default Device Compliance Policy failures (not checked in, no policy, user gone).
     if let Some(m) = setting_states {
@@ -681,11 +700,20 @@ fn evaluate(
     for (st, _) in &applied {
         let name = s(st, "displayName");
         if !device_ok && bad_state(&s(st, "state")) && !explained_policies.contains(&name) {
-            issues.insert(format!("{name}: not compliant"));
+            issues.insert(if s(st, "state") == "nonCompliant" {
+                format!("{name}: not compliant")
+            } else {
+                format!("{name}: Intune reported an error evaluating this policy")
+            });
         }
     }
     if !device_ok && s(device, "complianceState") == "noncompliant" && issues.is_empty() {
-        issues.insert("Intune hasn't reported which policy or setting failed".to_string());
+        let own = applied.iter().any(|(_, pol)| pol.is_some_and(|p| !platform.is_empty() && p.platform == platform));
+        issues.insert(if own || platform.is_empty() {
+            "Intune hasn't reported which policy or setting failed".to_string()
+        } else {
+            "Intune hasn't evaluated this device against its Windows or macOS compliance policy yet: sync it and check again".to_string()
+        });
     }
     (results, issues.into_iter().collect(), policy_list)
 }
@@ -814,6 +842,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     run.check()?;
 
     let mut not_checked: HashMap<&str, usize> = HashMap::new();
+    let mut not_evaluated = 0usize;
     let rows: Vec<Value> = chosen
         .iter()
         .zip(states.iter())
@@ -822,6 +851,9 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
                 Some(p) => evaluate(d, p, &policies, per_setting.get(&s(d, "id"))),
                 None => (CHECKS.iter().map(|(id, _, _)| (*id, "Couldn't read".to_string())).collect(), vec![], vec![]),
             };
+            if checks.values().any(|v| v.starts_with(NO_OWN_POLICY)) {
+                not_evaluated += 1;
+            }
             for (id, v) in &checks {
                 if v.starts_with("Not checked by policy") {
                     *not_checked.entry(id).or_default() += 1;
@@ -844,6 +876,12 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
 
     if failed > 0 {
         notes.push(format!("Couldn't read the compliance results of {failed} devices."));
+    }
+    if not_evaluated > 0 {
+        notes.push(format!(
+            "{not_evaluated} {} been evaluated against a Windows or macOS compliance policy yet (Intune only lists the Default policy). Sync from Intune, wait for the check-in, and run the report again.",
+            if not_evaluated == 1 { "device hasn't" } else { "devices haven't" }
+        ));
     }
     for (id, label, _) in CHECKS {
         let n = not_checked.get(id).copied().unwrap_or(0);
@@ -1001,7 +1039,7 @@ mod tests {
         // A Windows device never picks up the macOS policy.
         let win = json!({ "operatingSystem": "Windows", "osVersion": "10.0.26300.1", "complianceState": "compliant" });
         let (c, _, applied) = evaluate(&win, &s_na, &mac_policy(), None);
-        assert_eq!(c["password"], "Not checked by policy");
+        assert_eq!(c["password"], NO_OWN_POLICY);
         assert_eq!(applied, ["Default Device Compliance Policy (Compliant)"]);
     }
 
