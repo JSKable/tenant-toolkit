@@ -570,7 +570,12 @@ fn evaluate(
     let device_ok = s(device, "complianceState") == "compliant";
     let policy_list: Vec<String> = applied
         .iter()
-        .map(|(st, _)| format!("{} ({})", s(st, "displayName"), if device_ok { "Compliant" } else { policy_state_label(&s(st, "state")) }))
+        .map(|(st, _)| {
+            // An error or conflict is still shown: Intune hasn't actually evaluated that policy.
+            let state = s(st, "state");
+            let label = if device_ok && !matches!(state.as_str(), "error" | "conflict") { "Compliant" } else { policy_state_label(&state) };
+            format!("{} ({label})", s(st, "displayName"))
+        })
         .collect();
 
     let mut results = HashMap::new();
@@ -1047,8 +1052,13 @@ mod tests {
     fn compliant_device_lists_no_failures() {
         // MMSUR-593857: compliant overall while Intune still has the policy as not compliant.
         let d = json!({ "operatingSystem": "macOS", "osVersion": "26.1", "isEncrypted": true, "complianceState": "compliant" });
-        let (_, issues, _) = evaluate(&d, &states("nonCompliant"), &mac_policy(), None);
+        let (_, issues, list) = evaluate(&d, &states("nonCompliant"), &mac_policy(), None);
         assert!(issues.is_empty());
+        assert!(list.iter().all(|p| p.ends_with("(Compliant)")));
+        // A policy error is still shown in the list, without making the device fail.
+        let (_, issues, list) = evaluate(&d, &states("error"), &mac_policy(), None);
+        assert!(issues.is_empty());
+        assert!(list.iter().any(|p| p.ends_with("(Error)")), "{list:?}");
     }
 
     #[test]
