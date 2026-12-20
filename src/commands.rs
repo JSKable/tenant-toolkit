@@ -347,6 +347,14 @@ pub async fn search_users(state: State<'_, AppState>, query: String) -> Res<Vec<
     Ok(v["value"].as_array().cloned().unwrap_or_default())
 }
 
+/// Every user in the tenant (members and guests), sorted by display name, for browsing.
+#[tauri::command]
+pub async fn list_users(state: State<'_, AppState>) -> Res<Vec<Value>> {
+    let mut users = graph::get_all(&state, &format!("/users?$select={USER_LIST_SELECT}&$top=999"), false, 100_000).await?;
+    users.sort_by_cached_key(|u| s(u, "displayName").to_lowercase());
+    Ok(users)
+}
+
 #[tauri::command]
 pub async fn get_user_details(state: State<'_, AppState>, id: String) -> Res<Value> {
     let id = seg(&id);

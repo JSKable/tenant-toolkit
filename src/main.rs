@@ -26,6 +26,7 @@ mod quarantine;
 mod reports;
 mod session;
 mod signins;
+mod spo;
 mod state;
 mod users;
 mod vault;
@@ -51,6 +52,7 @@ fn main() {
             commands::generate_password,
             commands::app_version,
             commands::list_domains,
+            commands::list_users,
             commands::search_users,
             commands::get_user_details,
             commands::search_groups,

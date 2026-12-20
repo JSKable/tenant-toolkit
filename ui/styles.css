@@ -800,3 +800,8 @@ body:has(#view-create.active) #toasts { bottom: 96px; }
 .check-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; margin-bottom: 10px; }
 .check-item { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: 13px; }
 .check-item .hint { flex-basis: 100%; font-size: 12px; }
+
+/* user lookup: the full list */
+.list-head { position: sticky; top: -8px; z-index: 2; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 4px 10px; margin: -8px -8px 6px; padding-left: 12px; padding-right: 12px; padding-top: 12px; background: var(--surface); border-bottom: 1px solid var(--border); }
+.list-head .seg button .hint { font-weight: 500; }
+.list-more { width: 100%; justify-content: center; margin-top: 6px; }
