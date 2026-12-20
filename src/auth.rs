@@ -52,7 +52,7 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 pub struct AuthConfig {
     pub tenant: String,
     pub client_id: String,
-    pub scopes: &'static str,
+    pub scopes: String,
 }
 
 #[derive(Clone)]
@@ -122,7 +122,7 @@ pub async fn refresh(http: &reqwest::Client, cfg: &AuthConfig, refresh_token: &s
             ("client_id", &cfg.client_id),
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token),
-            ("scope", cfg.scopes),
+            ("scope", cfg.scopes.as_str()),
         ],
     )
     .await?;
@@ -236,7 +236,7 @@ pub async fn interactive_login(
             .append_pair("response_type", "code")
             .append_pair("redirect_uri", &redirect_uri)
             .append_pair("response_mode", "query")
-            .append_pair("scope", cfg.scopes)
+            .append_pair("scope", cfg.scopes.as_str())
             .append_pair("state", &state)
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256");
@@ -287,7 +287,7 @@ pub async fn interactive_login(
             ("code", &code),
             ("redirect_uri", &redirect_uri),
             ("code_verifier", &verifier),
-            ("scope", cfg.scopes),
+            ("scope", cfg.scopes.as_str()),
         ],
     )
     .await;

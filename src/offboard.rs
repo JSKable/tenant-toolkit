@@ -15,6 +15,13 @@ use tauri::{AppHandle, State};
 pub struct OffboardOptions {
     pub internal_message: String,
     pub external_message: String,
+    /// Who gets access to the mailbox and OneDrive: a UPN or object ID, or "manager"
+    /// for the person's manager.
+    pub delegate: String,
+    /// Show the mailbox in the delegate's Outlook (Full Access automapping).
+    pub delegate_automap: Option<bool>,
+    /// Also let the delegate send as the mailbox.
+    pub delegate_send_as: bool,
 }
 
 #[tauri::command]
@@ -39,6 +46,8 @@ pub async fn offboard_step(
         "autoReply" => ("Offboard: automatic replies", auto_reply(&app, &state, &upn, &options).await),
         "convertShared" => ("Offboard: convert to shared mailbox", convert_shared(&app, &state, &upn).await),
         "hideGal" => ("Offboard: hide from address lists", hide_gal(&app, &state, &upn).await),
+        "delegateMailbox" => ("Offboard: delegate mailbox access", delegate_mailbox(&app, &state, &uid, &upn, &options).await),
+        "delegateOneDrive" => ("Offboard: delegate OneDrive access", delegate_onedrive(&app, &state, &uid, &upn, &options).await),
         "removeGroups" => ("Offboard: remove group memberships", remove_groups(&app, &state, &uid, &upn).await),
         "removeLicenses" => ("Offboard: remove licences", remove_licenses(&state, &uid).await),
         other => return Err(format!("Unknown step '{other}'")),
@@ -94,6 +103,61 @@ async fn convert_shared(app: &AppHandle, state: &AppState, upn: &str) -> Res<Str
 async fn hide_gal(app: &AppHandle, state: &AppState, upn: &str) -> Res<String> {
     exo::invoke(app, state, "Set-Mailbox", json!({ "Identity": upn, "HiddenFromAddressListsEnabled": true })).await?;
     Ok("Hidden from the global address list".into())
+}
+
+/// The delegate's UPN and display name.
+async fn delegate_of(state: &AppState, uid: &str, o: &OffboardOptions) -> Res<(String, String)> {
+    let who = o.delegate.trim();
+    if who.is_empty() {
+        return Err("Choose who gets access".into());
+    }
+    let sel = "$select=id,displayName,userPrincipalName,accountEnabled";
+    let d = if who.eq_ignore_ascii_case("manager") {
+        graph::get(state, &format!("/users/{uid}/manager?{sel}"))
+            .await
+            .map_err(|_| "They don't have a manager set in Entra. Choose a person to give access to instead".to_string())?
+    } else {
+        graph::get(state, &format!("/users/{}?{sel}", seg(who))).await.map_err(|e| format!("Couldn't find {who}: {e}"))?
+    };
+    if s(&d, "id") == uid {
+        return Err("The delegate can't be the person being offboarded".into());
+    }
+    if d["accountEnabled"] == false {
+        return Err(format!("{} has sign-in blocked, so couldn't use the access", s(&d, "displayName")));
+    }
+    Ok((s(&d, "userPrincipalName"), s(&d, "displayName")))
+}
+
+async fn delegate_mailbox(app: &AppHandle, state: &AppState, uid: &str, upn: &str, o: &OffboardOptions) -> Res<String> {
+    let (dupn, dname) = delegate_of(state, uid, o).await?;
+    let automap = o.delegate_automap.unwrap_or(true);
+    exo::invoke(app, state, "Add-MailboxPermission", json!({
+        "Identity": upn, "User": dupn, "AccessRights": ["FullAccess"], "InheritanceType": "All", "AutoMapping": automap,
+    }))
+    .await?;
+    let mut msg = format!(
+        "{dname} ({dupn}) has Full Access{}",
+        if automap { "; the mailbox appears in their Outlook" } else { "; add the mailbox to Outlook manually" }
+    );
+    if o.delegate_send_as {
+        match exo::invoke(app, state, "Add-RecipientPermission", json!({
+            "Identity": upn, "Trustee": dupn, "AccessRights": ["SendAs"], "Confirm": false,
+        }))
+        .await
+        {
+            Ok(_) => msg.push_str(" and can Send As"),
+            Err(e) => return Err(format!("{msg}, but Send As failed: {e}")),
+        }
+    }
+    Ok(msg)
+}
+
+async fn delegate_onedrive(app: &AppHandle, state: &AppState, uid: &str, upn: &str, o: &OffboardOptions) -> Res<String> {
+    let (dupn, dname) = delegate_of(state, uid, o).await?;
+    let url = crate::spo::grant_onedrive(app, state, upn, &dupn).await.map_err(|e| {
+        format!("{e}. You can also give access in the Microsoft 365 admin centre: Users > the user > OneDrive > Create link to files")
+    })?;
+    Ok(format!("{dname} ({dupn}) can open the OneDrive at {url}"))
 }
 
 async fn remove_groups(app: &AppHandle, state: &AppState, uid: &str, upn: &str) -> Res<String> {

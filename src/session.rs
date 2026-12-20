@@ -14,7 +14,7 @@ pub(crate) fn graph_cfg(tenant: &str, client_id: &str) -> AuthConfig {
     AuthConfig {
         tenant: tenant.to_string(),
         client_id: if client_id.trim().is_empty() { auth::DEFAULT_CLIENT_ID.to_string() } else { client_id.trim().to_string() },
-        scopes: auth::GRAPH_SCOPES,
+        scopes: auth::GRAPH_SCOPES.into(),
     }
 }
 
@@ -36,7 +36,7 @@ async fn activate(app: &AppHandle, state: &AppState, mut cfg: AuthConfig, tokens
         if let Some(old) = cur.take() {
             state.parked.lock().await.insert(old.info.profile_id.clone(), old);
         }
-        *cur = Some(Session { cfg: cfg.clone(), tokens, info: SessionInfo::default(), remember, exo: None });
+        *cur = Some(Session { cfg: cfg.clone(), tokens, info: SessionInfo::default(), remember, exo: None, spo: None });
     }
 
     let me = match graph::get(state, "/me?$select=displayName,userPrincipalName").await {

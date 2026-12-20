@@ -24,6 +24,8 @@ pub struct Session {
     pub remember: bool,
     /// Exchange Online admin token, acquired on first use.
     pub exo: Option<Tokens>,
+    /// SharePoint admin token (host, token), acquired on first use and kept for this run only.
+    pub spo: Option<(String, Tokens)>,
 }
 
 #[derive(Default)]

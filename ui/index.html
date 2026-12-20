@@ -117,11 +117,11 @@
     <!-- ---------------- USER LOOKUP ---------------- -->
     <section class="view active" id="view-lookup">
       <header class="view-head">
-        <div><h1>User lookup</h1><p>Search by name, UPN, email address or object ID.</p></div>
+        <div><h1>User lookup</h1><p>Every user in the tenant. Type to filter by name, UPN or email address; press Enter to search by object ID or alias.</p></div>
       </header>
       <div class="search-bar">
         <svg class="i lg" data-icon="search"></svg>
-        <input id="lookup-q" type="text" placeholder="Start typing a name or address…" spellcheck="false" autocomplete="off" />
+        <input id="lookup-q" type="text" placeholder="Filter users by name or address…" spellcheck="false" autocomplete="off" />
         <span id="lookup-spin" class="spinner sm hidden"></span>
         <kbd>Enter</kbd>
       </div>
@@ -684,6 +684,16 @@
         <div class="card card-pad">
           <div class="step-head"><span class="step-num">2</span><h3>Steps</h3></div>
           <div class="checklist" id="off-steps"></div>
+          <div id="off-delegate" class="stack hidden" style="margin-top:14px">
+            <b>Who gets access to the mailbox and OneDrive</b>
+            <label class="radio-row"><input type="radio" name="off-del" value="manager" checked /><div><b>Their manager</b><div class="hint">The manager set in Entra. Anyone without a manager is reported and skipped for these steps.</div></div></label>
+            <label class="radio-row"><input type="radio" name="off-del" value="person" /><div><b>Someone else</b><div class="hint">The same person for everyone you offboard.</div></div></label>
+            <div id="off-del-who" class="hidden"></div>
+            <div id="off-del-mbx" class="stack">
+              <label class="check-inline"><input type="checkbox" id="off-del-automap" checked /> Show the mailbox in their Outlook automatically</label>
+              <label class="check-inline"><input type="checkbox" id="off-del-sendas" /> Also let them send as this mailbox</label>
+            </div>
+          </div>
           <div id="off-ooo" class="stack" style="margin-top:14px">
             <span class="hint">Write <b>{name}</b> to put in the person's name, handy when offboarding a list.</span>
             <label class="field">Automatic reply (internal)
@@ -696,7 +706,7 @@
         </div>
       </div>
       <div class="action-bar">
-        <span class="hint">Steps marked <span class="chip info">Exchange</span> need an Exchange admin role and may open a one-off browser sign-in for Exchange Online.</span>
+        <span class="hint">Steps marked <span class="chip info">Exchange</span> need an Exchange admin role, and <span class="chip info">SharePoint</span> the SharePoint or Global Administrator role. Each may open a one-off browser sign-in.</span>
         <button class="btn primary" id="off-run"><svg class="i sm" data-icon="userMinus"></svg>Start offboarding</button>
       </div>
       <div id="off-results"></div>

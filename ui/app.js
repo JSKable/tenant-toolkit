@@ -421,7 +421,7 @@ const USER_COLUMNS = [
 ];
 
 // ------------------------------------------------------------------ pickers
-function picker(root, { placeholder, search, option, selected, onChange }) {
+function picker(root, { placeholder, search, option, selected, onChange, browse = false }) {
   let current = null, timer = null, seq = 0, items = [], hl = -1, input, menu;
 
   const renderMenu = () => {
@@ -464,10 +464,13 @@ function picker(root, { placeholder, search, option, selected, onChange }) {
     input.addEventListener('input', () => {
       clearTimeout(timer);
       const q = input.value.trim();
-      if (q.length < 2) { menu.classList.add('hidden'); return; }
-      timer = setTimeout(() => run(q), 300);
+      if (q.length < 2 && !browse) { menu.classList.add('hidden'); return; }
+      timer = setTimeout(() => run(q), browse ? 120 : 300);
     });
-    input.addEventListener('focus', () => { if (items.length) menu.classList.remove('hidden'); });
+    input.addEventListener('focus', () => {
+      if (items.length) menu.classList.remove('hidden');
+      else if (browse && !input.value.trim()) run('');
+    });
     input.addEventListener('blur', () => setTimeout(() => menu.classList.add('hidden'), 150));
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && input.value.trim() && !items.length) { clearTimeout(timer); run(input.value.trim()); e.preventDefault(); return; }
@@ -504,7 +507,8 @@ function groupPicker(root, opts = {}) {
 function userPicker(root, opts = {}) {
   return picker(root, {
     placeholder: 'Search users by name, UPN or email…',
-    search: (q) => invoke('search_users', { query: q }),
+    search: (q) => findUsers(q),
+    browse: true,
     option: (u) => `${avatar(u.displayName, 'sm')}<div class="name"><b>${esc(u.displayName)}</b><span>${esc(u.userPrincipalName)}</span></div>
       ${u.accountEnabled === false ? '<span class="chip danger">Blocked</span>' : ''}`,
     selected: (u) => `<div class="picked">${avatar(u.displayName)}
@@ -761,6 +765,7 @@ function enterApp(info) {
   loadDomains();
   loadSkus();
   loadExchangeQueue();
+  lookupEmpty();
   $('#lookup-q').focus();
 }
 
@@ -971,11 +976,66 @@ function showView(v) {
 }
 
 // ------------------------------------------------------------------ user lookup
-const lookup = { timer: null, seq: 0, activeId: null, detail: null };
+const lookup = { timer: null, seq: 0, activeId: null, detail: null, all: null, loading: null, filter: 'all', shown: 0 };
+const USER_FILTERS = [
+  ['all', 'All', () => true],
+  ['members', 'Members', (u) => u.userType !== 'Guest'],
+  ['guests', 'Guests', (u) => u.userType === 'Guest'],
+  ['blocked', 'Blocked', (u) => u.accountEnabled === false],
+];
+const LIST_PAGE = 500;
+
+/** Every user in the tenant, loaded once per sign-in. */
+function loadAllUsers() {
+  if (!lookup.loading) {
+    lookup.loading = invoke('list_users')
+      .then((users) => { lookup.all = users; return users; })
+      .catch((e) => { lookup.loading = null; throw e; });
+  }
+  return lookup.loading;
+}
+const userMatches = (u, q) => !q || [u.displayName, u.userPrincipalName, u.mail].some((v) => (v || '').toLowerCase().includes(q));
+/** Users matching a search, from the full list when it has loaded, otherwise from Graph. */
+async function findUsers(q, limit = 300) {
+  const t = q.trim().toLowerCase();
+  if (!lookup.all && t.length >= 2) return invoke('search_users', { query: q });
+  const all = await loadAllUsers().catch(() => null);
+  if (!all) return t.length >= 2 ? invoke('search_users', { query: q }) : [];
+  const hits = all.filter((u) => userMatches(u, t));
+  // An object ID or an alias isn't in the list's fields: ask Graph.
+  if (!hits.length && t.length >= 2) return invoke('search_users', { query: q });
+  return hits.slice(0, limit);
+}
 
 function lookupEmpty() {
-  $('#lookup-results').innerHTML = emptyState('search', 'Find a user', 'Search across display names, UPNs and email addresses.');
-  $('#lookup-detail').innerHTML = emptyState('user', 'No user selected', 'Pick someone from the results to see their profile, groups, licences and sign-in activity.');
+  if (!lookup.activeId) $('#lookup-detail').innerHTML = emptyState('user', 'No user selected', 'Pick someone from the list to see their profile, groups, licences and sign-in activity.');
+  $('#lookup-results').innerHTML = '<div class="empty"><div class="spinner"></div><p class="hint">Loading users…</p></div>';
+  loadAllUsers().then(() => showUserList()).catch((e) => {
+    $('#lookup-results').innerHTML = emptyState('search', 'Find a user', `Search across display names, UPNs and email addresses. (Couldn't list every user: ${e})`);
+  });
+}
+
+/** The full list, narrowed by the search box and the filter. */
+function showUserList({ more = false } = {}) {
+  if (!lookup.all) return;
+  const q = $('#lookup-q').value.trim().toLowerCase();
+  const test = USER_FILTERS.find((f) => f[0] === lookup.filter)[2];
+  const rows = lookup.all.filter((u) => test(u) && userMatches(u, q));
+  lookup.shown = more ? lookup.shown + LIST_PAGE : LIST_PAGE;
+  const el = $('#lookup-results');
+  const top = more ? el.scrollTop : 0;
+  const counts = Object.fromEntries(USER_FILTERS.map(([k, , f]) => [k, lookup.all.filter(f).length]));
+  const head = `<div class="list-head"><div class="seg sm" data-filters>${USER_FILTERS.map(([k, label]) =>
+      `<button class="${k === lookup.filter ? 'active' : ''}" data-filter="${k}">${label} <span class="hint">${counts[k]}</span></button>`).join('')}</div>
+    <span class="hint">${q ? `${rows.length} match${rows.length === 1 ? '' : 'es'}` : `${rows.length} user${rows.length === 1 ? '' : 's'}`}
+      <button class="btn sm ghost icon" data-reload title="Reload the list">${icon('refresh', 'sm')}</button></span></div>`;
+  if (!rows.length) {
+    el.innerHTML = head + emptyState('search', 'No users found', q ? 'Press Enter to search by object ID or alias too.' : 'Nobody matches this filter.');
+    return;
+  }
+  el.innerHTML = head + userRows(rows.slice(0, lookup.shown)) +
+    (rows.length > lookup.shown ? `<button class="btn sm ghost list-more" data-more>Show ${Math.min(LIST_PAGE, rows.length - lookup.shown)} more of ${rows.length - lookup.shown}</button>` : '');
+  el.scrollTop = top;
 }
 
 async function runLookup(q) {
@@ -999,7 +1059,10 @@ function renderUserList(users) {
     el.innerHTML = emptyState('search', 'No users found', 'Try part of a name, a full UPN, or an object ID.');
     return;
   }
-  el.innerHTML = users.map((u) => `<div class="result-item ${u.id === lookup.activeId ? 'active' : ''}" data-id="${esc(u.id)}">
+  el.innerHTML = userRows(users);
+}
+function userRows(users) {
+  return users.map((u) => `<div class="result-item ${u.id === lookup.activeId ? 'active' : ''}" data-id="${esc(u.id)}">
       ${avatar(u.displayName)}
       <div class="meta"><b>${esc(u.displayName)}</b><span>${esc(u.userPrincipalName)}</span></div>
       <div class="tags">${u.userType === 'Guest' ? '<span class="chip accent">Guest</span>' : ''}${u.accountEnabled === false ? '<span class="chip danger">Blocked</span>' : ''}</div>
@@ -5274,19 +5337,35 @@ const OFF_STEPS = [
   { id: 'autoReply', short: 'Auto-reply', title: 'Set an automatic reply', desc: 'An out-of-office reply for internal and external senders.', on: false, exo: true },
   { id: 'convertShared', short: 'Shared mailbox', title: 'Convert to shared mailbox', desc: 'Keeps the mailbox without a licence (up to 50 GB). Runs before licences are removed.', on: true, exo: true },
   { id: 'hideGal', short: 'Hide', title: 'Hide from address lists', desc: 'Removes them from the global address list.', on: true, exo: true },
+  { id: 'delegateMailbox', short: 'Mailbox access', title: 'Give someone access to the mailbox', desc: 'Full Access for a delegate (their manager or someone you choose), optionally with Send As.', on: false, exo: true, delegate: true },
+  { id: 'delegateOneDrive', short: 'OneDrive access', title: 'Give someone access to OneDrive', desc: 'Makes the delegate an admin of the OneDrive so they can open and move the files. Runs before licences are removed.', on: false, spo: true, delegate: true },
   { id: 'removeGroups', short: 'Groups', title: 'Remove from all groups', desc: 'Security, Microsoft 365 and distribution groups. Dynamic and AD-synced groups are skipped.', on: true },
   { id: 'removeLicenses', short: 'Licences', title: 'Remove licences', desc: 'Removes directly assigned licences and frees the seats.', on: true },
 ];
 function renderOffSteps() {
   $('#off-steps').innerHTML = OFF_STEPS.map((s) => `<label class="check-row">
       <span class="switch"><input type="checkbox" data-step="${s.id}" ${s.on ? 'checked' : ''} /><span class="track"></span></span>
-      <span class="txt"><b>${esc(s.title)}${s.exo ? '<span class="chip info">Exchange</span>' : ''}</b><span>${esc(s.desc)}</span></span>
+      <span class="txt"><b>${esc(s.title)}${s.exo ? '<span class="chip info">Exchange</span>' : ''}${s.spo ? '<span class="chip info">SharePoint</span>' : ''}</b><span>${esc(s.desc)}</span></span>
     </label>`).join('');
   syncOoo();
 }
 function syncOoo() {
   const on = $('#off-steps [data-step=autoReply]').checked;
   $('#off-ooo').classList.toggle('hidden', !on);
+  const del = OFF_STEPS.some((s) => s.delegate && $(`#off-steps [data-step=${s.id}]`).checked);
+  $('#off-delegate').classList.toggle('hidden', !del);
+  $('#off-del-mbx').classList.toggle('hidden', !$('#off-steps [data-step=delegateMailbox]').checked);
+}
+let offDelPick;
+/** Who gets mailbox and OneDrive access, for the confirmation. */
+function offDelegateNote(steps) {
+  if (!steps.some((s) => s.delegate)) return '';
+  const p = offDelPick?.get();
+  return `<br><br>Access goes to <b>${offDelMode() === 'person' && p ? esc(`${p.displayName} (${p.userPrincipalName})`) : 'their manager'}</b>.`;
+}
+const offDelMode = () => $('#off-delegate input[name=off-del]:checked')?.value || 'manager';
+function syncOffDelegate() {
+  $('#off-del-who').classList.toggle('hidden', offDelMode() !== 'person');
 }
 async function onOffUser(u) {
   const el = $('#off-summary');
@@ -5316,13 +5395,14 @@ async function runOffboard() {
   const steps = OFF_STEPS.filter((s) => $(`#off-steps [data-step=${s.id}]`).checked);
   if (!steps.length) return toast('Choose at least one step', 'error');
   if (steps.some((s) => s.id === 'autoReply') && !$('#off-msg-int').value.trim()) return toast('Enter the automatic reply message', 'error');
+  if (steps.some((s) => s.delegate) && offDelMode() === 'person' && !offDelPick?.get()) return toast('Choose who gets access to the mailbox and OneDrive', 'error');
   if (offBulk.mode === 'many') return runOffboardBulk(steps);
   const u = offPick.get();
   if (!u) return toast('Choose the user to offboard', 'error');
   const options = offOptions(u.displayName);
   if (!(await confirmModal({
     title: `Offboard ${u.displayName}?`,
-    body: `These steps will run in order:<br>${steps.map((s) => `• ${esc(s.title)}`).join('<br>')}`,
+    body: `These steps will run in order:<br>${steps.map((s) => `• ${esc(s.title)}`).join('<br>')}${offDelegateNote(steps)}`,
     confirm: 'Start offboarding', danger: true,
   }))) return;
 
@@ -5339,7 +5419,8 @@ async function runOffboard() {
   for (const s of steps) {
     const row = $(`[data-run=${s.id}]`, out);
     row.querySelector('.st').innerHTML = '<span class="spinner sm"></span>';
-    row.querySelector('.txt div').textContent = s.exo ? 'Running (Exchange Online may ask you to sign in in your browser)…' : 'Running…';
+    row.querySelector('.txt div').textContent = s.exo ? 'Running (Exchange Online may ask you to sign in in your browser)…'
+      : s.spo ? 'Running (SharePoint Online may ask you to sign in in your browser)…' : 'Running…';
     try {
       const msg = await invoke('offboard_step', { id: u.id, step: s.id, options });
       row.classList.add('ok');
@@ -5414,7 +5495,12 @@ const offInputs = () => parseIdentifiers($('#off-list').value);
 /** The automatic reply with {name} filled in. */
 function offOptions(name) {
   const fill = (v) => v.replace(/\{name\}/gi, name || '');
-  return { internalMessage: fill($('#off-msg-int').value), externalMessage: fill($('#off-msg-ext').value) };
+  const person = offDelPick?.get();
+  return {
+    internalMessage: fill($('#off-msg-int').value), externalMessage: fill($('#off-msg-ext').value),
+    delegate: offDelMode() === 'person' ? person?.userPrincipalName || '' : 'manager',
+    delegateAutomap: $('#off-del-automap').checked, delegateSendAs: $('#off-del-sendas').checked,
+  };
 }
 function setOffMode(mode) {
   offBulk.mode = mode;
@@ -5485,7 +5571,7 @@ async function runOffboardBulk(steps) {
   const roles = people.filter((x) => x.roles?.length).length;
   const ok = await openModal({
     title: `Offboard ${people.length} ${people.length === 1 ? 'person' : 'people'}?`,
-    body: `<div class="stack"><span>For each person, these steps run in order:<br>${steps.map((s) => `• ${esc(s.title)}`).join('<br>')}</span>
+    body: `<div class="stack"><span>For each person, these steps run in order:<br>${steps.map((s) => `• ${esc(s.title)}`).join('<br>')}${offDelegateNote(steps)}</span>
       ${missing ? `<span class="hint">${missing} entr${missing === 1 ? 'y wasn’t' : 'ies weren’t'} found and will be skipped.</span>` : ''}
       ${roles ? `<div class="alert warn">${icon('shield', 'sm')}<span>${roles} of them hold admin roles. Remove those in Entra too.</span></div>` : ''}
       <span>Type <b>${people.length}</b> to confirm.</span><input type="text" id="off-confirm" autocomplete="off" /></div>`,
@@ -6032,6 +6118,7 @@ async function init() {
 
   listen('progress', (e) => onProgress(e.payload));
   listen('exchange-auth', (e) => { if (e.payload?.pending) toast('Approve the Exchange Online sign-in in your browser', 'info'); });
+  listen('sharepoint-auth', (e) => { if (e.payload?.pending) toast('Approve the SharePoint Online sign-in in your browser', 'info'); });
   listen('exchange-queue', () => loadExchangeQueue());
   listen('exchange-followup', (e) => {
     const p = e.payload || {};
@@ -6095,22 +6182,30 @@ async function init() {
   });
   document.addEventListener('click', () => $('#account-menu').classList.add('hidden'));
 
-  // lookup
-  lookupEmpty();
+  // lookup (the list loads once signed in)
   const q = $('#lookup-q');
   q.addEventListener('input', () => {
     clearTimeout(lookup.timer);
     const v = q.value.trim();
+    if (lookup.all) { lookup.timer = setTimeout(() => showUserList(), 80); return; }
     if (v.length < 2) return;
     lookup.timer = setTimeout(() => runLookup(v), 400);
   });
   q.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && q.value.trim()) {
-      clearTimeout(lookup.timer);
-      runLookup(q.value.trim());
-    }
+    if (e.key !== 'Enter') return;
+    clearTimeout(lookup.timer);
+    const v = q.value.trim();
+    if (!v) return lookup.all && showUserList();
+    // With the full list loaded, Enter opens the first match, or asks Graph (object ID, alias) when nothing matches.
+    const first = lookup.all && $('#lookup-results [data-id]');
+    if (first) selectUser(first.dataset.id);
+    else runLookup(v);
   });
   $('#lookup-results').addEventListener('click', (e) => {
+    const f = e.target.closest('[data-filter]');
+    if (f) { lookup.filter = f.dataset.filter; showUserList(); return; }
+    if (e.target.closest('[data-more]')) { showUserList({ more: true }); return; }
+    if (e.target.closest('[data-reload]')) { lookup.all = null; lookup.loading = null; lookupEmpty(); return; }
     const r = e.target.closest('[data-id]');
     if (r) selectUser(r.dataset.id);
   });
@@ -6307,6 +6402,8 @@ async function init() {
   offPick = userPicker($('#off-picker'), { onChange: onOffUser });
   renderOffSteps();
   $('#off-steps').addEventListener('change', syncOoo);
+  offDelPick = userPicker($('#off-del-who'), { placeholder: 'Who gets access…' });
+  $('#off-delegate').addEventListener('change', syncOffDelegate);
   $('#off-run').addEventListener('click', runOffboard);
   $('#off-mode').addEventListener('click', (e) => { const b = e.target.closest('[data-mode]'); if (b && !offBulk.running) setOffMode(b.dataset.mode); });
   $('#off-list').addEventListener('input', updateOffCount);

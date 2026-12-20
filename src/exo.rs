@@ -18,7 +18,7 @@ fn exo_cfg(s: &Session) -> AuthConfig {
     } else {
         s.cfg.client_id.clone()
     };
-    AuthConfig { tenant: s.cfg.tenant.clone(), client_id, scopes: auth::EXO_SCOPES }
+    AuthConfig { tenant: s.cfg.tenant.clone(), client_id, scopes: auth::EXO_SCOPES.into() }
 }
 
 fn store(s: &Session, t: &Tokens) {
