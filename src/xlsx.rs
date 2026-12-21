@@ -1,0 +1,257 @@
+//! Client-ready Excel workbooks: a summary sheet (title, tenant, date, key figures and
+//! notes) and one sheet per table, with frozen headers, filters, sensible column widths
+//! and pass/fail cells coloured green, amber or red.
+
+use crate::commands::Res;
+use rust_xlsxwriter::{Color, Format, FormatAlign, FormatBorder, Workbook, Worksheet};
+use serde::Deserialize;
+use serde_json::Value;
+use tauri::AppHandle;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Book {
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    /// Key figures for the summary sheet: [label, value] pairs.
+    #[serde(default)]
+    pub summary: Vec<(String, Value)>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+    pub sheets: Vec<Sheet>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sheet {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    /// Columns (by index) whose cells are coloured by their result.
+    #[serde(default)]
+    pub status: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Tone {
+    Good,
+    Warn,
+    Bad,
+    Plain,
+}
+
+/// Colour for a result cell from its wording.
+fn tone(text: &str) -> Tone {
+    let t = text.trim().to_lowercase();
+    if t.is_empty() {
+        return Tone::Plain;
+    }
+    let bad = ["not compliant", "noncompliant", "fail", "error", "not encrypted", "no ", "blocked", "missing", "at risk", "high"];
+    let warn = ["unknown", "not evaluated", "not checked", "not reported", "grace", "warning", "partial", "medium", "review", "couldn't"];
+    let good = ["good", "compliant", "pass", "encrypted", "yes", "ok", "on", "enabled", "registered", "low", "none"];
+    if bad.iter().any(|w| t.starts_with(w)) {
+        Tone::Bad
+    } else if warn.iter().any(|w| t.starts_with(w)) {
+        Tone::Warn
+    } else if good.iter().any(|w| t == *w || t.starts_with(&format!("{w} ")) || t.starts_with(&format!("{w}:")) || t.starts_with(&format!("{w}(")) || (w.len() > 3 && t.starts_with(w))) {
+        Tone::Good
+    } else {
+        Tone::Plain
+    }
+}
+
+/// Excel sheet names: at most 31 characters, none of []:*?/\ and unique.
+fn sheet_name(name: &str, used: &mut Vec<String>) -> String {
+    let clean: String = name.chars().map(|c| if "[]:*?/\\".contains(c) { '-' } else { c }).collect();
+    let base: String = clean.trim().chars().take(31).collect();
+    let base = if base.is_empty() { "Sheet".to_string() } else { base };
+    let mut out = base.clone();
+    let mut n = 2;
+    while used.iter().any(|u| u.eq_ignore_ascii_case(&out)) {
+        let suffix = format!(" ({n})");
+        out = format!("{}{suffix}", base.chars().take(31 - suffix.len()).collect::<String>());
+        n += 1;
+    }
+    used.push(out.clone());
+    out
+}
+
+fn write_cell(ws: &mut Worksheet, row: u32, col: u16, v: &Value, fmt: &Format) -> Result<(), rust_xlsxwriter::XlsxError> {
+    match v {
+        Value::Number(n) => {
+            ws.write_number_with_format(row, col, n.as_f64().unwrap_or(0.0), fmt)?;
+        }
+        Value::Bool(b) => {
+            ws.write_string_with_format(row, col, if *b { "Yes" } else { "No" }, fmt)?;
+        }
+        Value::Null => {
+            ws.write_blank(row, col, fmt)?;
+        }
+        Value::String(s) => {
+            ws.write_string_with_format(row, col, s, fmt)?;
+        }
+        other => {
+            ws.write_string_with_format(row, col, other.to_string(), fmt)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn build(book: &Book) -> Result<Vec<u8>, String> {
+    let e = |e: rust_xlsxwriter::XlsxError| e.to_string();
+    let mut wb = Workbook::new();
+    let title = Format::new().set_bold().set_font_size(16);
+    let sub = Format::new().set_font_color(Color::RGB(0x595959));
+    let label = Format::new().set_bold();
+    let note = Format::new().set_text_wrap().set_align(FormatAlign::Top);
+    let head = Format::new()
+        .set_bold()
+        .set_font_color(Color::White)
+        .set_background_color(Color::RGB(0x2F3A56))
+        .set_text_wrap()
+        .set_align(FormatAlign::Top)
+        .set_border(FormatBorder::Thin)
+        .set_border_color(Color::RGB(0xBFBFBF));
+    let cell = Format::new()
+        .set_align(FormatAlign::Top)
+        .set_align(FormatAlign::Left)
+        .set_text_wrap()
+        .set_border(FormatBorder::Thin)
+        .set_border_color(Color::RGB(0xD9D9D9));
+    let toned = |fg: u32, bg: u32| cell.clone().set_font_color(Color::RGB(fg)).set_background_color(Color::RGB(bg));
+    let (good, warn, bad) = (toned(0x1E6B34, 0xE2F0D9), toned(0x7A5A00, 0xFFF2CC), toned(0x9C1C1C, 0xF8D7DA));
+    let mut used = Vec::new();
+
+    // Summary
+    let ws = wb.add_worksheet();
+    ws.set_name(sheet_name("Summary", &mut used)).map_err(e)?;
+    ws.set_column_width(0, 28).map_err(e)?;
+    ws.set_column_width(1, 62).map_err(e)?;
+    ws.set_print_fit_to_pages(1, 0);
+    ws.write_string_with_format(0, 0, &book.title, &title).map_err(e)?;
+    ws.write_string_with_format(1, 0, &book.subtitle, &sub).map_err(e)?;
+    let mut r = 3u32;
+    for (k, v) in &book.summary {
+        ws.write_string_with_format(r, 0, k, &label).map_err(e)?;
+        let text = match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let f = match tone(&text) {
+            Tone::Bad => &bad,
+            Tone::Warn => &warn,
+            _ => &cell,
+        };
+        write_cell(ws, r, 1, v, if matches!(v, Value::String(_)) { f } else { &cell }).map_err(e)?;
+        r += 1;
+    }
+    if !book.notes.is_empty() {
+        r += 1;
+        ws.write_string_with_format(r, 0, "Notes", &label).map_err(e)?;
+        r += 1;
+        for n in &book.notes {
+            ws.merge_range(r, 0, r, 1, n, &note).map_err(e)?;
+            let lines = (n.chars().count() / 80 + 1) as f64;
+            ws.set_row_height(r, 15.0 * lines).map_err(e)?;
+            r += 1;
+        }
+    }
+
+    for sheet in &book.sheets {
+        let ws = wb.add_worksheet();
+        ws.set_name(sheet_name(&sheet.name, &mut used)).map_err(e)?;
+        for (c, name) in sheet.columns.iter().enumerate() {
+            ws.write_string_with_format(0, c as u16, name, &head).map_err(e)?;
+        }
+        let mut widths: Vec<usize> = sheet.columns.iter().map(|c| c.chars().count().clamp(10, 30)).collect();
+        for (i, row) in sheet.rows.iter().enumerate() {
+            for (c, v) in row.iter().enumerate().take(sheet.columns.len()) {
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    _ => String::new(),
+                };
+                let f = if sheet.status.contains(&c) {
+                    match tone(&text) {
+                        Tone::Good => &good,
+                        Tone::Warn => &warn,
+                        Tone::Bad => &bad,
+                        Tone::Plain => &cell,
+                    }
+                } else {
+                    &cell
+                };
+                write_cell(ws, i as u32 + 1, c as u16, v, f).map_err(e)?;
+                let len = match v {
+                    Value::String(s) => s.chars().count(),
+                    Value::Null => 0,
+                    other => other.to_string().len(),
+                };
+                widths[c] = widths[c].max(len.min(40));
+            }
+        }
+        for (c, w) in widths.iter().enumerate() {
+            ws.set_column_width(c as u16, *w as f64 + 2.0).map_err(e)?;
+        }
+        ws.set_freeze_panes(1, 0).map_err(e)?;
+        // Printing: landscape, one page wide, header row on every page.
+        ws.set_landscape();
+        ws.set_print_fit_to_pages(1, 0);
+        ws.set_repeat_rows(0, 0).map_err(e)?;
+        if !sheet.columns.is_empty() {
+            ws.autofilter(0, 0, sheet.rows.len() as u32, sheet.columns.len() as u16 - 1).map_err(e)?;
+        }
+    }
+    wb.save_to_buffer().map_err(e)
+}
+
+/// Saves a workbook where the user chooses. Returns the path, or None if cancelled.
+#[tauri::command]
+pub async fn save_xlsx(app: AppHandle, file_name: String, book: Book) -> Res<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let bytes = build(&book)?;
+    let picked = app.dialog().file().set_file_name(&file_name).add_filter("Excel workbook", &["xlsx"]).blocking_save_file();
+    let Some(fp) = picked else { return Ok(None) };
+    let path = fp.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, bytes).map_err(|e| format!("Could not save file: {e}"))?;
+    Ok(Some(path.display().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn tones() {
+        assert_eq!(tone("Compliant"), Tone::Good);
+        assert_eq!(tone("Not compliant: OS 14.6 is below the minimum 26"), Tone::Bad);
+        assert_eq!(tone("Unknown: CP-BYOD-macOS is not compliant"), Tone::Warn);
+        assert_eq!(tone("Not evaluated: no Windows or macOS compliance policy"), Tone::Warn);
+        assert_eq!(tone("Encrypted"), Tone::Good);
+        assert_eq!(tone("Not encrypted"), Tone::Bad);
+        assert_eq!(tone("Error checking: Password"), Tone::Bad);
+        assert_eq!(tone("Jane Doe"), Tone::Plain);
+    }
+
+    #[test]
+    fn sheet_names_are_valid_and_unique() {
+        let mut used = vec![];
+        assert_eq!(sheet_name("Devices", &mut used), "Devices");
+        assert_eq!(sheet_name("devices", &mut used), "devices (2)");
+        assert_eq!(sheet_name("A/B: [x]", &mut used), "A-B- -x-");
+        assert_eq!(sheet_name(&"x".repeat(40), &mut used).len(), 31);
+    }
+
+    #[test]
+    fn builds_a_workbook() {
+        let book: Book = serde_json::from_value(json!({
+            "title": "BYOD compliance checks", "subtitle": "Contoso · 21 Dec 2026",
+            "summary": [["Devices", 9], ["Compliant", "4 of 9"]], "notes": ["A note"],
+            "sheets": [{ "name": "Devices", "columns": ["Device", "OS updates"], "rows": [["PC1", "Compliant"], ["PC2", null]], "status": [1] }],
+        }))
+        .unwrap();
+        let bytes = build(&book).unwrap();
+        assert_eq!(&bytes[..2], b"PK");
+    }
+}

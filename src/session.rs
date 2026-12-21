@@ -28,6 +28,46 @@ async fn interactive(state: &AppState, cfg: &AuthConfig, hint: &str) -> Res<Toke
     result
 }
 
+/// Extra Graph permissions asked for only when a feature first needs them, so a normal
+/// sign-in doesn't ask for more than it uses.
+const EXTRA_PERMISSIONS: [&str; 2] = ["Policy.Read.All", "Directory.AccessAsUser.All"];
+
+/// Signs in again through the browser asking for one more Graph permission (the admin
+/// approves it once for the tenant). Later tokens for this session include it.
+#[tauri::command]
+pub async fn grant_graph_permission(app: AppHandle, state: State<'_, AppState>, permission: String) -> Res<String> {
+    if !EXTRA_PERMISSIONS.contains(&permission.as_str()) {
+        return Err(format!("Unknown permission '{permission}'"));
+    }
+    let (mut cfg, hint) = {
+        let g = state.session.lock().await;
+        let s = g.as_ref().ok_or("Not signed in")?;
+        (s.cfg.clone(), s.info.user_principal_name.clone())
+    };
+    cfg.scopes = format!("{} https://graph.microsoft.com/{permission}", cfg.scopes);
+    let tokens = interactive(&state, &cfg, &hint).await?;
+    let who = state.who().await;
+    {
+        let mut g = state.session.lock().await;
+        let s = g.as_mut().ok_or("Not signed in")?;
+        if s.remember {
+            if let Some(rt) = &tokens.refresh_token {
+                let _ = vault::save(&vault::graph_key(&s.info.profile_id), rt);
+            }
+        }
+        s.tokens = tokens;
+    }
+    audit::record(&app, &who, "Grant Graph permission", &who.tenant_name, true, &permission);
+    Ok(format!("{permission} approved"))
+}
+
+/// Whether an error means the signed-in session lacks a Graph permission.
+pub(crate) fn missing_permission(e: &str) -> bool {
+    let l = e.to_lowercase();
+    l.contains("insufficient privileges") || l.contains("authorization_requestdenied") || l.contains("required scopes are missing")
+        || l.contains("forbidden") || l.contains("access is denied") || l.contains("accessdenied") || l.contains("missing scope")
+}
+
 /// Makes freshly acquired tokens the active session: parks the current tenant,
 /// reads who/where we are, saves the profile and (optionally) the refresh token.
 async fn activate(app: &AppHandle, state: &AppState, mut cfg: AuthConfig, tokens: Tokens, remember: bool) -> Res<SessionInfo> {

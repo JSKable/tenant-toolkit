@@ -283,6 +283,43 @@ async function saveCsv(fileName, header, lines) {
     return false;
   }
 }
+/** A formatted Excel workbook: summary sheet plus one sheet per table. */
+async function saveXlsx(fileName, book) {
+  try {
+    const path = await invoke('save_xlsx', { fileName, book });
+    if (path) toast(`Saved ${path}`, 'success');
+    return path || null;
+  } catch (e) {
+    toast(String(e), 'error');
+    return false;
+  }
+}
+/** Report output format, remembered between reports. */
+const reportFormat = () => localStorage.getItem('reportFormat') || 'xlsx';
+const formatChooser = () => `<div class="mt-row"><span class="hint">Save as</span><div class="seg sm" data-format>
+    <button class="${reportFormat() === 'xlsx' ? 'active' : ''}" data-f="xlsx">Excel (formatted for clients)</button>
+    <button class="${reportFormat() === 'csv' ? 'active' : ''}" data-f="csv">CSV</button></div></div>`;
+function wireFormatChooser(m) {
+  $('[data-format]', m)?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-f]');
+    if (!b) return;
+    localStorage.setItem('reportFormat', b.dataset.f);
+    $$('[data-format] button', m).forEach((x) => x.classList.toggle('active', x === b));
+  });
+}
+const todayLong = () => new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+/**
+ * Saves a report table as Excel (with a summary sheet) or CSV, per the chosen format.
+ * `rows` hold plain values; `status` lists the columns coloured by result in Excel.
+ */
+function saveReport({ base, title, summary = [], notes = [], sheets }) {
+  if (reportFormat() === 'csv') {
+    const s = sheets[0];
+    return saveCsv(`${base}.csv`, s.columns, s.rows.map((r) => r.map((c) => csvCell(c))));
+  }
+  const tenant = app.session?.tenantName || app.session?.tenantId || '';
+  return saveXlsx(`${base}.xlsx`, { title, subtitle: `${tenant} · ${todayLong()}`, summary, notes, sheets: sheets.filter((s) => s.rows.length || s === sheets[0]) });
+}
 function pickFile() {
   return new Promise((resolve) => {
     const inp = $('#file-input');
@@ -976,7 +1013,7 @@ function showView(v) {
 }
 
 // ------------------------------------------------------------------ user lookup
-const lookup = { timer: null, seq: 0, activeId: null, detail: null, all: null, loading: null, filter: 'all', shown: 0 };
+const lookup = { timer: null, seq: 0, activeId: null, detail: null, all: null, loading: null, filter: 'all', shown: 0, selected: new Map(), lastRows: [] };
 const USER_FILTERS = [
   ['all', 'All', () => true],
   ['members', 'Members', (u) => u.userType !== 'Guest'],
@@ -1021,12 +1058,14 @@ function showUserList({ more = false } = {}) {
   const q = $('#lookup-q').value.trim().toLowerCase();
   const test = USER_FILTERS.find((f) => f[0] === lookup.filter)[2];
   const rows = lookup.all.filter((u) => test(u) && userMatches(u, q));
+  lookup.lastRows = rows;
   lookup.shown = more ? lookup.shown + LIST_PAGE : LIST_PAGE;
   const el = $('#lookup-results');
   const top = more ? el.scrollTop : 0;
   const counts = Object.fromEntries(USER_FILTERS.map(([k, , f]) => [k, lookup.all.filter(f).length]));
   const head = `<div class="list-head"><div class="seg sm" data-filters>${USER_FILTERS.map(([k, label]) =>
       `<button class="${k === lookup.filter ? 'active' : ''}" data-filter="${k}">${label} <span class="hint">${counts[k]}</span></button>`).join('')}</div>
+    <label class="check-inline" title="Select everyone in this list"><input type="checkbox" data-pickall ${rows.length && rows.every((u) => lookup.selected.has(u.id)) ? 'checked' : ''} /></label>
     <span class="hint">${q ? `${rows.length} match${rows.length === 1 ? '' : 'es'}` : `${rows.length} user${rows.length === 1 ? '' : 's'}`}
       <button class="btn sm ghost icon" data-reload title="Reload the list">${icon('refresh', 'sm')}</button></span></div>`;
   if (!rows.length) {
@@ -1034,7 +1073,8 @@ function showUserList({ more = false } = {}) {
     return;
   }
   el.innerHTML = head + userRows(rows.slice(0, lookup.shown)) +
-    (rows.length > lookup.shown ? `<button class="btn sm ghost list-more" data-more>Show ${Math.min(LIST_PAGE, rows.length - lookup.shown)} more of ${rows.length - lookup.shown}</button>` : '');
+    (rows.length > lookup.shown ? `<button class="btn sm ghost list-more" data-more>Show ${Math.min(LIST_PAGE, rows.length - lookup.shown)} more of ${rows.length - lookup.shown}</button>` : '') +
+    selBar();
   el.scrollTop = top;
 }
 
@@ -1059,14 +1099,63 @@ function renderUserList(users) {
     el.innerHTML = emptyState('search', 'No users found', 'Try part of a name, a full UPN, or an object ID.');
     return;
   }
-  el.innerHTML = userRows(users);
+  lookup.lastRows = users;
+  el.innerHTML = userRows(users) + selBar();
 }
 function userRows(users) {
   return users.map((u) => `<div class="result-item ${u.id === lookup.activeId ? 'active' : ''}" data-id="${esc(u.id)}">
+      <input type="checkbox" class="pick" data-pick="${esc(u.id)}" ${lookup.selected.has(u.id) ? 'checked' : ''} title="Select" />
       ${avatar(u.displayName)}
       <div class="meta"><b>${esc(u.displayName)}</b><span>${esc(u.userPrincipalName)}</span></div>
       <div class="tags">${u.userType === 'Guest' ? '<span class="chip accent">Guest</span>' : ''}${u.accountEnabled === false ? '<span class="chip danger">Blocked</span>' : ''}</div>
     </div>`).join('');
+}
+
+/** The bar of actions for the ticked users. */
+function selBar() {
+  const n = lookup.selected.size;
+  if (!n) return '';
+  return `<div class="sel-bar"><b>${n} selected</b><span class="spacer"></span>
+    <button class="btn sm" data-selact="export" title="Save the selected users as a report">${icon('download', 'sm')}Export</button>
+    <button class="btn sm" data-selact="group" title="Add or remove them from a group">${icon('users', 'sm')}Group</button>
+    <button class="btn sm" data-selact="licences" title="Assign or remove licences">${icon('badge', 'sm')}Licences</button>
+    <button class="btn sm" data-selact="offboard" title="Offboard them as a list">${icon('userMinus', 'sm')}Offboard</button>
+    <button class="btn sm ghost icon" data-selact="clear" title="Clear the selection">${icon('x', 'sm')}</button></div>`;
+}
+function refreshSel() {
+  const el = $('#lookup-results');
+  el.querySelector('.sel-bar')?.remove();
+  el.insertAdjacentHTML('beforeend', selBar());
+  $$('[data-pick]', el).forEach((c) => { c.checked = lookup.selected.has(c.dataset.pick); });
+  const all = $('[data-pickall]', el);
+  if (all) all.checked = lookup.lastRows.length > 0 && lookup.lastRows.every((u) => lookup.selected.has(u.id));
+}
+/** Sends the ticked users to another screen as a pasted list. */
+function selToList(view, textarea, after) {
+  const upns = [...lookup.selected.values()].map((u) => u.userPrincipalName).filter(Boolean);
+  showView(view);
+  $(textarea).value = upns.join('\n');
+  after?.();
+  toast(`${upns.length} ${upns.length === 1 ? 'person' : 'people'} added to the list`, 'info');
+}
+function selAction(act) {
+  const users = [...lookup.selected.values()];
+  if (act === 'clear') { lookup.selected.clear(); refreshSel(); return; }
+  if (act === 'export') {
+    const tenant = slug(app.session?.tenantName || 'tenant');
+    saveReport({
+      base: `${tenant}-selected-users-${stamp()}`, title: 'Selected users',
+      summary: [['Users', users.length], ['Blocked', users.filter((u) => u.accountEnabled === false).length], ['Guests', users.filter((u) => u.userType === 'Guest').length]],
+      sheets: [{ name: 'Users', columns: ['Display name', 'UPN', 'Email', 'Job title', 'Department', 'Type', 'Sign-in'],
+        rows: users.map((u) => [u.displayName, u.userPrincipalName, u.mail || '', u.jobTitle || '', u.department || '', u.userType || 'Member', u.accountEnabled === false ? 'Blocked' : 'Enabled']), status: [6] }],
+    });
+    return;
+  }
+  if (act === 'group') return selToList('group', '#group-users', updateGroupCount);
+  if (act === 'licences') return selToList('licenses', '#lic-users', updateLicCount);
+  if (act === 'offboard') {
+    selToList('offboard', '#off-list', () => { setOffMode('many'); updateOffCount(); });
+  }
 }
 
 async function selectUser(id, { keepScroll = false } = {}) {
@@ -2545,6 +2634,7 @@ async function editAutopilot(d) {
 }
 
 function initAutopilot() {
+  initEntraDevices();
   $('#dev-tabs').addEventListener('click', (e) => {
     const b = e.target.closest('[data-t]');
     if (b) showDevTab(b.dataset.t);
@@ -2579,8 +2669,134 @@ function initAutopilot() {
   });
 }
 
+// ------------------------------------------------------------------ Entra ID: stale device records
+const ed = { rows: [], total: 0, loaded: false, days: 90, picked: new Set(), busy: false };
+async function loadEntraDevices() {
+  ed.loaded = true;
+  ed.picked.clear();
+  $('#ed-table').innerHTML = '<div class="empty"><div class="spinner"></div><p class="hint">Reading Entra ID device records…</p></div>';
+  try {
+    const r = await invoke('stale_entra_devices', { days: ed.days });
+    ed.rows = r.rows;
+    ed.total = r.total;
+    drawEntraDevices();
+  } catch (e) {
+    ed.loaded = false;
+    $('#ed-table').innerHTML = emptyState('alert', "Couldn't read device records", String(e));
+  }
+}
+function edVisible() {
+  const q = $('#ed-filter').value.trim().toLowerCase();
+  const hide = $('#ed-hide-protected').checked;
+  return ed.rows.filter((d) => (!hide || !d.protected) && (!q || `${d.displayName} ${d.os} ${d.join}`.toLowerCase().includes(q)));
+}
+function drawEntraDevices() {
+  const rows = edVisible();
+  const protectedCount = ed.rows.filter((d) => d.protected).length;
+  $('#ed-count').textContent = `${ed.rows.length} of ${ed.total} records${protectedCount ? ` · ${protectedCount} to leave alone` : ''}`;
+  const n = ed.picked.size;
+  const can = rows.filter((d) => !d.protected);
+  $('#ed-table').innerHTML = `<div class="results-head"><h3>${rows.length} device record${rows.length === 1 ? '' : 's'} not signed in for ${ed.days}+ days</h3><span class="spacer"></span>
+      <span class="hint">${n ? `${n} selected` : ''}</span>
+      <button class="btn sm" data-ed="export">${icon('download', 'sm')}Export</button>
+      <button class="btn sm" data-ed="enable" ${n ? '' : 'disabled'}>Enable</button>
+      <button class="btn sm" data-ed="disable" ${n ? '' : 'disabled'}>Disable</button>
+      <button class="btn sm danger" data-ed="delete" ${n ? '' : 'disabled'}>${icon('trash', 'sm')}Delete</button></div>
+    ${rows.length ? `<div class="table-wrap" style="max-height:calc(100vh - 300px)"><table><thead><tr>
+      <th><input type="checkbox" data-ed-all ${can.length && can.every((d) => ed.picked.has(d.id)) ? 'checked' : ''} title="Select all that can be changed" /></th>
+      <th>Device</th><th>OS</th><th>Join type</th><th>Last sign-in</th><th>Registered</th><th>Status</th></tr></thead><tbody>
+      ${rows.map((d) => `<tr>
+        <td>${d.protected ? '' : `<input type="checkbox" data-ed-pick="${esc(d.id)}" ${ed.picked.has(d.id) ? 'checked' : ''} />`}</td>
+        <td><b>${esc(d.displayName || '(no name)')}</b>${d.protected ? `<div class="sub">${esc(d.protected)}</div>` : ''}</td>
+        <td>${esc(d.os)}</td><td>${esc(d.join)}</td>
+        <td>${d.lastSignIn ? `${esc(fmtDate(d.lastSignIn))}<div class="sub">${esc(d.idleDays)} days ago</div>` : '<span class="hint">Never</span>'}</td>
+        <td>${esc(fmtDate(d.registered) || '')}</td>
+        <td>${d.enabled ? '<span class="chip">Enabled</span>' : '<span class="chip warn">Disabled</span>'}${d.protected ? ' <span class="chip info">Leave alone</span>' : ''}</td>
+      </tr>`).join('')}</tbody></table></div>`
+    : emptyState('check', 'Nothing to clean up', `No device records match (out of ${ed.total}).`)}`;
+}
+async function runEntraAction(action) {
+  const picked = ed.rows.filter((d) => ed.picked.has(d.id));
+  if (!picked.length || ed.busy) return;
+  const verb = { delete: 'Delete', disable: 'Disable', enable: 'Enable' }[action];
+  const what = {
+    delete: 'They are removed from Entra ID. BitLocker recovery keys stored on these records are deleted too. A device that is still in use has to be joined or registered again.',
+    disable: 'They can no longer sign in or use device-based Conditional Access. You can enable them again.',
+    enable: 'They can sign in again.',
+  }[action];
+  const ok = await openModal({
+    title: `${verb} ${picked.length} device record${picked.length === 1 ? '' : 's'}?`,
+    body: `<div class="stack"><span>${what}</span>
+      <span class="hint">${picked.slice(0, 8).map((d) => esc(d.displayName)).join(', ')}${picked.length > 8 ? ` and ${picked.length - 8} more` : ''}</span>
+      ${action === 'delete' ? `<span>Type <b>${picked.length}</b> to confirm.</span><input type="text" id="ed-confirm" autocomplete="off" />` : ''}</div>`,
+    actions: [{ label: 'Cancel', value: null }, {
+      label: verb, kind: action === 'enable' ? 'primary' : 'danger',
+      value: (m) => (action !== 'delete' || $('#ed-confirm', m).value.trim() === String(picked.length) ? true : (toast(`Type ${picked.length} to confirm`, 'error'), undefined)),
+    }],
+  });
+  if (!ok) return;
+  ed.busy = true;
+  setBusy(true);
+  try {
+    let res;
+    try {
+      res = await invoke('entra_device_action', { ids: picked.map((d) => d.id), action });
+    } catch (e) {
+      if (!String(e).startsWith('NEEDS_PERMISSION:')) throw e;
+      const perm = String(e).split(':')[1];
+      if (!(await approvePermission(perm))) return;
+      res = await invoke('entra_device_action', { ids: picked.map((d) => d.id), action });
+    }
+    const done = res.filter((r) => r.ok);
+    const failed = res.filter((r) => !r.ok);
+    for (const r of done) {
+      ed.picked.delete(r.id);
+      if (action === 'delete') ed.rows = ed.rows.filter((d) => d.id !== r.id);
+      else { const d = ed.rows.find((x) => x.id === r.id); if (d) d.enabled = action === 'enable'; }
+    }
+    drawEntraDevices();
+    toast(`${verb}d ${done.length} of ${res.length}${failed.length ? `; ${failed.length} not changed: ${failed.slice(0, 3).map((r) => `${r.name || r.id}: ${r.message}`).join('; ')}` : ''}`, failed.length ? 'error' : 'success');
+  } catch (e) {
+    toast(String(e), 'error');
+  } finally {
+    ed.busy = false;
+    setBusy(false);
+  }
+}
+function initEntraDevices() {
+  $('#ed-filter').addEventListener('input', drawEntraDevices);
+  $('#ed-hide-protected').addEventListener('change', drawEntraDevices);
+  $('#ed-refresh').addEventListener('click', loadEntraDevices);
+  $('#ed-days').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-d]');
+    if (!b) return;
+    ed.days = +b.dataset.d;
+    $$('#ed-days button').forEach((x) => x.classList.toggle('active', x === b));
+    loadEntraDevices();
+  });
+  $('#ed-table').addEventListener('click', (e) => {
+    const pick = e.target.closest('[data-ed-pick]');
+    if (pick) { pick.checked ? ed.picked.add(pick.dataset.edPick) : ed.picked.delete(pick.dataset.edPick); drawEntraDevices(); return; }
+    const all = e.target.closest('[data-ed-all]');
+    if (all) { edVisible().filter((d) => !d.protected).forEach((d) => (all.checked ? ed.picked.add(d.id) : ed.picked.delete(d.id))); drawEntraDevices(); return; }
+    const act = e.target.closest('[data-ed]');
+    if (!act) return;
+    if (act.dataset.ed === 'export') {
+      const rows = edVisible();
+      saveReport({
+        base: `${slug(app.session?.tenantName || 'tenant')}-stale-entra-devices-${stamp()}`, title: `Entra ID devices not signed in for ${ed.days}+ days`,
+        summary: [['Device records', ed.total], [`Not signed in for ${ed.days}+ days`, ed.rows.length], ['To leave alone (AD, Autopilot or Intune)', ed.rows.filter((d) => d.protected).length]],
+        sheets: [{ name: 'Devices', columns: ['Device', 'OS', 'Join type', 'Last sign-in', 'Days since', 'Registered', 'Enabled', 'Note'],
+          rows: rows.map((d) => [d.displayName, d.os, d.join, reportDate(d.lastSignIn) || 'Never', d.idleDays, reportDate(d.registered), d.enabled ? 'Enabled' : 'Disabled', d.protected || '']) }],
+      });
+      return;
+    }
+    runEntraAction(act.dataset.ed);
+  });
+}
+
 // ------------------------------------------------------------------ Intune: tabs
-const DEV_TABS = ['managed', 'compliance', 'bulk', 'policies', 'scripts', 'autopilot'];
+const DEV_TABS = ['managed', 'compliance', 'bulk', 'policies', 'scripts', 'autopilot', 'entra'];
 function showDevTab(tab) {
   $$('#dev-tabs button').forEach((x) => x.classList.toggle('active', x.dataset.t === tab));
   DEV_TABS.forEach((k) => $(`#dev-${k}`).classList.toggle('hidden', k !== tab));
@@ -2588,6 +2804,7 @@ function showDevTab(tab) {
   if (tab === 'compliance' && !dc.loaded) loadCompliance();
   if (tab === 'policies' && !pol.loaded) loadPolicies();
   if (tab === 'scripts' && !scr.loaded) loadScripts();
+  if (tab === 'entra' && !ed.loaded) loadEntraDevices();
 }
 /** Opens a device found by name on the Devices tab. */
 function findDevice(name) {
@@ -2719,11 +2936,13 @@ async function deviceReportModal() {
       <label class="radio-row"><input type="radio" name="drs" value="laptops" /><div><b>Laptops only</b><div class="hint">Where Intune knows the chassis type. It's often unknown for older or Mac devices, so check the count.</div></div></label>
       <label class="radio-row"><input type="radio" name="drs" value="all" /><div><b>All devices</b><div class="hint">Including phones and tablets.</div></div></label>
       <span class="hint"><b>Enrolment type</b>: <i>Fully managed</i> means company-owned and Entra or hybrid joined (or Apple Automated Device Enrolment). <i>Partially managed</i> means personal, Entra registered only, or BYOD user enrolment. The basis columns are included.</span>
+      ${formatChooser()}
       <div id="dr-status"></div>
     </div>`,
+    onMount: wireFormatChooser,
     actions: [
       { label: 'Cancel', value: null },
-      { label: 'Export CSV', kind: 'primary', value: (m) => { runDeviceReport(m); return undefined; } },
+      { label: 'Export', kind: 'primary', value: (m) => { runDeviceReport(m); return undefined; } },
     ],
   });
 }
@@ -2742,11 +2961,23 @@ async function runDeviceReport(m) {
       return v ?? '';
     };
     const tenant = slug(app.session?.tenantName || 'tenant');
-    const saved = await saveCsv(`${tenant}-${scope === 'all' ? 'devices' : scope}-${stamp()}.csv`, DEVICE_REPORT_COLS.map((c) => c[1]), r.rows.map((d) => DEVICE_REPORT_COLS.map((c) => csvCell(value(c, d)))));
     const n = (f) => r.rows.filter(f).length;
+    const columns = DEVICE_REPORT_COLS.map((c) => c[1]);
+    const status = ['compliance', 'encryption'].map((k) => DEVICE_REPORT_COLS.findIndex((c) => c[0] === k));
+    const saved = await saveReport({
+      base: `${tenant}-${scope === 'all' ? 'devices' : scope}-${stamp()}`,
+      title: scope === 'all' ? 'Device report' : scope === 'laptops' ? 'Laptop report' : 'Computer report',
+      summary: [['Devices', r.rows.length], ['Compliant', `${n((d) => d.compliance === 'Compliant')} of ${r.rows.length}`],
+        ['Encrypted', `${n((d) => d.encryption === 'Encrypted')} of ${r.rows.length}`],
+        ['Fully managed', n((d) => d.management === 'Fully managed')], ['Partially managed', n((d) => d.management === 'Partially managed')]],
+      sheets: [
+        { name: 'Devices', columns, rows: r.rows.map((d) => DEVICE_REPORT_COLS.map((c) => value(c, d))), status },
+        { name: 'Not compliant', columns, rows: r.rows.filter((d) => d.compliance !== 'Compliant').map((d) => DEVICE_REPORT_COLS.map((c) => value(c, d))), status },
+      ],
+    });
     const laptopNote = scope === 'laptops' && r.computersWithChassis === 0
       ? `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>Intune doesn't know the chassis type for any computer here. Use "Windows and Mac computers" instead.</span></div>` : '';
-    status.innerHTML = `${laptopNote}<div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${n((d) => d.compliance === 'Compliant')} compliant, ${n((d) => d.encryption === 'Encrypted')} encrypted, ${n((d) => d.management === 'Fully managed')} fully managed. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+    status.innerHTML = `${laptopNote}<div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${n((d) => d.compliance === 'Compliant')} compliant, ${n((d) => d.encryption === 'Encrypted')} encrypted, ${n((d) => d.management === 'Fully managed')} fully managed. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export to try again.'}</span></div>`;
   } catch (e) {
     status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   } finally {
@@ -3229,16 +3460,18 @@ async function exportUsersModal() {
       <label class="switch"><input type="checkbox" id="ur-guests" checked /><span class="track"></span>Include guest accounts</label>
       <label class="switch"><input type="checkbox" id="ur-deleted" /><span class="track"></span>Include deleted accounts (recycle bin, last 30 days)</label>
       <span class="hint">Dates are in your local time. Last sign-in needs Entra ID P1 or P2 and is blank for accounts that have never signed in. Large tenants can take a minute.</span>
+      ${formatChooser()}
       <div id="ur-status"></div>
     </div>`,
     onMount: (m) => {
+      wireFormatChooser(m);
       const del = $(`[data-col="${REPORT_COLUMNS.findIndex((c) => c.key === 'deleted')}"]`, m);
       $('#ur-deleted', m).addEventListener('change', (e) => { if (e.target.checked) del.checked = true; });
     },
     actions: [
       { label: 'Cancel', value: null },
       {
-        label: 'Export CSV', kind: 'primary',
+        label: 'Export', kind: 'primary',
         value: (m) => {
           const cols = $$('[data-col]', m).filter((c) => c.checked).map((c) => REPORT_COLUMNS[+c.dataset.col]);
           if (!cols.length) { toast('Choose at least one column', 'error'); return undefined; }
@@ -3266,12 +3499,19 @@ async function runUsersReport(m, cols, guests, deleted = false) {
       return v ?? '';
     };
     const tenant = slug(app.session?.tenantName || 'tenant');
-    const saved = await saveCsv(`${tenant}-m365-users-${stamp()}.csv`, cols.map((c) => c.header), rows.map((u) => cols.map((c) => csvCell(value(c, u)))));
+    const by = (st) => rows.filter((u) => u.status === st).length;
+    const saved = await saveReport({
+      base: `${tenant}-m365-users-${stamp()}`, title: 'Microsoft 365 users',
+      summary: [['Accounts', rows.length], ['Active', by('Active')], ['Blocked', by('Blocked')], ...(deleted ? [['Deleted (recycle bin)', by('Deleted')]] : []),
+        ['Guests', rows.filter((u) => u.userType === 'Guest').length]],
+      notes,
+      sheets: [{ name: 'Users', columns: cols.map((c) => c.header), rows: rows.map((u) => cols.map((c) => value(c, u))), status: cols.map((c, i) => (c.key === 'status' ? i : -1)).filter((i) => i >= 0) }],
+    });
     const counts = cols.some((c) => c.exchange) && !r.mailboxNote
       ? ` · ${rows.filter((u) => u.mailboxType === 'UserMailbox').length} user mailboxes, ${rows.filter((u) => u.mailboxType === 'SharedMailbox').length} shared`
       : '';
     status.innerHTML = `${notes.map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
-      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${rows.length} accounts${counts}${deleted ? ` · ${rows.filter((u) => u.status === 'Blocked').length} blocked, ${rows.filter((u) => u.status === 'Deleted').length} deleted` : ''}. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${rows.length} accounts${counts}${deleted ? ` · ${rows.filter((u) => u.status === 'Blocked').length} blocked, ${rows.filter((u) => u.status === 'Deleted').length} deleted` : ''}. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export to try again.'}</span></div>`;
   } catch (e) {
     status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   } finally {
@@ -3393,9 +3633,11 @@ async function checksReportModal() {
       <label class="radio-row"><input type="radio" name="crs" value="personal" /><div><b>All personal devices</b><div class="hint">Including personal phones and tablets.</div></div></label>
       <label class="radio-row"><input type="radio" name="crs" value="computers" /><div><b>All computers</b><div class="hint">Corporate and personal Windows and Mac devices.</div></div></label>
       <span class="hint">Each check reads <i>Compliant</i>, <i>Not compliant</i> with the reason, <i>Not evaluated yet</i>, or <i>Not checked by policy</i> when the compliance policy that applies to the device doesn't include that setting. OS updates are measured against the policy's minimum OS version. When Intune doesn't say which setting failed, the device's own OS version and encryption status are used, and anything still unclear reads <i>Unknown</i>.</span>
+      ${formatChooser()}
       <div id="cr-status"></div>
     </div>`,
-    actions: [cancelReport, { label: 'Export CSV', kind: 'primary', value: (m) => { runChecksReport(m); return undefined; } }],
+    onMount: wireFormatChooser,
+    actions: [cancelReport, { label: 'Export', kind: 'primary', value: (m) => { runChecksReport(m); return undefined; } }],
   });
 }
 async function runChecksReport(m) {
@@ -3414,7 +3656,25 @@ async function runChecksReport(m) {
     }
     const value = ([k, , date], d) => (date ? reportDate(d[k]) : d[k] ?? '');
     const tenant = slug(app.session?.tenantName || 'tenant');
-    const saved = await saveCsv(`${tenant}-${scope === 'byod' ? 'byod' : scope}-compliance-checks-${stamp()}.csv`, CHECK_COLS.map((c) => c[1]), r.rows.map((d) => CHECK_COLS.map((c) => csvCell(value(c, d)))));
+    const columns = CHECK_COLS.map((c) => c[1]);
+    const status = ['compliance', 'updates', 'encryption', 'protection', 'password', 'screenlock', 'encryptedNow'].map((k) => CHECK_COLS.findIndex((c) => c[0] === k));
+    const asRow = (d) => CHECK_COLS.map((c) => value(c, d));
+    const passCount = (k) => {
+      const ok = r.rows.filter((d) => d[k] === 'Compliant').length;
+      const bad = r.rows.filter((d) => String(d[k]).startsWith('Not compliant')).length;
+      return `${ok} compliant · ${bad} not compliant · ${r.rows.length - ok - bad} other`;
+    };
+    const saved = await saveReport({
+      base: `${tenant}-${scope === 'byod' ? 'byod' : scope}-compliance-checks-${stamp()}`,
+      title: scope === 'byod' ? 'BYOD compliance checks' : scope === 'personal' ? 'Personal device compliance checks' : 'Computer compliance checks',
+      summary: [['Devices', r.rows.length], ['Compliant overall', `${r.rows.filter((d) => d.compliance === 'Compliant').length} of ${r.rows.length}`],
+        ...Object.entries(CHECK_NAMES).map(([k, label]) => [label, passCount(k)])],
+      notes: r.notes || [],
+      sheets: [
+        { name: 'Devices', columns, rows: r.rows.map(asRow), status },
+        { name: 'Needs attention', columns, rows: r.rows.filter((d) => d.compliance !== 'Compliant').map(asRow), status },
+      ],
+    });
     const summary = Object.entries(CHECK_NAMES).map(([k, label]) => {
       const ok = r.rows.filter((d) => d[k] === 'Compliant').length;
       const bad = r.rows.filter((d) => String(d[k]).startsWith('Not compliant')).length;
@@ -3422,7 +3682,7 @@ async function runChecksReport(m) {
     }).join('');
     status.innerHTML = `${(r.notes || []).map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
       <table class="check-summary"><thead><tr><th>Check</th><th>Compliant</th><th>Not compliant</th><th>Other</th></tr></thead><tbody>${summary}</tbody></table>
-      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${r.rows.filter((d) => d.compliance === 'Compliant').length} compliant overall. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${r.rows.filter((d) => d.compliance === 'Compliant').length} compliant overall. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export to try again.'}</span></div>`;
     if (r.diagnostics) {
       status.insertAdjacentHTML('beforeend', `<div class="mt-row" style="margin-top:8px"><span class="hint">A result looks wrong? Save the raw Intune data behind this report and send it to whoever supports Tenant Toolkit. It has no user names or serial numbers.</span>
         <button class="btn sm ghost" data-diag>${icon('download', 'sm')}Save diagnostics</button></div>`);
@@ -3443,11 +3703,88 @@ async function runChecksReport(m) {
   }
 }
 
+// ------------------------------------------------------------------ security posture
+const PERMISSION_WHY = {
+  'Policy.Read.All': 'read security defaults and Conditional Access policies',
+  'Directory.AccessAsUser.All': 'disable and delete Entra device records as you (your admin role still decides what you can change)',
+};
+/** Asks for an extra Graph permission once, through a browser sign-in. True when approved. */
+async function approvePermission(permission) {
+  if (!(await confirmModal({
+    title: `Approve ${permission}?`,
+    body: `Tenant Toolkit needs the <b>${esc(permission)}</b> permission to ${esc(PERMISSION_WHY[permission] || 'do this')}. Your browser opens so you can approve it; an admin only approves it once per tenant.`,
+    confirm: 'Open browser',
+  }))) return false;
+  try {
+    toast(await invoke('grant_graph_permission', { permission }), 'success');
+    return true;
+  } catch (e) {
+    toast(String(e), 'error');
+    return false;
+  }
+}
+const toneClass = (st) => ({ Good: 'success', Review: 'warn', 'At risk': 'danger' }[st] || '');
+async function securityReportModal() {
+  await openModal({
+    title: 'Security posture report',
+    wide: true,
+    body: `<div class="stack">
+      <span class="hint">A client-ready summary of <b>${esc(app.session?.tenantName || 'this tenant')}</b>'s identity security: MFA registration and enforcement, admins, legacy authentication, inactive accounts and Secure Score. Sign-in based checks need Entra ID P1 or P2.</span>
+      ${formatChooser()}
+      <div id="sec-status"></div>
+    </div>`,
+    onMount: wireFormatChooser,
+    actions: [{ label: 'Close', value: null }, { label: 'Create report', kind: 'primary', value: (m) => { runSecurityReport(m); return undefined; } }],
+  });
+}
+async function runSecurityReport(m) {
+  const status = $('#sec-status', m);
+  const btn = $('.btn.primary', m);
+  btn.disabled = true;
+  status.innerHTML = '<div class="picker-msg"><span class="spinner sm"></span>Reading users, MFA registration, admin roles, policies and 30 days of legacy sign-ins…</div>';
+  try {
+    const r = await invoke('security_report');
+    const tenant = slug(app.session?.tenantName || 'tenant');
+    const d = (v) => reportDate(v);
+    const saved = await saveReport({
+      base: `${tenant}-security-posture-${stamp()}`,
+      title: 'Security posture',
+      summary: r.findings.map((f) => [f.area, `${f.status}: ${f.detail}`]),
+      notes: r.notes,
+      sheets: [
+        { name: 'Findings', columns: ['Area', 'Result', 'Detail'], rows: r.findings.map((f) => [f.area, f.status, f.detail]), status: [1] },
+        { name: 'Admins', columns: ['Name', 'UPN', 'Roles', 'MFA', 'Sign-in'], rows: r.admins.map((a) => [a.displayName, a.userPrincipalName, a.roles, a.mfa, a.enabled ? 'Enabled' : 'Blocked']), status: [3] },
+        { name: 'MFA not registered', columns: ['Name', 'UPN', 'Methods registered', 'Last sign-in'], rows: r.notRegistered.map((u) => [u.displayName, u.userPrincipalName, u.methods || 'None', d(u.lastSignIn)]) },
+        { name: 'Legacy sign-ins', columns: ['UPN', 'Client', 'Succeeded', 'Failed', 'Last seen'], rows: r.legacy.map((x) => [x.userPrincipalName, x.client, x.succeeded, x.failed, d(x.lastSeen)]) },
+        { name: 'Conditional Access', columns: ['Policy', 'State', 'What it does'], rows: r.conditionalAccess.map((p) => [p.name, p.state, p.summary]) },
+        { name: 'Inactive guests', columns: ['Name', 'UPN', 'Last sign-in', 'Created'], rows: r.inactiveGuests.map((u) => [u.displayName, u.userPrincipalName, d(u.lastSignIn) || 'Never', d(u.created)]) },
+        { name: 'Inactive licensed users', columns: ['Name', 'UPN', 'Last sign-in', 'Created'], rows: r.inactiveMembers.map((u) => [u.displayName, u.userPrincipalName, d(u.lastSignIn) || 'Never', d(u.created)]) },
+      ],
+    });
+    const otherNotes = r.notes.filter((n) => !n.includes('Policy.Read.All'));
+    status.innerHTML = `${(r.needs || []).map((p) => `<div class="alert warn" style="margin:0 0 8px">${icon('shield', 'sm')}<span>Security defaults and Conditional Access weren't checked: they need the <b>${esc(p)}</b> permission.</span>
+        <button class="btn sm" data-grant="${esc(p)}">Approve and run again</button></div>`).join('')}
+      ${otherNotes.map((n) => `<div class="alert info" style="margin:0 0 8px">${icon('info', 'sm')}<span>${esc(n)}</span></div>`).join('')}
+      <table class="check-summary"><thead><tr><th>Area</th><th>Result</th><th>Detail</th></tr></thead><tbody>
+      ${r.findings.map((f) => `<tr><td><b>${esc(f.area)}</b></td><td><span class="chip ${toneClass(f.status)}">${esc(f.status)}</span></td><td>${esc(f.detail)}</td></tr>`).join('')}</tbody></table>
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Create report to try again.'}</span></div>`;
+    $$('[data-grant]', status).forEach((b) => b.addEventListener('click', async () => {
+      if (await approvePermission(b.dataset.grant)) runSecurityReport(m);
+    }));
+  } catch (e) {
+    status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ------------------------------------------------------------------ Reports view
 const REPORTS = [
   { group: 'People and access' },
   { id: 'users', icon: 'users', title: 'Users report', text: 'Every account with its status (active, blocked or deleted), last sign-in, licence and mailbox type. Can include offboarded users still in the recycle bin.', run: () => exportUsersModal() },
   { id: 'apps', icon: 'key', title: 'App access', text: 'Apps that sign in with Entra ID, who is assigned to each and when they last signed in.', run: () => appAccessModal() },
+  { group: 'Security' },
+  { id: 'security', icon: 'shield', title: 'Security posture', text: 'MFA registration, admins without MFA, how MFA is enforced, legacy authentication, global admins, inactive guests and Secure Score, each marked Good, Review or At risk.', run: () => securityReportModal() },
   { group: 'Devices' },
   { id: 'devices', icon: 'laptop', title: 'Device report', text: 'Laptops and desktops with primary user, serial, OS version, compliance, encryption, enrolment and check-in dates, and fully or partially managed.', run: () => deviceReportModal() },
   { id: 'checks', icon: 'shield', title: 'Compliance checks (BYOD)', text: 'Pass or fail per device for OS updates, encryption, endpoint protection, password complexity and screen lock.', run: () => checksReportModal() },
@@ -5338,9 +5675,11 @@ const OFF_STEPS = [
   { id: 'convertShared', short: 'Shared mailbox', title: 'Convert to shared mailbox', desc: 'Keeps the mailbox without a licence (up to 50 GB). Runs before licences are removed.', on: true, exo: true },
   { id: 'hideGal', short: 'Hide', title: 'Hide from address lists', desc: 'Removes them from the global address list.', on: true, exo: true },
   { id: 'delegateMailbox', short: 'Mailbox access', title: 'Give someone access to the mailbox', desc: 'Full Access for a delegate (their manager or someone you choose), optionally with Send As.', on: false, exo: true, delegate: true },
+  { id: 'forwardMail', short: 'Forwarding', title: 'Forward new email to the delegate', desc: 'Sends new email on to the delegate, optionally keeping a copy in the mailbox.', on: false, exo: true, delegate: true },
   { id: 'delegateOneDrive', short: 'OneDrive access', title: 'Give someone access to OneDrive', desc: 'Makes the delegate an admin of the OneDrive so they can open and move the files. Runs before licences are removed.', on: false, spo: true, delegate: true },
+  { id: 'transferOwnership', short: 'Ownership', title: 'Hand over groups and Teams they own', desc: 'Makes the delegate an owner of every group, Team and distribution list they own, then removes them as owner, so nothing is left without an owner.', on: false, delegate: true },
   { id: 'removeGroups', short: 'Groups', title: 'Remove from all groups', desc: 'Security, Microsoft 365 and distribution groups. Dynamic and AD-synced groups are skipped.', on: true },
-  { id: 'removeLicenses', short: 'Licences', title: 'Remove licences', desc: 'Removes directly assigned licences and frees the seats.', on: true },
+  { id: 'removeLicenses', short: 'Licences', title: 'Remove licences', desc: 'Removes directly assigned licences and frees the seats. Licences that include Exchange are kept if the mailbox is over 50 GB, has an archive or is on litigation hold, because it would stop working without one.', on: true },
 ];
 function renderOffSteps() {
   $('#off-steps').innerHTML = OFF_STEPS.map((s) => `<label class="check-row">
@@ -5355,6 +5694,7 @@ function syncOoo() {
   const del = OFF_STEPS.some((s) => s.delegate && $(`#off-steps [data-step=${s.id}]`).checked);
   $('#off-delegate').classList.toggle('hidden', !del);
   $('#off-del-mbx').classList.toggle('hidden', !$('#off-steps [data-step=delegateMailbox]').checked);
+  $('#off-del-fwd').classList.toggle('hidden', !$('#off-steps [data-step=forwardMail]').checked);
 }
 let offDelPick;
 /** Who gets mailbox and OneDrive access, for the confirmation. */
@@ -5500,6 +5840,7 @@ function offOptions(name) {
     internalMessage: fill($('#off-msg-int').value), externalMessage: fill($('#off-msg-ext').value),
     delegate: offDelMode() === 'person' ? person?.userPrincipalName || '' : 'manager',
     delegateAutomap: $('#off-del-automap').checked, delegateSendAs: $('#off-del-sendas').checked,
+    forwardKeepCopy: $('#off-del-keep').checked,
   };
 }
 function setOffMode(mode) {
@@ -6202,6 +6543,21 @@ async function init() {
     else runLookup(v);
   });
   $('#lookup-results').addEventListener('click', (e) => {
+    const pick = e.target.closest('[data-pick]');
+    if (pick) {
+      const u = lookup.lastRows.find((x) => x.id === pick.dataset.pick) || lookup.all?.find((x) => x.id === pick.dataset.pick);
+      if (pick.checked && u) lookup.selected.set(u.id, u); else lookup.selected.delete(pick.dataset.pick);
+      refreshSel();
+      return;
+    }
+    const pickAll = e.target.closest('[data-pickall]');
+    if (pickAll) {
+      lookup.lastRows.forEach((u) => (pickAll.checked ? lookup.selected.set(u.id, u) : lookup.selected.delete(u.id)));
+      refreshSel();
+      return;
+    }
+    const act = e.target.closest('[data-selact]');
+    if (act) { selAction(act.dataset.selact); return; }
     const f = e.target.closest('[data-filter]');
     if (f) { lookup.filter = f.dataset.filter; showUserList(); return; }
     if (e.target.closest('[data-more]')) { showUserList({ more: true }); return; }

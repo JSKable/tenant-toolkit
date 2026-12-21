@@ -1,6 +1,6 @@
 [package]
 name = "tenant-toolkit"
-version = "0.3.10"
+version = "0.3.11"
 description = "Modern Microsoft Graph admin utility for Entra ID users, guests and groups"
 edition = "2021"
 rust-version = "1.77"
@@ -24,6 +24,7 @@ sha2 = "0.10"
 rand = "0.8"
 open = "5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rust_xlsxwriter = { version = "0.106", default-features = false }
 
 # OS secret store for remembered sign-ins: Windows Credential Manager / Secret Service (GNOME Keyring, KWallet)
 [target.'cfg(windows)'.dependencies]

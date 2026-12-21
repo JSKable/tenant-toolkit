@@ -15,6 +15,7 @@ mod tenant;
 mod updates;
 mod exchange;
 mod entra_audit;
+mod entra_devices;
 mod licensing;
 mod mfa;
 mod offboard;
@@ -24,12 +25,14 @@ mod tenants;
 mod onboarding;
 mod quarantine;
 mod reports;
+mod security;
 mod session;
 mod signins;
 mod spo;
 mod state;
 mod users;
 mod vault;
+mod xlsx;
 
 fn main() {
     tauri::Builder::default()
@@ -53,6 +56,11 @@ fn main() {
             commands::app_version,
             commands::list_domains,
             commands::list_users,
+            entra_devices::stale_entra_devices,
+            entra_devices::entra_device_action,
+            security::security_report,
+            session::grant_graph_permission,
+            xlsx::save_xlsx,
             commands::search_users,
             commands::get_user_details,
             commands::search_groups,

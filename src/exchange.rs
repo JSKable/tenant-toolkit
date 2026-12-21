@@ -78,7 +78,7 @@ pub(crate) fn text_to_html(t: &str) -> String {
 }
 
 /// "1.234 GB (1,325,000,000 bytes)" -> 1325000000; "Unlimited" -> None.
-fn bytes(s: &str) -> Option<u64> {
+pub(crate) fn bytes(s: &str) -> Option<u64> {
     let inner = s.split('(').nth(1)?.split(' ').next()?;
     inner.replace(',', "").parse().ok()
 }

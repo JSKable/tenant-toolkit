@@ -136,7 +136,7 @@
       <header class="view-head">
         <div><h1>Devices</h1><p>Find an Intune device by name, serial number or user, then see why it's non-compliant, get its recovery keys, or act on it.</p></div>
         <span class="spacer"></span>
-        <div class="seg" id="dev-tabs"><button class="active" data-t="managed"><svg class="i sm" data-icon="laptop"></svg>Devices</button><button data-t="compliance"><svg class="i sm" data-icon="activity"></svg>Compliance</button><button data-t="bulk"><svg class="i sm" data-icon="list"></svg>Bulk actions</button><button data-t="policies"><svg class="i sm" data-icon="shield"></svg>Policies</button><button data-t="scripts"><svg class="i sm" data-icon="file"></svg>Scripts</button><button data-t="autopilot"><svg class="i sm" data-icon="zap"></svg>Autopilot</button></div>
+        <div class="seg" id="dev-tabs"><button class="active" data-t="managed"><svg class="i sm" data-icon="laptop"></svg>Devices</button><button data-t="compliance"><svg class="i sm" data-icon="activity"></svg>Compliance</button><button data-t="bulk"><svg class="i sm" data-icon="list"></svg>Bulk actions</button><button data-t="policies"><svg class="i sm" data-icon="shield"></svg>Policies</button><button data-t="scripts"><svg class="i sm" data-icon="file"></svg>Scripts</button><button data-t="autopilot"><svg class="i sm" data-icon="zap"></svg>Autopilot</button><button data-t="entra"><svg class="i sm" data-icon="trash"></svg>Entra cleanup</button></div>
       </header>
       <div id="dev-compliance" class="hidden">
         <div class="mt-row" style="margin-bottom:14px">
@@ -203,6 +203,19 @@
           <button class="btn sm ghost" id="ap-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
         </div>
         <div class="card results" id="ap-table"></div>
+      </div>
+      <div id="dev-entra" class="hidden">
+        <div class="search-bar" style="height:44px">
+          <svg class="i" data-icon="search"></svg>
+          <input id="ed-filter" type="text" placeholder="Filter by device name or OS…" spellcheck="false" />
+          <span class="hint">Not signed in for</span>
+          <div class="seg sm" id="ed-days"><button data-d="90" class="active">90+ days</button><button data-d="180">180+</button><button data-d="365">1 year+</button></div>
+          <label class="switch" style="margin-left:8px"><input type="checkbox" id="ed-hide-protected" checked /><span class="track"></span>Hide ones to leave alone</label>
+          <span id="ed-count" class="hint"></span>
+          <button class="btn sm ghost" id="ed-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+        </div>
+        <div class="alert info" style="margin-bottom:12px"><svg class="i sm" data-icon="info"></svg><span>Old Entra ID device records from laptops and phones that are gone. Disable first, wait a few weeks in case someone still needs one, then delete. Records synced from AD, registered for Autopilot or managed by Intune are listed but left alone.</span></div>
+        <div class="card results" id="ed-table"></div>
       </div>
       <div id="dev-managed">
       <div class="search-bar">
@@ -685,13 +698,16 @@
           <div class="step-head"><span class="step-num">2</span><h3>Steps</h3></div>
           <div class="checklist" id="off-steps"></div>
           <div id="off-delegate" class="stack hidden" style="margin-top:14px">
-            <b>Who gets access to the mailbox and OneDrive</b>
+            <b>Who gets access (mailbox, forwarded email, OneDrive and groups they own)</b>
             <label class="radio-row"><input type="radio" name="off-del" value="manager" checked /><div><b>Their manager</b><div class="hint">The manager set in Entra. Anyone without a manager is reported and skipped for these steps.</div></div></label>
             <label class="radio-row"><input type="radio" name="off-del" value="person" /><div><b>Someone else</b><div class="hint">The same person for everyone you offboard.</div></div></label>
             <div id="off-del-who" class="hidden"></div>
             <div id="off-del-mbx" class="stack">
               <label class="check-inline"><input type="checkbox" id="off-del-automap" checked /> Show the mailbox in their Outlook automatically</label>
               <label class="check-inline"><input type="checkbox" id="off-del-sendas" /> Also let them send as this mailbox</label>
+            </div>
+            <div id="off-del-fwd" class="stack hidden">
+              <label class="check-inline"><input type="checkbox" id="off-del-keep" checked /> Keep a copy of forwarded email in the mailbox</label>
             </div>
           </div>
           <div id="off-ooo" class="stack" style="margin-top:14px">
