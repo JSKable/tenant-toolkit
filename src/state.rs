@@ -79,6 +79,10 @@ pub struct Settings {
     pub last_profile: String,
     /// No longer used (updates come from GitHub); kept so older settings files still load cleanly.
     pub update_folder: String,
+    /// Your company's name on client reports ("Prepared by").
+    pub brand_name: String,
+    /// Tighter rows in lists and tables.
+    pub compact: bool,
 }
 
 pub fn settings_path(dir: PathBuf) -> PathBuf {

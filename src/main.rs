@@ -51,6 +51,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::get_settings,
             commands::set_theme,
+            commands::set_preferences,
+            commands::set_report_logo,
+            commands::get_report_logo,
+            commands::open_saved,
             commands::default_client_id,
             commands::generate_password,
             commands::app_version,

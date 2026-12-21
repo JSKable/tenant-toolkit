@@ -133,10 +133,9 @@
 
     <!-- ---------------- DEVICES ---------------- -->
     <section class="view" id="view-devices">
-      <header class="view-head">
+      <header class="view-head stacked">
         <div><h1>Devices</h1><p>Find an Intune device by name, serial number or user, then see why it's non-compliant, get its recovery keys, or act on it.</p></div>
-        <span class="spacer"></span>
-        <div class="seg" id="dev-tabs"><button class="active" data-t="managed"><svg class="i sm" data-icon="laptop"></svg>Devices</button><button data-t="compliance"><svg class="i sm" data-icon="activity"></svg>Compliance</button><button data-t="bulk"><svg class="i sm" data-icon="list"></svg>Bulk actions</button><button data-t="policies"><svg class="i sm" data-icon="shield"></svg>Policies</button><button data-t="scripts"><svg class="i sm" data-icon="file"></svg>Scripts</button><button data-t="autopilot"><svg class="i sm" data-icon="zap"></svg>Autopilot</button><button data-t="entra"><svg class="i sm" data-icon="trash"></svg>Entra cleanup</button></div>
+        <div class="seg tabs" id="dev-tabs"><button class="active" data-t="managed"><svg class="i sm" data-icon="laptop"></svg>Devices</button><button data-t="compliance"><svg class="i sm" data-icon="activity"></svg>Compliance</button><button data-t="bulk"><svg class="i sm" data-icon="list"></svg>Bulk actions</button><button data-t="policies"><svg class="i sm" data-icon="shield"></svg>Policies</button><button data-t="scripts"><svg class="i sm" data-icon="file"></svg>Scripts</button><button data-t="autopilot"><svg class="i sm" data-icon="zap"></svg>Autopilot</button><button data-t="entra"><svg class="i sm" data-icon="trash"></svg>Entra cleanup</button></div>
       </header>
       <div id="dev-compliance" class="hidden">
         <div class="mt-row" style="margin-bottom:14px">
@@ -389,9 +388,10 @@
 
     <section class="view" id="view-reports">
       <header class="view-head">
-        <div><h1>Reports</h1><p>Client-ready CSV exports for this tenant, all in one place.</p></div>
+        <div><h1>Reports</h1><p>Client-ready reports for this tenant, as formatted Excel workbooks or CSV.</p></div>
       </header>
       <div id="rp-grid" class="report-grid"></div>
+      <div id="rp-page" class="hidden"></div>
     </section>
 
     <section class="view" id="view-overview">
