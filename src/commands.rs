@@ -281,6 +281,88 @@ pub fn set_theme(app: AppHandle, theme: String) -> Res<()> {
     save_settings(config_dir(&app), &st)
 }
 
+/// Display preferences and report branding. Only the values given are changed.
+#[tauri::command]
+pub fn set_preferences(app: AppHandle, compact: Option<bool>, brand_name: Option<String>) -> Res<()> {
+    let mut st = load_settings(config_dir(&app));
+    if let Some(c) = compact {
+        st.compact = c;
+    }
+    if let Some(n) = brand_name {
+        st.brand_name = n.trim().chars().take(80).collect();
+    }
+    save_settings(config_dir(&app), &st)
+}
+
+const LOGO_FILE: &str = "report-logo";
+
+/// Kind of image from its first bytes: only PNG and JPEG are accepted for the report logo.
+pub(crate) fn logo_kind(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("png")
+    } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpeg")
+    } else {
+        None
+    }
+}
+
+/// The saved report logo, if any.
+pub(crate) fn report_logo(app: &AppHandle) -> Option<Vec<u8>> {
+    let b = std::fs::read(config_dir(app)?.join(LOGO_FILE)).ok()?;
+    logo_kind(&b).map(|_| b)
+}
+
+/// Sets (base64 PNG or JPEG, at most 1 MB) or clears the logo shown on Excel reports.
+#[tauri::command]
+pub fn set_report_logo(app: AppHandle, data: Option<String>) -> Res<()> {
+    use base64::Engine;
+    let dir = config_dir(&app).ok_or("No config directory available")?;
+    let path = dir.join(LOGO_FILE);
+    let Some(data) = data else {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    };
+    let b64 = data.split_once("base64,").map(|(_, d)| d).unwrap_or(&data);
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| "That file couldn't be read".to_string())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("Choose a logo under 1 MB".into());
+    }
+    if logo_kind(&bytes).is_none() {
+        return Err("Choose a PNG or JPEG image".into());
+    }
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
+}
+
+/// The report logo as a data URL for the settings preview.
+#[tauri::command]
+pub fn get_report_logo(app: AppHandle) -> Option<String> {
+    use base64::Engine;
+    let b = report_logo(&app)?;
+    Some(format!("data:image/{};base64,{}", logo_kind(&b)?, base64::engine::general_purpose::STANDARD.encode(b)))
+}
+
+/// Files saved through the save dialog this session: only these can be opened or shown.
+static SAVED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+pub(crate) fn remember_saved(p: &std::path::Path) {
+    if let Ok(mut v) = SAVED.lock() {
+        v.push(p.to_path_buf());
+    }
+}
+
+/// Opens a file saved this session, or (`reveal`) the folder it's in.
+#[tauri::command]
+pub fn open_saved(path: String, reveal: bool) -> Res<()> {
+    let p = PathBuf::from(&path);
+    let known = SAVED.lock().map(|v| v.contains(&p)).unwrap_or(false);
+    if !known {
+        return Err("Only files saved by Tenant Toolkit can be opened from here".into());
+    }
+    let target = if reveal { p.parent().map(|d| d.to_path_buf()).ok_or("No folder")? } else { p };
+    open::that_detached(&target).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn default_client_id() -> String {
     auth::DEFAULT_CLIENT_ID.to_string()
@@ -1199,6 +1281,7 @@ pub async fn save_text_file(app: AppHandle, file_name: String, content: String) 
     let Some(fp) = picked else { return Ok(None) };
     let path = fp.into_path().map_err(|e| e.to_string())?;
     std::fs::write(&path, content.as_bytes()).map_err(|e| format!("Could not save file: {e}"))?;
+    remember_saved(&path);
     Ok(Some(path.display().to_string()))
 }
 

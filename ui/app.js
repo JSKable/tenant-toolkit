@@ -71,17 +71,39 @@ function hydrateIcons(root = document) {
 /**
  * Short message in the corner. Everything except `log: false` is also kept in the
  * notifications panel. `undo`: an async function; adds an Undo button for 8 seconds.
+ * `actions`: [{ label, run }] buttons. The same message again while it's showing is
+ * counted on it (×2) instead of stacking another one. Hovering keeps it open.
  */
-function toast(msg, type = 'info', { undo, log = true } = {}) {
+function toast(msg, type = 'info', { undo, log = true, actions = [], title = '' } = {}) {
+  const box = $('#toasts');
+  const key = `${type}|${msg}`;
+  const same = !undo && [...box.children].find((x) => !x.classList.contains('out') && x.dataset.key === key);
+  if (same) {
+    same.dataset.n = (+same.dataset.n || 1) + 1;
+    $('.toast-n', same).textContent = `×${same.dataset.n}`;
+    same.arm?.();
+    if (log) logNote(msg, type);
+    return;
+  }
   const el = document.createElement('div');
   el.className = `toast ${type}`;
-  el.innerHTML = icon(type === 'success' ? 'check' : type === 'error' ? 'alert' : 'info') + `<span>${esc(msg)}</span>`
+  el.dataset.key = key;
+  el.innerHTML = icon(type === 'success' ? 'check' : type === 'error' ? 'alert' : 'info') + `<span ${title ? `title="${esc(title)}"` : ''}>${esc(msg)} <b class="toast-n"></b></span>`
+    + (actions.length ? `<span class="toast-actions">${actions.map((a, i) => `<button class="btn sm ghost" data-ta="${i}">${esc(a.label)}</button>`).join('')}</span>` : '')
     + (undo ? `<button class="btn sm ghost toast-undo">${icon('undo', 'sm')}Undo</button>` : '');
-  $('#toasts').append(el);
+  box.append(el);
   // At most three at a time; older ones are still in the notifications panel.
-  [...$('#toasts').children].filter((x) => !x.classList.contains('out')).slice(0, -3).forEach((x) => { x.classList.add('out'); setTimeout(() => x.remove(), 300); });
+  [...box.children].filter((x) => !x.classList.contains('out')).slice(0, -3).forEach((x) => { x.classList.add('out'); setTimeout(() => x.remove(), 300); });
   const close = () => { el.classList.add('out'); setTimeout(() => el.remove(), 300); };
-  const timer = setTimeout(close, undo ? 8000 : type === 'error' ? 7000 : 3000);
+  let timer;
+  el.arm = () => { clearTimeout(timer); timer = setTimeout(close, undo ? 8000 : actions.length || type === 'error' ? 7000 : 3000); };
+  el.arm();
+  el.addEventListener('mouseenter', () => clearTimeout(timer));
+  el.addEventListener('mouseleave', () => el.arm());
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-ta]');
+    if (b) { actions[+b.dataset.ta].run(); close(); }
+  });
   if (undo) {
     $('.toast-undo', el).addEventListener('click', async (e) => {
       e.currentTarget.disabled = true;
@@ -92,6 +114,17 @@ function toast(msg, type = 'info', { undo, log = true } = {}) {
   }
   if (log) logNote(msg, type);
 }
+const baseName = (p) => String(p).split(/[\\/]/).pop();
+function openSaved(path, reveal = false) {
+  invoke('open_saved', { path, reveal }).catch((e) => toast(String(e), 'error'));
+}
+/** "Saved name.xlsx" with Open and Show in folder; the full path is in the tooltip. */
+function savedToast(path) {
+  toast(`Saved ${baseName(path)}`, 'success', { title: path, actions: [{ label: 'Open', run: () => openSaved(path) }, { label: 'Show in folder', run: () => openSaved(path, true) }] });
+}
+/** The same, inline in a report's result. */
+const savedLinks = (path) => `Saved as <b title="${esc(path)}">${esc(baseName(path))}</b>
+  <span class="saved-links"><button class="btn sm ghost" data-saved="${esc(path)}">Open</button><button class="btn sm ghost" data-saved="${esc(path)}" data-reveal>Show in folder</button></span>`;
 
 // ------------------------------------------------------------------ notifications panel
 const notes = { items: JSON.parse(localStorage.getItem('tt-notes') || '[]'), unread: 0 };
@@ -139,7 +172,8 @@ async function copy(text, label = 'Copied to clipboard') {
 }
 
 /** Generic modal. `actions`: [{label, value, kind: 'primary'|'danger'|''}]. Resolves with the clicked value (null on cancel). */
-function openModal({ title, body, actions = [{ label: 'Close', value: null }], wide = false, onMount }) {
+function openModal({ title, body, actions = [{ label: 'Close', value: null }], wide = false, onMount, page }) {
+  if (page) return openReportPage({ page, title, body, actions, onMount });
   return new Promise((resolve) => {
     const back = document.createElement('div');
     back.className = 'modal-back';
@@ -166,6 +200,66 @@ function openModal({ title, body, actions = [{ label: 'Close', value: null }], w
     (back.querySelector('.btn.primary, .btn.danger') || back.querySelector('[data-a]')).focus({ preventScroll: true });
   });
 }
+/**
+ * A report as a page in Reports rather than a dialog: room for its results, and it stays
+ * there while you visit other pages. "All reports" keeps the last result to come back to.
+ * Close and Cancel actions are left out: the back button does that.
+ */
+const reportPages = {};
+function openReportPage({ page, title, body, actions, onMount }) {
+  return new Promise((resolve) => {
+    showView('reports');
+    closeReportPage(true);
+    const el = document.createElement('div');
+    el.className = 'report-page';
+    el.dataset.page = page;
+    el.resolve = resolve;
+    const tenant = app.session ? `<div class="modal-tenant" title="The tenant this report is for"><span class="tdot"></span>${esc(app.session.tenantName || app.session.tenantId)}</div>` : '';
+    el.innerHTML = `<div class="rp-top"><button class="btn sm ghost" data-rp-back>${icon('arrow', 'sm flip')}All reports</button><span class="spacer"></span>${tenant}</div>
+      <div class="rp-title"><h2>${esc(title)}</h2><span class="spacer"></span>
+        <div class="row">${actions.map((a, i) => (/^(close|cancel)$/i.test(a.label) ? '' : `<button class="btn ${a.kind || ''}" data-a="${i}">${esc(a.label)}</button>`)).join('')}</div></div>
+      <div class="card rp-body">${body}</div>`;
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('[data-rp-back]')) { closeReportPage(true); return; }
+      const b = e.target.closest('[data-a]');
+      if (!b || b.closest('.report-page') !== el) return;
+      const a = actions[+b.dataset.a];
+      if (typeof a.value === 'function') a.value(el);
+    });
+    $('#rp-page').append(el);
+    $('#rp-page').classList.remove('hidden');
+    $('#rp-grid').classList.add('hidden');
+    onMount?.(el);
+    $('.content').scrollTop = 0;
+  });
+}
+/** Back to the report list. With `keep`, a report that has a result (or is still running) can be reopened. */
+function closeReportPage(keep) {
+  const el = $('#rp-page .report-page');
+  if (el) {
+    el.remove();
+    el.resolve?.(null);
+    const hasResult = [...el.querySelectorAll('[id$="-status"]')].some((x) => x.innerHTML.trim());
+    if (keep && (hasResult || el.dataset.running)) reportPages[el.dataset.page] = { el, at: new Date() };
+  }
+  $('#rp-page').classList.add('hidden');
+  $('#rp-grid').classList.remove('hidden');
+  drawReports();
+}
+function showLastReport(id) {
+  const last = reportPages[id];
+  if (!last) return;
+  closeReportPage(true);
+  delete reportPages[id];
+  $('#rp-page').append(last.el);
+  $('#rp-page').classList.remove('hidden');
+  $('#rp-grid').classList.add('hidden');
+}
+
+/** Headline counts at the top of a report: [[count, label, tone]]. */
+const scoreRow = (items) => `<div class="score-row">${items.filter(Boolean).map(([n, label, tone]) =>
+  `<div class="score ${tone || ''}"><b>${esc(n)}</b><span>${esc(label)}</span></div>`).join('')}</div>`;
+
 async function confirmModal({ title, body, confirm = 'Continue', danger = false }) {
   const v = await openModal({ title, body: `<p>${body}</p>`, actions: [{ label: 'Cancel', value: false }, { label: confirm, value: true, kind: danger ? 'danger' : 'primary' }] });
   return v === true;
@@ -197,11 +291,22 @@ function applyTenantColour(info) {
   $('#tenant-pill').innerHTML = `<span class="tdot"></span>${esc(info.tenantName || info.tenantId)}`;
 }
 
-function fmtDate(s) {
-  if (!s) return '';
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const MONTHS_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+function validDate(s) {
+  if (!s) return null;
   const d = new Date(s);
-  if (isNaN(d) || d.getFullYear() < 1990) return '';
-  return d.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  return isNaN(d) || d.getFullYear() < 1990 ? null : d;
+}
+/** "16 Nov 2025": day first with the month in words, so it reads the same whatever the computer's region. */
+function fmtDay(s) {
+  const d = validDate(s);
+  return d ? `${d.getDate()} ${MONTHS[d.getMonth()]} ${d.getFullYear()}` : '';
+}
+/** "16 Nov 2025, 1:02 pm" */
+function fmtDate(s) {
+  const d = validDate(s);
+  return d ? `${fmtDay(d)}, ${d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}` : '';
 }
 function ago(s) {
   const d = new Date(s);
@@ -276,7 +381,7 @@ async function saveCsv(fileName, header, lines) {
   const content = '﻿' + [header, ...lines].map((r) => r.join(',')).join('\r\n') + '\r\n';
   try {
     const path = await invoke('save_text_file', { fileName, content });
-    if (path) toast(`Saved ${path}`, 'success');
+    if (path) savedToast(path);
     return path || null; // null = the save dialog was cancelled
   } catch (e) {
     toast(String(e), 'error');
@@ -287,7 +392,7 @@ async function saveCsv(fileName, header, lines) {
 async function saveXlsx(fileName, book) {
   try {
     const path = await invoke('save_xlsx', { fileName, book });
-    if (path) toast(`Saved ${path}`, 'success');
+    if (path) savedToast(path);
     return path || null;
   } catch (e) {
     toast(String(e), 'error');
@@ -307,7 +412,7 @@ function wireFormatChooser(m) {
     $$('[data-format] button', m).forEach((x) => x.classList.toggle('active', x === b));
   });
 }
-const todayLong = () => new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+const todayLong = () => { const d = new Date(); return `${d.getDate()} ${MONTHS_LONG[d.getMonth()]} ${d.getFullYear()}`; };
 /**
  * Saves a report table as Excel (with a summary sheet) or CSV, per the chosen format.
  * `rows` hold plain values; `status` lists the columns coloured by result in Excel.
@@ -318,7 +423,7 @@ function saveReport({ base, title, summary = [], notes = [], sheets }) {
     return saveCsv(`${base}.csv`, s.columns, s.rows.map((r) => r.map((c) => csvCell(c))));
   }
   const tenant = app.session?.tenantName || app.session?.tenantId || '';
-  return saveXlsx(`${base}.xlsx`, { title, subtitle: `${tenant} · ${todayLong()}`, summary, notes, sheets: sheets.filter((s) => s.rows.length || s === sheets[0]) });
+  return saveXlsx(`${base}.xlsx`, { title, subtitle: `${tenant} · ${todayLong()}`, preparedFor: tenant, date: todayLong(), summary, notes, sheets: sheets.filter((s) => s.rows.length || s === sheets[0]) });
 }
 function pickFile() {
   return new Promise((resolve) => {
@@ -1067,7 +1172,7 @@ function showUserList({ more = false } = {}) {
       `<button class="${k === lookup.filter ? 'active' : ''}" data-filter="${k}">${label} <span class="hint">${counts[k]}</span></button>`).join('')}</div>
     <label class="check-inline" title="Select everyone in this list"><input type="checkbox" data-pickall ${rows.length && rows.every((u) => lookup.selected.has(u.id)) ? 'checked' : ''} /></label>
     <span class="hint">${q ? `${rows.length} match${rows.length === 1 ? '' : 'es'}` : `${rows.length} user${rows.length === 1 ? '' : 's'}`}
-      <button class="btn sm ghost icon" data-reload title="Reload the list">${icon('refresh', 'sm')}</button></span></div>`;
+      <button class="btn sm ghost icon" data-density title="${document.body.classList.contains('compact') ? 'Comfortable rows' : 'Compact rows'}">${icon('list', 'sm')}</button><button class="btn sm ghost icon" data-reload title="Reload the list">${icon('refresh', 'sm')}</button></span></div>`;
   if (!rows.length) {
     el.innerHTML = head + emptyState('search', 'No users found', q ? 'Press Enter to search by object ID or alias too.' : 'Nobody matches this filter.');
     return;
@@ -1183,7 +1288,7 @@ function kvGrid(pairs) {
   if (!items.length) return '<span class="hint">Nothing recorded</span>';
   return `<dl class="kv">${items.map(([k, v, html]) => `<div><dt>${esc(k)}</dt><dd>${html ? v : esc(v)}</dd></div>`).join('')}</dl>`;
 }
-const when = (s) => (fmtDate(s) ? `${esc(fmtDate(s))}<div class="hint">${esc(ago(s))}</div>` : '');
+const when = (s) => (fmtDate(s) ? `<span class="nowrap">${esc(fmtDate(s))}</span><div class="hint">${esc(ago(s))}</div>` : '');
 const person = (p) => `<div class="person" data-user="${esc(p.id)}">${avatar(p.displayName, 'sm')}<div><b>${esc(p.displayName)}</b><span>${esc(p.jobTitle || p.userPrincipalName || '')}</span></div></div>`;
 
 function renderUserDetail(d) {
@@ -2701,7 +2806,8 @@ function drawEntraDevices() {
       <button class="btn sm" data-ed="export">${icon('download', 'sm')}Export</button>
       <button class="btn sm" data-ed="enable" ${n ? '' : 'disabled'}>Enable</button>
       <button class="btn sm" data-ed="disable" ${n ? '' : 'disabled'}>Disable</button>
-      <button class="btn sm danger" data-ed="delete" ${n ? '' : 'disabled'}>${icon('trash', 'sm')}Delete</button></div>
+      <span class="btn-sep"></span>
+      <button class="btn sm danger-soft" data-ed="delete" ${n ? '' : 'disabled'} title="${n ? 'Delete the selected records' : 'Select records to delete. Disable them first and wait a few weeks'}">${icon('trash', 'sm')}Delete</button></div>
     ${rows.length ? `<div class="table-wrap" style="max-height:calc(100vh - 300px)"><table><thead><tr>
       <th><input type="checkbox" data-ed-all ${can.length && can.every((d) => ed.picked.has(d.id)) ? 'checked' : ''} title="Select all that can be changed" /></th>
       <th>Device</th><th>OS</th><th>Join type</th><th>Last sign-in</th><th>Registered</th><th>Status</th></tr></thead><tbody>
@@ -2709,8 +2815,8 @@ function drawEntraDevices() {
         <td>${d.protected ? '' : `<input type="checkbox" data-ed-pick="${esc(d.id)}" ${ed.picked.has(d.id) ? 'checked' : ''} />`}</td>
         <td><b>${esc(d.displayName || '(no name)')}</b>${d.protected ? `<div class="sub">${esc(d.protected)}</div>` : ''}</td>
         <td>${esc(d.os)}</td><td>${esc(d.join)}</td>
-        <td>${d.lastSignIn ? `${esc(fmtDate(d.lastSignIn))}<div class="sub">${esc(d.idleDays)} days ago</div>` : '<span class="hint">Never</span>'}</td>
-        <td>${esc(fmtDate(d.registered) || '')}</td>
+        <td class="nowrap">${d.lastSignIn ? `${esc(fmtDay(d.lastSignIn))}<div class="sub">${esc(d.idleDays)} days ago</div>` : '<span class="hint">Never</span>'}</td>
+        <td class="nowrap">${esc(fmtDay(d.registered))}</td>
         <td>${d.enabled ? '<span class="chip">Enabled</span>' : '<span class="chip warn">Disabled</span>'}${d.protected ? ' <span class="chip info">Leave alone</span>' : ''}</td>
       </tr>`).join('')}</tbody></table></div>`
     : emptyState('check', 'Nothing to clean up', `No device records match (out of ${ed.total}).`)}`;
@@ -2720,7 +2826,7 @@ async function runEntraAction(action) {
   if (!picked.length || ed.busy) return;
   const verb = { delete: 'Delete', disable: 'Disable', enable: 'Enable' }[action];
   const what = {
-    delete: 'They are removed from Entra ID. BitLocker recovery keys stored on these records are deleted too. A device that is still in use has to be joined or registered again.',
+    delete: `They are removed from Entra ID. BitLocker recovery keys stored on these records are deleted too. A device that is still in use has to be joined or registered again.${picked.some((d) => d.enabled) ? ` <b>${picked.filter((d) => d.enabled).length} of them ${picked.filter((d) => d.enabled).length === 1 ? 'is' : 'are'} still enabled</b>: disabling first and waiting a few weeks is safer.` : ''}`,
     disable: 'They can no longer sign in or use device-based Conditional Access. You can enable them again.',
     enable: 'They can sign in again.',
   }[action];
@@ -2929,9 +3035,10 @@ const DEVICE_REPORT_COLS = [
 ];
 async function deviceReportModal() {
   await openModal({
+    page: 'devices',
     title: 'Device report',
     body: `<div class="stack">
-      <span class="hint">A plain-language CSV of Intune devices for a client: name, primary user, serial, OS version, compliance, encryption, enrolment date, last check-in and enrolment type.</span>
+      <span class="hint">A plain-language report of Intune devices for a client: name, primary user, serial, OS version, compliance, encryption, enrolment date, last check-in and enrolment type.</span>
       <label class="radio-row"><input type="radio" name="drs" value="computers" checked /><div><b>Windows and Mac computers</b><div class="hint">Laptops and desktops. Phones and tablets are left out.</div></div></label>
       <label class="radio-row"><input type="radio" name="drs" value="laptops" /><div><b>Laptops only</b><div class="hint">Where Intune knows the chassis type. It's often unknown for older or Mac devices, so check the count.</div></div></label>
       <label class="radio-row"><input type="radio" name="drs" value="all" /><div><b>All devices</b><div class="hint">Including phones and tablets.</div></div></label>
@@ -2963,7 +3070,7 @@ async function runDeviceReport(m) {
     const tenant = slug(app.session?.tenantName || 'tenant');
     const n = (f) => r.rows.filter(f).length;
     const columns = DEVICE_REPORT_COLS.map((c) => c[1]);
-    const status = ['compliance', 'encryption'].map((k) => DEVICE_REPORT_COLS.findIndex((c) => c[0] === k));
+    const toneCols = ['compliance', 'encryption'].map((k) => DEVICE_REPORT_COLS.findIndex((c) => c[0] === k));
     const saved = await saveReport({
       base: `${tenant}-${scope === 'all' ? 'devices' : scope}-${stamp()}`,
       title: scope === 'all' ? 'Device report' : scope === 'laptops' ? 'Laptop report' : 'Computer report',
@@ -2971,13 +3078,15 @@ async function runDeviceReport(m) {
         ['Encrypted', `${n((d) => d.encryption === 'Encrypted')} of ${r.rows.length}`],
         ['Fully managed', n((d) => d.management === 'Fully managed')], ['Partially managed', n((d) => d.management === 'Partially managed')]],
       sheets: [
-        { name: 'Devices', columns, rows: r.rows.map((d) => DEVICE_REPORT_COLS.map((c) => value(c, d))), status },
-        { name: 'Not compliant', columns, rows: r.rows.filter((d) => d.compliance !== 'Compliant').map((d) => DEVICE_REPORT_COLS.map((c) => value(c, d))), status },
+        { name: 'Devices', columns, rows: r.rows.map((d) => DEVICE_REPORT_COLS.map((c) => value(c, d))), status: toneCols },
+        { name: 'Not compliant', columns, rows: r.rows.filter((d) => d.compliance !== 'Compliant').map((d) => DEVICE_REPORT_COLS.map((c) => value(c, d))), status: toneCols },
       ],
     });
     const laptopNote = scope === 'laptops' && r.computersWithChassis === 0
       ? `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>Intune doesn't know the chassis type for any computer here. Use "Windows and Mac computers" instead.</span></div>` : '';
-    status.innerHTML = `${laptopNote}<div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${n((d) => d.compliance === 'Compliant')} compliant, ${n((d) => d.encryption === 'Encrypted')} encrypted, ${n((d) => d.management === 'Fully managed')} fully managed. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export to try again.'}</span></div>`;
+    status.innerHTML = `${laptopNote}${scoreRow([[r.rows.length, 'Devices'], [n((d) => d.compliance === 'Compliant'), 'Compliant', 'success'],
+      [n((d) => d.compliance !== 'Compliant'), 'Not compliant', n((d) => d.compliance !== 'Compliant') ? 'danger' : ''], [n((d) => d.encryption === 'Encrypted'), 'Encrypted'],
+      [n((d) => d.management === 'Fully managed'), 'Fully managed']])}<div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${n((d) => d.compliance === 'Compliant')} compliant, ${n((d) => d.encryption === 'Encrypted')} encrypted, ${n((d) => d.management === 'Fully managed')} fully managed. ${saved ? savedLinks(saved) : 'Not saved; click Export to try again.'}</span></div>`;
   } catch (e) {
     status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   } finally {
@@ -3406,7 +3515,7 @@ function renderTenant(t, err) {
     ${t.inactiveNote ? `<div class="card-pad hint">Not available: ${esc(t.inactiveNote)} (needs Entra ID P1)</div>`
       : t.inactive.length ? `<div class="table-wrap" style="max-height:420px"><table><thead><tr><th>User</th><th>Last sign-in</th><th>Status</th><th>Licences</th></tr></thead><tbody>
         ${t.inactive.map((u) => `<tr class="clickable" data-user="${esc(u.id)}"><td>${esc(u.displayName)}<div class="sub">${esc(u.userPrincipalName)}</div></td>
-          <td>${esc(fmtDate(u.lastSignIn))}<div class="sub">${esc(ago(u.lastSignIn))}</div></td>
+          <td class="nowrap">${esc(fmtDay(u.lastSignIn))}<div class="sub">${esc(ago(u.lastSignIn))}</div></td>
           <td>${u.enabled === false ? '<span class="chip danger">Blocked</span>' : '<span class="chip">Enabled</span>'}${u.guest ? ' <span class="chip accent">Guest</span>' : ''}</td>
           <td>${u.licences ? `<span class="chip ${u.enabled !== false ? 'warn' : ''}">${u.licences}</span>` : '<span class="sub">None</span>'}</td></tr>`).join('')}
         </tbody></table></div>` : '<div class="si-note ok">' + icon('check', 'sm') + '<span>Everyone has signed in within the last 90 days.</span></div>'}`;
@@ -3419,7 +3528,7 @@ function renderMessages(h) {
     ${h.messagesNote ? `<div class="card-pad hint">Not available: ${esc(h.messagesNote)}</div>`
       : h.messages.length ? `<div class="msg-list">${h.messages.map((m) => `<details class="msg-item"><summary>
           <div class="txt"><b>${esc(m.title)}</b><div class="hint">${esc(m.id)} · ${esc((m.services || []).join(', '))} · ${esc(ago(m.updated))}</div></div>
-          ${m.major ? '<span class="chip warn">Major change</span>' : ''}${m.actionBy ? `<span class="chip danger">Act by ${esc(new Date(m.actionBy).toLocaleDateString())}</span>` : ''}
+          ${m.major ? '<span class="chip warn">Major change</span>' : ''}${m.actionBy ? `<span class="chip danger">Act by ${esc(fmtDay(m.actionBy))}</span>` : ''}
           <span class="chip">${esc(friendlySetting(m.category))}</span></summary>
           <div class="post-body">${esc(htmlToText(m.body))}</div></details>`).join('')}</div>`
       : '<div class="card-pad hint">No recent messages.</div>'}`;
@@ -3451,9 +3560,10 @@ function reportDate(v) {
 
 async function exportUsersModal() {
   await openModal({
-    title: 'Export users report',
+    page: 'users',
+    title: 'Users report',
     body: `<div class="stack">
-      <span class="hint">Every account in <b>${esc(app.session?.tenantName || 'this tenant')}</b> as a CSV, for access reviews. Only names, dates and status are included.</span>
+      <span class="hint">Every account in <b>${esc(app.session?.tenantName || 'this tenant')}</b> for access reviews. Only names, dates and status are included.</span>
       <div class="checklist report-cols">${REPORT_COLUMNS.map((c, i) => `<label class="check-row compact">
         <span class="switch"><input type="checkbox" data-col="${i}" ${c.on ? 'checked' : ''} /><span class="track"></span></span>
         <span class="txt"><b>${esc(c.header)}</b><span>${esc(c.label)}${c.exchange ? ' · needs an Exchange admin role' : ''}</span></span></label>`).join('')}</div>
@@ -3511,7 +3621,9 @@ async function runUsersReport(m, cols, guests, deleted = false) {
       ? ` · ${rows.filter((u) => u.mailboxType === 'UserMailbox').length} user mailboxes, ${rows.filter((u) => u.mailboxType === 'SharedMailbox').length} shared`
       : '';
     status.innerHTML = `${notes.map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
-      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${rows.length} accounts${counts}${deleted ? ` · ${rows.filter((u) => u.status === 'Blocked').length} blocked, ${rows.filter((u) => u.status === 'Deleted').length} deleted` : ''}. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export to try again.'}</span></div>`;
+      ${scoreRow([[rows.length, 'Accounts'], [by('Active'), 'Active', 'success'], [by('Blocked'), 'Blocked', by('Blocked') ? 'warn' : ''],
+        deleted && [by('Deleted'), 'Deleted'], [rows.filter((u) => u.userType === 'Guest').length, 'Guests']])}
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${rows.length} accounts${counts}${deleted ? ` · ${rows.filter((u) => u.status === 'Blocked').length} blocked, ${rows.filter((u) => u.status === 'Deleted').length} deleted` : ''}. ${saved ? savedLinks(saved) : 'Not saved; click Export to try again.'}</span></div>`;
   } catch (e) {
     status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   } finally {
@@ -3524,7 +3636,8 @@ async function appAccessModal() {
   let apps = [];
   const picked = new Set();
   await openModal({
-    title: 'Export app access',
+    page: 'apps',
+    title: 'App access',
     body: `<div class="stack">
       <span class="hint">Apps that sign in with Entra ID (single sign-on) and who can use them, as a CSV. Choose the apps to include.</span>
       <div class="mt-row"><input type="text" id="aa-filter" placeholder="Filter apps…" spellcheck="false" style="flex:1" />
@@ -3588,7 +3701,7 @@ async function runAppAccess(m, ids) {
     const tenant = slug(app.session?.tenantName || 'tenant');
     const saved = await saveCsv(`${tenant}-app-access-${stamp()}.csv`, header, lines);
     status.innerHTML = `${(r.notes || []).map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
-      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} rows. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} rows. ${saved ? savedLinks(saved) : 'Not saved; click Export CSV to try again.'}</span></div>`;
   } catch (e) {
     stop();
     status.innerHTML = String(e) === 'Cancelled' ? `<div class="alert info">${icon('info', 'sm')}<span>Stopped.</span></div>` : `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
@@ -3625,8 +3738,8 @@ const CHECK_COLS = [
 const CHECK_NAMES = { updates: 'OS updates', encryption: 'Encryption', protection: 'Endpoint protection', password: 'Password complexity', screenlock: 'Screen lock' };
 async function checksReportModal() {
   await openModal({
+    page: 'checks',
     title: 'Compliance checks report',
-    wide: true,
     body: `<div class="stack">
       <span class="hint">Which devices pass or fail each check: <b>OS updates</b>, <b>encryption</b> (BitLocker or FileVault), <b>endpoint protection</b> (Defender, antivirus, firewall), <b>password complexity</b> and <b>screen lock</b>. Results come from the settings in each device's Intune compliance policies.</span>
       <label class="radio-row"><input type="radio" name="crs" value="byod" checked /><div><b>BYOD computers</b><div class="hint">Personal Windows and Mac devices enrolled in Intune.</div></div></label>
@@ -3657,7 +3770,7 @@ async function runChecksReport(m) {
     const value = ([k, , date], d) => (date ? reportDate(d[k]) : d[k] ?? '');
     const tenant = slug(app.session?.tenantName || 'tenant');
     const columns = CHECK_COLS.map((c) => c[1]);
-    const status = ['compliance', 'updates', 'encryption', 'protection', 'password', 'screenlock', 'encryptedNow'].map((k) => CHECK_COLS.findIndex((c) => c[0] === k));
+    const toneCols = ['compliance', 'updates', 'encryption', 'protection', 'password', 'screenlock', 'encryptedNow'].map((k) => CHECK_COLS.findIndex((c) => c[0] === k));
     const asRow = (d) => CHECK_COLS.map((c) => value(c, d));
     const passCount = (k) => {
       const ok = r.rows.filter((d) => d[k] === 'Compliant').length;
@@ -3671,8 +3784,8 @@ async function runChecksReport(m) {
         ...Object.entries(CHECK_NAMES).map(([k, label]) => [label, passCount(k)])],
       notes: r.notes || [],
       sheets: [
-        { name: 'Devices', columns, rows: r.rows.map(asRow), status },
-        { name: 'Needs attention', columns, rows: r.rows.filter((d) => d.compliance !== 'Compliant').map(asRow), status },
+        { name: 'Devices', columns, rows: r.rows.map(asRow), status: toneCols },
+        { name: 'Needs attention', columns, rows: r.rows.filter((d) => d.compliance !== 'Compliant').map(asRow), status: toneCols },
       ],
     });
     const summary = Object.entries(CHECK_NAMES).map(([k, label]) => {
@@ -3681,15 +3794,17 @@ async function runChecksReport(m) {
       return `<tr><td>${esc(label)}</td><td>${ok}</td><td>${bad ? `<b class="bad">${bad}</b>` : 0}</td><td>${r.rows.length - ok - bad}</td></tr>`;
     }).join('');
     status.innerHTML = `${(r.notes || []).map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
+      ${scoreRow([[r.rows.length, 'Devices'], [r.rows.filter((d) => d.compliance === 'Compliant').length, 'Compliant overall', 'success'],
+        [r.rows.filter((d) => d.compliance !== 'Compliant').length, 'Need attention', r.rows.some((d) => d.compliance !== 'Compliant') ? 'danger' : '']])}
       <table class="check-summary"><thead><tr><th>Check</th><th>Compliant</th><th>Not compliant</th><th>Other</th></tr></thead><tbody>${summary}</tbody></table>
-      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${r.rows.filter((d) => d.compliance === 'Compliant').length} compliant overall. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export to try again.'}</span></div>`;
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${r.rows.filter((d) => d.compliance === 'Compliant').length} compliant overall. ${saved ? savedLinks(saved) : 'Not saved; click Export to try again.'}</span></div>`;
     if (r.diagnostics) {
       status.insertAdjacentHTML('beforeend', `<div class="mt-row" style="margin-top:8px"><span class="hint">A result looks wrong? Save the raw Intune data behind this report and send it to whoever supports Tenant Toolkit. It has no user names or serial numbers.</span>
         <button class="btn sm ghost" data-diag>${icon('download', 'sm')}Save diagnostics</button></div>`);
       $('[data-diag]', status).addEventListener('click', async () => {
         try {
           const path = await invoke('save_text_file', { fileName: `${tenant}-compliance-diagnostics-${stamp()}.json`, content: JSON.stringify(r.diagnostics, null, 2) });
-          if (path) toast(`Saved ${path}`, 'success');
+          if (path) savedToast(path);
         } catch (e) { toast(String(e), 'error'); }
       });
     }
@@ -3726,8 +3841,8 @@ async function approvePermission(permission) {
 const toneClass = (st) => ({ Good: 'success', Review: 'warn', 'At risk': 'danger' }[st] || '');
 async function securityReportModal() {
   await openModal({
+    page: 'security',
     title: 'Security posture report',
-    wide: true,
     body: `<div class="stack">
       <span class="hint">A client-ready summary of <b>${esc(app.session?.tenantName || 'this tenant')}</b>'s identity security: MFA registration and enforcement, admins, legacy authentication, inactive accounts and Secure Score. Sign-in based checks need Entra ID P1 or P2.</span>
       ${formatChooser()}
@@ -3749,7 +3864,8 @@ async function runSecurityReport(m) {
     const saved = await saveReport({
       base: `${tenant}-security-posture-${stamp()}`,
       title: 'Security posture',
-      summary: r.findings.map((f) => [f.area, `${f.status}: ${f.detail}`]),
+      summary: [['Overall', ['At risk', 'Review', 'Good'].map((st) => `${r.findings.filter((f) => f.status === st).length} ${st === 'Review' ? 'to review' : st.toLowerCase()}`).join(' · ')],
+        ...r.findings.map((f) => [f.area, `${f.status}: ${f.detail}`])],
       notes: r.notes,
       sheets: [
         { name: 'Findings', columns: ['Area', 'Result', 'Detail'], rows: r.findings.map((f) => [f.area, f.status, f.detail]), status: [1] },
@@ -3762,12 +3878,15 @@ async function runSecurityReport(m) {
       ],
     });
     const otherNotes = r.notes.filter((n) => !n.includes('Policy.Read.All'));
-    status.innerHTML = `${(r.needs || []).map((p) => `<div class="alert warn" style="margin:0 0 8px">${icon('shield', 'sm')}<span>Security defaults and Conditional Access weren't checked: they need the <b>${esc(p)}</b> permission.</span>
+    const cnt = (st) => r.findings.filter((f) => f.status === st).length;
+    const unchecked = r.findings.length - cnt('At risk') - cnt('Review') - cnt('Good');
+    status.innerHTML = `${scoreRow([[cnt('At risk'), 'At risk', cnt('At risk') ? 'danger' : ''], [cnt('Review'), 'To review', cnt('Review') ? 'warn' : ''],
+        [cnt('Good'), 'Good', 'success'], unchecked && [unchecked, "Couldn't check", '']])}${(r.needs || []).map((p) => `<div class="alert warn" style="margin:0 0 8px">${icon('shield', 'sm')}<span>Security defaults and Conditional Access weren't checked: they need the <b>${esc(p)}</b> permission.</span>
         <button class="btn sm" data-grant="${esc(p)}">Approve and run again</button></div>`).join('')}
       ${otherNotes.map((n) => `<div class="alert info" style="margin:0 0 8px">${icon('info', 'sm')}<span>${esc(n)}</span></div>`).join('')}
       <table class="check-summary"><thead><tr><th>Area</th><th>Result</th><th>Detail</th></tr></thead><tbody>
       ${r.findings.map((f) => `<tr><td><b>${esc(f.area)}</b></td><td><span class="chip ${toneClass(f.status)}">${esc(f.status)}</span></td><td>${esc(f.detail)}</td></tr>`).join('')}</tbody></table>
-      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Create report to try again.'}</span></div>`;
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${saved ? savedLinks(saved) : 'Not saved; click Create report to try again.'}</span></div>`;
     $$('[data-grant]', status).forEach((b) => b.addEventListener('click', async () => {
       if (await approvePermission(b.dataset.grant)) runSecurityReport(m);
     }));
@@ -3796,7 +3915,8 @@ function drawReports() {
   $('#rp-grid').innerHTML = REPORTS.map((r) => (r.group
     ? `<div class="nav-label report-group">${esc(r.group)}</div>`
     : `<div class="card report-card"><div class="report-head">${icon(r.icon)}<b>${esc(r.title)}</b></div><p>${esc(r.text)}</p>
-        <button class="btn sm" data-report="${r.id}">${r.id === 'msp' ? 'Open' : 'Create report'}</button></div>`)).join('');
+        <div class="mt-row"><button class="btn sm" data-report="${r.id}">${r.id === 'msp' ? 'Open' : 'Create report'}</button>
+        ${reportPages[r.id] ? `<button class="btn sm ghost" data-last="${r.id}" title="Back to the result you last created">Last result · ${esc(ago(reportPages[r.id].at))}</button>` : ''}</div></div>`)).join('');
 }
 async function exportAllDevicesRaw() {
   if (!dc.rows.length) {
@@ -3813,8 +3933,10 @@ async function exportAllDevicesRaw() {
 function initReports() {
   drawReports();
   $('#rp-grid').addEventListener('click', (e) => {
+    const last = e.target.closest('[data-last]');
+    if (last) { showLastReport(last.dataset.last); return; }
     const b = e.target.closest('[data-report]');
-    if (b) REPORTS.find((r) => r.id === b.dataset.report)?.run();
+    if (b) { delete reportPages[b.dataset.report]; REPORTS.find((r) => r.id === b.dataset.report)?.run(); }
   });
 }
 
@@ -3862,7 +3984,7 @@ function drawRecycle() {
     ${rows.map((x) => {
       const left = 30 - (daysSince(x.deleted) ?? 0);
       return `<tr><td><b>${esc(x.displayName)}</b><div class="sub">${esc(x.detail)}</div></td><td>${esc(x.extra) || '<span class="sub">—</span>'}</td>
-        <td>${esc(fmtDate(x.deleted))}<div class="sub">${esc(ago(x.deleted))}</div></td>
+        <td class="nowrap">${esc(fmtDay(x.deleted))}<div class="sub">${esc(ago(x.deleted))}</div></td>
         <td><span class="chip ${left <= 5 ? 'warn' : ''}">${Math.max(0, left)} day${left === 1 ? '' : 's'}</span></td>
         <td style="white-space:nowrap;text-align:right"><button class="btn sm primary" data-rb-restore="${esc(x.id)}">${icon('refresh', 'sm')}Restore</button>
           <button class="btn sm ghost icon" title="Delete permanently" data-rb-purge="${esc(x.id)}">${icon('trash', 'sm')}</button></td></tr>`;
@@ -4433,7 +4555,7 @@ function drawShared() {
   if (!sm.rows.length) { $('#sm-table').innerHTML = emptyState('inbox', 'No shared mailboxes', 'Create one for a team address like sales@ or accounts@.'); return; }
   $('#sm-table').innerHTML = `<div class="table-wrap" style="max-height:calc(100vh - 230px)"><table class="clickable"><thead><tr><th>Name</th><th>Address</th><th>Created</th><th></th></tr></thead><tbody>
     ${rows.map((r) => `<tr data-smtp="${esc(r.primarySmtp)}" data-name="${esc(r.displayName)}"><td><b>${esc(r.displayName)}</b></td><td class="mono">${esc(r.primarySmtp)}</td>
-      <td>${esc(fmtDate(r.created))}</td><td>${r.hidden ? '<span class="chip">Hidden from address list</span>' : ''}</td></tr>`).join('')}
+      <td class="nowrap">${esc(fmtDay(r.created))}</td><td>${r.hidden ? '<span class="chip">Hidden from address list</span>' : ''}</td></tr>`).join('')}
     </tbody></table></div>`;
 }
 async function newSharedModal() {
@@ -4746,11 +4868,11 @@ function drawQuarantine() {
     <div class="table-wrap" style="max-height:calc(100vh - 380px)"><table class="clickable"><thead><tr><th style="width:30px"><input type="checkbox" data-qall ${all ? 'checked' : ''} /></th>
       <th>Received</th><th>From</th><th>To</th><th>Subject</th><th>Reason</th><th>Expires</th></tr></thead><tbody>
     ${qs.rows.map((r) => `<tr data-qid="${esc(r.id)}"><td><input type="checkbox" data-qsel="${esc(r.id)}" ${qs.sel.has(r.id) ? 'checked' : ''} /></td>
-      <td>${esc(fmtDate(r.received))}<div class="sub">${esc(ago(r.received))}</div></td>
+      <td class="nowrap">${esc(fmtDate(r.received))}<div class="sub">${esc(ago(r.received))}</div></td>
       <td class="mono">${esc(r.sender)}</td><td class="mono">${esc(r.recipients.slice(0, 2).join(', '))}${r.recipients.length > 2 ? ` +${r.recipients.length - 2}` : ''}</td>
       <td>${esc(r.subject) || '<span class="sub">(no subject)</span>'}</td>
       <td>${qChip(r)}${r.releaseStatus && r.releaseStatus !== 'NOTRELEASED' && r.releaseStatus !== 'NotReleased' ? ` <span class="chip ${/released/i.test(r.releaseStatus) ? 'success' : 'info'}">${esc(friendlySetting(r.releaseStatus))}</span>` : ''}</td>
-      <td>${esc(fmtDate(r.expires))}</td></tr>`).join('')}
+      <td class="nowrap">${esc(fmtDate(r.expires))}</td></tr>`).join('')}
     </tbody></table></div>`;
 }
 function updateQBar() {
@@ -5085,15 +5207,67 @@ async function installUpdate() {
   }
 }
 
+function setCompact(on) {
+  document.body.classList.toggle('compact', on);
+  app.settings.compact = on;
+  invoke('set_preferences', { compact: on }).catch(() => {});
+}
+/** Reads a picked image file as a data URL. */
+function pickImage() {
+  return new Promise((resolve) => {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = 'image/png,image/jpeg';
+    inp.onchange = () => {
+      const f = inp.files[0];
+      if (!f) return resolve(null);
+      const rd = new FileReader();
+      rd.onload = () => resolve(rd.result);
+      rd.readAsDataURL(f);
+    };
+    inp.click();
+  });
+}
 async function settingsModal() {
   const ver = await invoke('app_version').catch(() => '');
+  const logo = await invoke('get_report_logo').catch(() => null);
   await openModal({
     title: 'Settings',
     body: `<div class="stack">
       <div><b>Tenant Toolkit v${esc(ver)}</b></div>
       <span class="hint">Updates come from the project's GitHub releases. The app checks when it starts and every few hours, and shows <b>Update available</b> in the sidebar when there's a new version. Each update is signed, and the app refuses any download whose signature doesn't match.</span>
       <div id="st-status" class="hint"></div>
+      <div class="settings-sec"><b>Display</b>
+        <label class="switch"><input type="checkbox" id="st-compact" ${document.body.classList.contains('compact') ? 'checked' : ''} /><span class="track"></span>Compact rows in lists and tables</label></div>
+      <div class="settings-sec"><b>Client reports</b>
+        <span class="hint">Shown at the top of Excel reports: "Prepared for <i>client</i> by <i>your company</i>", with your logo.</span>
+        <label class="field">Your company name<input type="text" id="st-brand" maxlength="80" placeholder="For example Acme IT" value="${esc(app.settings.brandName || '')}" /></label>
+        <div class="mt-row"><div class="logo-box" id="st-logo">${logo ? `<img src="${logo}" alt="Report logo" />` : '<span class="hint">No logo</span>'}</div>
+          <button class="btn sm" id="st-logo-pick">Choose logo…</button><button class="btn sm ghost ${logo ? '' : 'hidden'}" id="st-logo-clear">Remove</button></div>
+        <span class="hint">PNG or JPEG, under 1 MB. A wide logo works best.</span></div>
     </div>`,
+    onMount: (m) => {
+      $('#st-compact', m).addEventListener('change', (e) => setCompact(e.target.checked));
+      $('#st-brand', m).addEventListener('change', (e) => {
+        app.settings.brandName = e.target.value.trim();
+        invoke('set_preferences', { brandName: app.settings.brandName }).then(() => toast('Company name saved', 'success', { log: false })).catch((err) => toast(String(err), 'error'));
+      });
+      $('#st-logo-pick', m).addEventListener('click', async () => {
+        const data = await pickImage();
+        if (!data) return;
+        try {
+          await invoke('set_report_logo', { data });
+          $('#st-logo', m).innerHTML = `<img src="${data}" alt="Report logo" />`;
+          $('#st-logo-clear', m).classList.remove('hidden');
+          toast('Logo saved', 'success', { log: false });
+        } catch (e) { toast(String(e), 'error'); }
+      });
+      $('#st-logo-clear', m).addEventListener('click', async () => {
+        await invoke('set_report_logo', { data: null }).catch(() => {});
+        $('#st-logo', m).innerHTML = '<span class="hint">No logo</span>';
+        $('#st-logo-clear', m).classList.add('hidden');
+      });
+    },
     actions: [
       { label: 'Release notes', value: () => { invoke('open_url', { url: 'https://github.com/JSKable/tenant-toolkit/releases' }).catch((e) => toast(String(e), 'error')); return undefined; } },
       {
@@ -6449,6 +6623,11 @@ async function init() {
     app.settings = {};
   }
   applyTheme(app.settings.theme || 'dark');
+  document.body.classList.toggle('compact', !!app.settings.compact);
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-saved]');
+    if (b) openSaved(b.dataset.saved, b.hasAttribute('data-reveal'));
+  });
   invoke('app_version').then((v) => $$('.app-version').forEach((el) => (el.textContent = `v${v}`))).catch(() => {});
   $('#login-account').value = app.settings.lastAccount || '';
   $('#login-tenant').value = app.settings.tenant || '';
@@ -6562,6 +6741,7 @@ async function init() {
     if (f) { lookup.filter = f.dataset.filter; showUserList(); return; }
     if (e.target.closest('[data-more]')) { showUserList({ more: true }); return; }
     if (e.target.closest('[data-reload]')) { lookup.all = null; lookup.loading = null; lookupEmpty(); return; }
+    if (e.target.closest('[data-density]')) { setCompact(!document.body.classList.contains('compact')); showUserList({ keep: true }); return; }
     const r = e.target.closest('[data-id]');
     if (r) selectUser(r.dataset.id);
   });
