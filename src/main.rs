@@ -11,6 +11,7 @@ mod exo;
 mod apps;
 mod graph;
 mod groups;
+mod insights;
 mod tenant;
 mod updates;
 mod exchange;
@@ -60,6 +61,9 @@ fn main() {
             commands::app_version,
             commands::list_domains,
             commands::list_users,
+            insights::forwarding_report,
+            insights::device_lifecycle_report,
+            insights::storage_report,
             entra_devices::stale_entra_devices,
             entra_devices::entra_device_action,
             security::security_report,

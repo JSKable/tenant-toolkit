@@ -88,20 +88,20 @@ pub fn cancel_report() {
     REPORT_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
-struct Run<'a> {
+pub(crate) struct Run<'a> {
     app: &'a AppHandle,
     report: &'static str,
     gen: u64,
 }
 
 impl Run<'_> {
-    fn new<'a>(app: &'a AppHandle, report: &'static str) -> Run<'a> {
+    pub(crate) fn new<'a>(app: &'a AppHandle, report: &'static str) -> Run<'a> {
         Run { app, report, gen: REPORT_GEN.load(Ordering::SeqCst) }
     }
-    fn progress(&self, text: impl Into<String>) {
+    pub(crate) fn progress(&self, text: impl Into<String>) {
         let _ = self.app.emit("report-progress", json!({ "report": self.report, "text": text.into() }));
     }
-    fn check(&self) -> Res<()> {
+    pub(crate) fn check(&self) -> Res<()> {
         if REPORT_GEN.load(Ordering::SeqCst) != self.gen { Err("Cancelled".into()) } else { Ok(()) }
     }
 }
@@ -244,7 +244,7 @@ pub async fn app_access_report(
 // ---------------------------------------------------------------- Intune device report
 
 /// "Windows 11 24H2" from "10.0.26100.2314"; macOS and others as they come.
-fn os_name(os: &str, version: &str) -> String {
+pub(crate) fn os_name(os: &str, version: &str) -> String {
     if os.to_lowercase().contains("windows") {
         let build: u32 = version.split('.').nth(2).and_then(|b| b.parse().ok()).unwrap_or(0);
         let name = match build {
@@ -331,7 +331,7 @@ fn compliance_label(c: &str) -> &'static str {
     }
 }
 
-fn is_computer(d: &Value) -> bool {
+pub(crate) fn is_computer(d: &Value) -> bool {
     let os = s(d, "operatingSystem").to_lowercase();
     (os.contains("windows") && !os.contains("mobile") && !os.contains("holographic")) || os.contains("mac")
 }

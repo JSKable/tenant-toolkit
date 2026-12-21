@@ -872,3 +872,10 @@ body.compact .check-row { padding-top: 6px; padding-bottom: 6px; }
 .report-page .report-cols { max-height: none; }
 .report-page #aa-list { max-height: 420px !important; }
 .toast > span { overflow-wrap: anywhere; }
+
+/* Insight reports */
+.sec-title { margin: 18px 0 8px; font-size: 14px; }
+.mini-bar { height: 4px; border-radius: 3px; background: var(--surface-3); margin-top: 5px; width: 120px; overflow: hidden; }
+.mini-bar i { display: block; height: 100%; background: var(--accent); }
+.mini-bar.warn i { background: var(--warn); }
+.mini-bar.bad i { background: var(--danger); }

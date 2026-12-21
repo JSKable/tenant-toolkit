@@ -52,9 +52,9 @@ fn tone(text: &str) -> Tone {
     if t.is_empty() {
         return Tone::Plain;
     }
-    let bad = ["not compliant", "noncompliant", "fail", "error", "not encrypted", "no ", "blocked", "missing", "at risk", "high"];
-    let warn = ["unknown", "not evaluated", "not checked", "not reported", "grace", "warning", "partial", "medium", "review", "couldn't"];
-    let good = ["good", "compliant", "pass", "encrypted", "yes", "ok", "on", "enabled", "registered", "low", "none"];
+    let bad = ["not compliant", "noncompliant", "fail", "error", "not encrypted", "no ", "blocked", "missing", "at risk", "high", "not supported", "replace", "nearly full", "external"];
+    let warn = ["unknown", "not evaluated", "not checked", "not reported", "grace", "warning", "partial", "medium", "review", "couldn't", "ends soon", "update needed", "plan replacement", "filling up"];
+    let good = ["good", "supported", "compliant", "pass", "encrypted", "yes", "ok", "on", "enabled", "registered", "low", "none"];
     if bad.iter().any(|w| t.starts_with(w)) {
         Tone::Bad
     } else if warn.iter().any(|w| t.starts_with(w)) {
@@ -272,6 +272,10 @@ mod tests {
         assert_eq!(tone("Not encrypted"), Tone::Bad);
         assert_eq!(tone("Error checking: Password"), Tone::Bad);
         assert_eq!(tone("Jane Doe"), Tone::Plain);
+        assert_eq!(tone("Not supported"), Tone::Bad);
+        assert_eq!(tone("Plan replacement"), Tone::Warn);
+        assert_eq!(tone("Supported"), Tone::Good);
+        assert_eq!(tone("Filling up"), Tone::Warn);
     }
 
     #[test]
