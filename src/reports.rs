@@ -621,13 +621,24 @@ fn evaluate(
         let per_setting: Vec<(&String, &String)> = setting_states
             .map(|m| mine.iter().filter_map(|(k, _, _, _)| m.get(*k).map(|v| v.iter().map(move |st| (*k, st)))).flatten().collect())
             .unwrap_or_default();
-        let failing: std::collections::BTreeSet<String> = per_setting.iter().filter(|(_, st)| bad_state(st)).map(|(k, _)| setting_label(k)).collect();
-        if !failing.is_empty() {
+        let failing: std::collections::BTreeSet<String> =
+            per_setting.iter().filter(|(_, st)| matches!(st.as_str(), "nonCompliant" | "conflict")).map(|(k, _)| setting_label(k)).collect();
+        let errored: std::collections::BTreeSet<String> =
+            per_setting.iter().filter(|(_, st)| st.as_str() == "error").map(|(k, _)| setting_label(k)).filter(|l| !failing.contains(l)).collect();
+        if !failing.is_empty() || !errored.is_empty() {
             for (_, _, _, pname) in &mine {
                 explained_policies.insert(pname.clone());
             }
             issues.extend(failing.iter().cloned());
-            results.insert(id, format!("Not compliant: {}", failing.into_iter().collect::<Vec<_>>().join("; ")));
+            issues.extend(errored.iter().map(|l| format!("{l} (Intune reported an error checking this)")));
+            let mut r = Vec::new();
+            if !failing.is_empty() {
+                r.push(format!("Not compliant: {}", failing.into_iter().collect::<Vec<_>>().join("; ")));
+            }
+            if !errored.is_empty() {
+                r.push(format!("Error checking: {}", errored.into_iter().collect::<Vec<_>>().join("; ")));
+            }
+            results.insert(id, r.join("; "));
             continue;
         }
         if per_setting.iter().any(|(_, st)| matches!(st.as_str(), "compliant" | "remediated")) {
@@ -747,6 +758,83 @@ async fn setting_states_by_device(st: &AppState, run: &Run<'_>) -> Result<HashMa
     Ok(out)
 }
 
+/// Intune's compliance status enum (unknown, notApplicable, compliant, remediated,
+/// nonCompliant, error, conflict, notAssigned), from a report's number or text.
+fn report_status(v: &Value) -> String {
+    let names = ["unknown", "notApplicable", "compliant", "remediated", "nonCompliant", "error", "conflict", "notAssigned"];
+    if let Some(n) = v.as_u64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())) {
+        return names.get(n as usize).unwrap_or(&"unknown").to_string();
+    }
+    let t = v.as_str().unwrap_or("").to_lowercase().replace([' ', '-', '_'], "");
+    match t.as_str() {
+        x if x.starts_with("noncompliant") || x.starts_with("notcompliant") => "nonCompliant",
+        x if x.starts_with("compliant") || x == "succeeded" || x == "success" => "compliant",
+        x if x.starts_with("remediated") => "remediated",
+        x if x.starts_with("error") || x.starts_with("failed") => "error",
+        x if x.starts_with("conflict") => "conflict",
+        x if x.starts_with("notapplicable") => "notApplicable",
+        _ => "unknown",
+    }
+    .to_string()
+}
+
+/// Rows of an Intune report response ({ Schema: [{Column}], Values: [[...]] }) as objects.
+fn report_rows(body: &Value) -> Vec<serde_json::Map<String, Value>> {
+    let cols: Vec<String> = body["Schema"].as_array().into_iter().flatten().map(|c| s(c, "Column")).collect();
+    body["Values"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_array())
+        .map(|r| cols.iter().cloned().zip(r.iter().cloned()).collect())
+        .collect()
+}
+
+/// Per-setting results from Intune's reporting API (what the Intune portal shows under a
+/// device's compliance policy): setting key -> states, and the raw responses for diagnostics.
+async fn report_settings(st: &AppState, device_id: &str, policy_ids: &[String]) -> (HashMap<String, Vec<String>>, Vec<Value>) {
+    let mut per: HashMap<String, Vec<String>> = HashMap::new();
+    let mut raw = Vec::new();
+    for pid in policy_ids {
+        let body = json!({
+            "filter": format!("(DeviceId eq '{device_id}') and (PolicyId eq '{pid}')"),
+            "select": [], "orderBy": [], "skip": 0, "top": 100,
+        });
+        match graph::post(st, &format!("{BETA}/deviceManagement/reports/getDevicePolicySettingsComplianceReport"), &body).await {
+            Ok(v) => {
+                for row in report_rows(&v) {
+                    let name = row.get("SettingName").map(|x| json!({ "setting": x })).unwrap_or(Value::Null);
+                    let key = setting_key(&name);
+                    let status = row.get("SettingStatus_loc").filter(|x| x.as_str().is_some_and(|t| !t.is_empty())).or_else(|| row.get("SettingStatus"));
+                    if !key.is_empty() {
+                        per.entry(key).or_default().push(report_status(status.unwrap_or(&Value::Null)));
+                    }
+                }
+                raw.push(json!({ "policyId": pid, "response": v }));
+            }
+            Err(e) => {
+                raw.push(json!({ "policyId": pid, "error": e }));
+                break;
+            }
+        }
+    }
+    (per, raw)
+}
+
+/// The own-platform policies that didn't pass, worth asking the reporting API about.
+fn failing_policy_ids(device: &Value, states: &[Value], policies: &HashMap<String, Policy>) -> Vec<String> {
+    if s(device, "complianceState") == "compliant" {
+        return vec![];
+    }
+    let platform = platform_of_device(device);
+    states
+        .iter()
+        .filter(|st| bad_state(&s(st, "state")))
+        .filter(|st| policies.get(&s(st, "id")).is_some_and(|p| p.platform == platform))
+        .map(|st| s(st, "id"))
+        .collect()
+}
+
 /// The five checks for one device, for its device page: the same logic as the report,
 /// with Intune's per-setting data read for just this device (best effort).
 pub(crate) async fn device_checks(st: &AppState, device: &Value, states: &[Value]) -> Value {
@@ -777,6 +865,13 @@ pub(crate) async fn device_checks(st: &AppState, device: &Value, states: &[Value
             for x in r.body["value"].as_array().into_iter().flatten().filter(|x| s(x, "deviceId") == id) {
                 per.entry(key.clone()).or_default().push(s(x, "state"));
             }
+        }
+    }
+    let ids = failing_policy_ids(device, states, &policies);
+    if !ids.is_empty() {
+        let (more, _) = report_settings(st, &id, &ids).await;
+        for (k, v) in more {
+            per.entry(k).or_default().extend(v);
         }
     }
     let (checks, issues, _) = evaluate(device, states, &policies, if per.is_empty() { None } else { Some(&per) });
@@ -846,6 +941,30 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     }
     run.check()?;
 
+    // Ask Intune's reporting API which settings failed, for devices whose policy didn't pass.
+    let mut per_setting = per_setting;
+    let mut report_raw: HashMap<String, Vec<Value>> = HashMap::new();
+    let todo: Vec<(String, Vec<String>)> = chosen
+        .iter()
+        .zip(states.iter())
+        .filter_map(|(d, pol)| pol.as_ref().map(|p| (s(d, "id"), failing_policy_ids(d, p, &policies))))
+        .filter(|(_, ids)| !ids.is_empty())
+        .collect();
+    for (i, (did, ids)) in todo.iter().enumerate() {
+        run.check()?;
+        run.progress(format!("Reading which settings failed: {} of {} devices", i + 1, todo.len()));
+        let (more, raw) = report_settings(st, did, ids).await;
+        let gave_up = raw.iter().any(|r| r.get("error").is_some()) && more.is_empty();
+        for (k, v) in more {
+            per_setting.entry(did.clone()).or_default().entry(k).or_default().extend(v);
+        }
+        report_raw.insert(did.clone(), raw);
+        // If the API isn't available in this tenant, don't ask for every device.
+        if gave_up && i == 0 {
+            break;
+        }
+    }
+
     let mut not_checked: HashMap<&str, usize> = HashMap::new();
     let mut not_evaluated = 0usize;
     let rows: Vec<Value> = chosen
@@ -907,7 +1026,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         "devices": chosen.iter().zip(states.iter()).map(|(d, pol)| json!({
             "id": s(d, "id"), "deviceName": s(d, "deviceName"), "operatingSystem": s(d, "operatingSystem"), "osVersion": s(d, "osVersion"),
             "complianceState": s(d, "complianceState"), "isEncrypted": d["isEncrypted"], "lastSyncDateTime": d["lastSyncDateTime"],
-            "policyStates": pol, "perSetting": per_setting.get(&s(d, "id")),
+            "policyStates": pol, "perSetting": per_setting.get(&s(d, "id")), "settingsReport": report_raw.get(&s(d, "id")),
         })).collect::<Vec<_>>(),
         "perSettingDevices": per_setting.len(),
     });
@@ -1081,5 +1200,30 @@ mod tests {
         assert_eq!(version_below("15.0", "15.0"), Some(false));
         assert_eq!(version_below("10.0.26100.2314", "10.0.22631.0"), Some(false));
         assert_eq!(version_below("", "15.0"), None);
+    }
+
+    #[test]
+    fn reads_intune_report_rows() {
+        let body = json!({ "Schema": [{ "Column": "SettingName" }, { "Column": "SettingStatus" }],
+            "Values": [["Windows10CompliancePolicy.PasswordRequired", 4], ["Windows10CompliancePolicy.BitLockerEnabled", 2]] });
+        let rows = report_rows(&body);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(report_status(&rows[0]["SettingStatus"]), "nonCompliant");
+        assert_eq!(report_status(&rows[1]["SettingStatus"]), "compliant");
+        assert_eq!(report_status(&json!("Not compliant")), "nonCompliant");
+        assert_eq!(report_status(&json!("Error")), "error");
+        assert_eq!(setting_key(&json!({ "setting": rows[0]["SettingName"] })), "passwordrequired");
+    }
+
+    #[test]
+    fn per_setting_errors_are_named() {
+        let d = json!({ "operatingSystem": "macOS", "osVersion": "26.1", "isEncrypted": true, "complianceState": "noncompliant" });
+        let per = HashMap::from([
+            ("passwordrequired".to_string(), vec!["error".to_string()]),
+            ("passwordminimumlength".to_string(), vec!["nonCompliant".to_string()]),
+        ]);
+        let (c, issues, _) = evaluate(&d, &states("error"), &mac_policy(), Some(&per));
+        assert!(c["password"].starts_with("Not compliant: "), "{}", c["password"]);
+        assert!(issues.iter().all(|i| !i.contains("reported an error evaluating this policy")), "{issues:?}");
     }
 }
