@@ -440,59 +440,63 @@ pub async fn inbox_rules(app: AppHandle, state: State<'_, AppState>, identity: S
         verified_domains(&state)
     );
     let domains: Vec<String> = domains.unwrap_or_default().into_iter().map(|d| d.to_lowercase()).collect();
-    let external = |addr: &str| {
-        // Values look like '"Name" [SMTP:someone@example.com]' or 'someone@example.com'.
-        let a = addr.to_lowercase();
-        let email = a.rsplit("smtp:").next().unwrap_or(&a).trim_end_matches(']').trim().to_string();
-        match email.split_once('@') {
-            Some((_, d)) => !domains.iter().any(|x| x == d),
-            None => false,
-        }
-    };
-    Ok(rows(rules.map_err(no_mailbox)?)
-        .iter()
-        .map(|r| {
-            let forward: Vec<String> = [list(r, "ForwardTo"), list(r, "ForwardAsAttachmentTo"), list(r, "RedirectTo")].concat();
-            let move_to = txt(r, "MoveToFolder");
-            let words = [list(r, "SubjectContainsWords"), list(r, "BodyContainsWords"), list(r, "SubjectOrBodyContainsWords")].concat().join(" ").to_lowercase();
-            let name = txt(r, "Name");
-            let mut flags: Vec<&str> = Vec::new();
-            if forward.iter().any(|a| external(a)) {
-                flags.push("Sends mail outside your organisation");
-            } else if !forward.is_empty() {
-                flags.push("Forwards or redirects mail");
-            }
-            if r["DeleteMessage"] == true || r["SoftDeleteMessage"] == true {
-                flags.push("Deletes messages");
-            }
-            let lower_move = move_to.to_lowercase();
-            if HIDE_FOLDERS.iter().any(|f| lower_move.contains(f)) {
-                flags.push("Moves mail somewhere it won't be noticed");
-            }
-            if r["MarkAsRead"] == true && (!move_to.is_empty() || r["DeleteMessage"] == true) {
-                flags.push("Marks mail as read and hides it");
-            }
-            if WATCH_WORDS.iter().any(|w| words.contains(w)) {
-                flags.push("Watches for payment or security keywords");
-            }
-            if name.trim().chars().filter(|c| c.is_alphanumeric()).count() <= 2 {
-                flags.push("Has a meaningless name");
-            }
-            let serious = flags.iter().any(|f| f.starts_with("Sends mail outside") || f.starts_with("Deletes") || f.starts_with("Marks mail"))
-                || flags.len() >= 2;
-            json!({
-                "id": txt(r, "Identity"),
-                "name": name,
-                "enabled": r["Enabled"],
-                "description": txt(r, "Description"),
-                "forward": forward,
-                "moveTo": move_to,
-                "flags": flags,
-                "suspicious": serious,
-                "priority": r["Priority"],
-            })
-        })
-        .collect())
+    Ok(rows(rules.map_err(no_mailbox)?).iter().map(|r| describe_rule(r, &domains)).collect())
+}
+
+/// The email address in a rule or forwarding value: '"Name" [SMTP:someone@example.com]', 'smtp:a@b.com' or 'a@b.com'.
+pub(crate) fn address_of(value: &str) -> String {
+    let a = value.to_lowercase();
+    a.rsplit("smtp:").next().unwrap_or(&a).trim_end_matches(']').trim().trim_matches('"').to_string()
+}
+
+/// True when an address is outside the organisation's domains (lowercase).
+pub(crate) fn is_external(value: &str, domains: &[String]) -> bool {
+    match address_of(value).split_once('@') {
+        Some((_, d)) => !domains.iter().any(|x| x == d),
+        None => false,
+    }
+}
+
+/// An inbox rule with warnings for patterns attackers use after taking over a mailbox.
+pub(crate) fn describe_rule(r: &Value, domains: &[String]) -> Value {
+    let forward: Vec<String> = [list(r, "ForwardTo"), list(r, "ForwardAsAttachmentTo"), list(r, "RedirectTo")].concat();
+    let move_to = txt(r, "MoveToFolder");
+    let words = [list(r, "SubjectContainsWords"), list(r, "BodyContainsWords"), list(r, "SubjectOrBodyContainsWords")].concat().join(" ").to_lowercase();
+    let name = txt(r, "Name");
+    let mut flags: Vec<&str> = Vec::new();
+    if forward.iter().any(|a| is_external(a, domains)) {
+        flags.push("Sends mail outside your organisation");
+    } else if !forward.is_empty() {
+        flags.push("Forwards or redirects mail");
+    }
+    if r["DeleteMessage"] == true || r["SoftDeleteMessage"] == true {
+        flags.push("Deletes messages");
+    }
+    let lower_move = move_to.to_lowercase();
+    if HIDE_FOLDERS.iter().any(|f| lower_move.contains(f)) {
+        flags.push("Moves mail somewhere it won't be noticed");
+    }
+    if r["MarkAsRead"] == true && (!move_to.is_empty() || r["DeleteMessage"] == true) {
+        flags.push("Marks mail as read and hides it");
+    }
+    if WATCH_WORDS.iter().any(|w| words.contains(w)) {
+        flags.push("Watches for payment or security keywords");
+    }
+    if name.trim().chars().filter(|c| c.is_alphanumeric()).count() <= 2 {
+        flags.push("Has a meaningless name");
+    }
+    let serious = flags.iter().any(|f| f.starts_with("Sends mail outside") || f.starts_with("Deletes") || f.starts_with("Marks mail")) || flags.len() >= 2;
+    json!({
+        "id": txt(r, "Identity"),
+        "name": name,
+        "enabled": r["Enabled"],
+        "description": txt(r, "Description"),
+        "forward": forward,
+        "moveTo": move_to,
+        "flags": flags,
+        "suspicious": serious,
+        "priority": r["Priority"],
+    })
 }
 
 /// action: disable | enable | remove

@@ -30,7 +30,7 @@ async fn interactive(state: &AppState, cfg: &AuthConfig, hint: &str) -> Res<Toke
 
 /// Extra Graph permissions asked for only when a feature first needs them, so a normal
 /// sign-in doesn't ask for more than it uses.
-const EXTRA_PERMISSIONS: [&str; 2] = ["Policy.Read.All", "Directory.AccessAsUser.All"];
+const EXTRA_PERMISSIONS: [&str; 3] = ["Policy.Read.All", "Directory.AccessAsUser.All", "Reports.Read.All"];
 
 /// Signs in again through the browser asking for one more Graph permission (the admin
 /// approves it once for the tenant). Later tokens for this session include it.

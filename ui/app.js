@@ -3822,6 +3822,7 @@ async function runChecksReport(m) {
 const PERMISSION_WHY = {
   'Policy.Read.All': 'read security defaults and Conditional Access policies',
   'Directory.AccessAsUser.All': 'disable and delete Entra device records as you (your admin role still decides what you can change)',
+  'Reports.Read.All': 'read Microsoft 365 usage reports (mailbox and OneDrive sizes)',
 };
 /** Asks for an extra Graph permission once, through a browser sign-in. True when approved. */
 async function approvePermission(permission) {
@@ -3897,6 +3898,304 @@ async function runSecurityReport(m) {
   }
 }
 
+// ------------------------------------------------------------------ external forwarding
+const fwd = { r: null };
+async function forwardingReportModal() {
+  await openModal({
+    page: 'forwarding',
+    title: 'External forwarding',
+    body: `<div class="stack">
+      <span class="hint">Mailboxes in <b>${esc(app.session?.tenantName || 'this tenant')}</b> that forward email outside the organisation, and inbox rules that forward, redirect or hide mail. Forwarding to an outside address is one of the most common signs that an account has been taken over. Needs an Exchange admin role.</span>
+      <label class="switch"><input type="checkbox" id="fw-rules" checked /><span class="track"></span>Check every mailbox's inbox rules (about a minute per 100 mailboxes)</label>
+      <label class="switch"><input type="checkbox" id="fw-internal" /><span class="track"></span>Also list forwarding inside the organisation</label>
+      ${formatChooser()}
+      <div id="fw-status"></div>
+    </div>`,
+    onMount: (m) => {
+      wireFormatChooser(m);
+      $('#fw-status', m).addEventListener('click', (e) => {
+        const b = e.target.closest('[data-fw]');
+        if (b) fwdAction(m, +b.dataset.fw);
+        if (e.target.closest('[data-fw-save]')) saveForwarding();
+      });
+    },
+    actions: [{ label: 'Run check', kind: 'primary', value: (m) => { runForwarding(m); return undefined; } }],
+  });
+}
+async function runForwarding(m) {
+  const status = $('#fw-status', m);
+  const btn = $('.btn.primary', m);
+  btn.disabled = true;
+  m.dataset.running = '1';
+  const stop = await trackReport('forwarding', status, 'Reading mailboxes (Exchange Online may ask you to sign in)…');
+  try {
+    fwd.r = await invoke('forwarding_report', { rules: $('#fw-rules', m).checked, internal: $('#fw-internal', m).checked });
+    stop();
+    drawForwarding(m);
+    await saveForwarding();
+  } catch (e) {
+    stop();
+    status.innerHTML = String(e) === 'Cancelled' ? `<div class="alert info">${icon('info', 'sm')}<span>Stopped.</span></div>` : `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+    delete m.dataset.running;
+  }
+}
+const fwdWhat = (x) => (x.kind === 'Inbox rule' ? `Inbox rule "${x.rule}"` : x.keepCopy ? 'Mailbox forwarding (keeps a copy)' : 'Mailbox forwarding (no copy kept)');
+function drawForwarding(m) {
+  const r = fwd.r;
+  const live = r.rows.filter((x) => !x.off && x.enabled !== false);
+  const mbxOut = live.filter((x) => x.external && x.kind !== 'Inbox rule').length;
+  const rulesOut = live.filter((x) => x.external && x.kind === 'Inbox rule').length;
+  const suspicious = live.filter((x) => !x.external && x.flags.length).length;
+  const policy = r.externalAllowed
+    ? `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span><b>External forwarding is allowed</b> by the outbound spam policy, so forwards to outside addresses are being delivered.</span></div>`
+    : `<div class="alert info" style="margin:0 0 8px">${icon('shield', 'sm')}<span>The outbound spam policy <b>blocks automatic forwarding</b> to outside addresses, so these forwards are probably failing. Each one still means someone set it up, which is worth checking.</span></div>`;
+  const row = (x, i) => {
+    const action = x.off ? '<span class="chip success">Turned off</span>'
+      : x.enabled === false ? '<span class="chip">Rule off</span>'
+        : `<button class="btn sm danger-soft" data-fw="${i}">${x.kind === 'Inbox rule' ? 'Turn off rule' : 'Turn off'}</button>`;
+    return `<tr><td><b>${esc(x.mailbox)}</b><div class="sub">${esc(x.address || x.upn)}${x.type === 'Shared' ? ' · shared' : ''}</div></td>
+      <td>${esc(fwdWhat(x))}</td>
+      <td>${esc(x.to) || '<span class="sub">—</span>'}${x.external ? ' <span class="chip danger">Outside</span>' : ''}</td>
+      <td>${x.flags.map((f) => `<span class="chip ${/outside|deletes|marks/i.test(f) ? 'danger' : 'warn'}">${esc(f)}</span>`).join(' ')}</td>
+      <td class="nowrap" style="text-align:right">${action}</td></tr>`;
+  };
+  $('#fw-status', m).innerHTML = `${policy}${r.notes.filter((n) => !/spam polic/i.test(n) || !r.externalAllowed).map((n) => `<div class="alert info" style="margin:0 0 8px">${icon('info', 'sm')}<span>${esc(n)}</span></div>`).join('')}
+    ${scoreRow([[r.mailboxes, 'Mailboxes checked'], [mbxOut, 'Forward outside', mbxOut ? 'danger' : 'success'], r.rulesChecked && [rulesOut, 'Rules sending outside', rulesOut ? 'danger' : 'success'],
+      r.rulesChecked && [suspicious, 'Other suspicious rules', suspicious ? 'warn' : '']])}
+    ${r.rows.length ? `<div class="table-wrap"><table><thead><tr><th>Mailbox</th><th>What</th><th>Sends to</th><th>Warnings</th><th></th></tr></thead>
+      <tbody>${r.rows.map(row).join('')}</tbody></table></div>`
+      : `<div class="alert info">${icon('check', 'sm')}<span>Nothing forwards mail outside the organisation${r.rulesChecked ? ', and no inbox rules look suspicious' : ''}.</span></div>`}
+    <div class="mt-row" style="margin-top:12px"><span class="hint fw-saved"></span><span class="spacer"></span><button class="btn sm" data-fw-save>${icon('download', 'sm')}Export</button></div>`;
+}
+async function fwdAction(m, i) {
+  const x = fwd.r.rows[i];
+  const rule = x.kind === 'Inbox rule';
+  if (!(await confirmModal({
+    title: rule ? `Turn off the rule "${x.rule}"?` : `Turn off forwarding for ${x.mailbox}?`,
+    body: rule ? `The rule stays in ${esc(x.mailbox)}'s mailbox but stops running. You can turn it back on from their mailbox page.`
+      : `Mail to ${esc(x.mailbox)} stops going to ${esc(x.to)}${x.keepCopy ? '' : ' and is delivered to their own mailbox instead'}. If this looks like a compromised account, also reset their password and sign them out everywhere.`,
+    confirm: 'Turn off',
+  }))) return;
+  try {
+    if (rule) {
+      await invoke('inbox_rule_action', { identity: x.upn, ruleId: x.ruleId, action: 'disable', name: x.rule });
+      x.enabled = false;
+    } else {
+      await invoke('set_forwarding', { identity: x.upn, to: '', keepCopy: false });
+      x.off = true;
+    }
+    toast(rule ? `Turned off "${x.rule}"` : `Forwarding turned off for ${x.mailbox}`, 'success');
+    drawForwarding(m);
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+async function saveForwarding() {
+  const r = fwd.r;
+  if (!r) return;
+  const tenant = slug(app.session?.tenantName || 'tenant');
+  const out = r.rows.filter((x) => x.external);
+  const saved = await saveReport({
+    base: `${tenant}-external-forwarding-${stamp()}`,
+    title: 'External forwarding',
+    summary: [['Mailboxes checked', r.mailboxes], ['Mailboxes forwarding outside', out.filter((x) => x.kind !== 'Inbox rule').length],
+      ...(r.rulesChecked ? [['Inbox rules sending outside', out.filter((x) => x.kind === 'Inbox rule').length], ['Other suspicious rules', r.rows.filter((x) => !x.external && x.flags.length).length]] : [['Inbox rules', 'Not checked']]),
+      ['Outbound policy', r.externalAllowed ? 'External forwarding allowed' : 'Good: external forwarding blocked']],
+    notes: r.notes,
+    sheets: [{
+      name: 'Findings',
+      columns: ['Mailbox', 'Address', 'Type', 'What', 'Sends to', 'Destination', 'Warnings', 'State'],
+      rows: r.rows.map((x) => [x.mailbox, x.address || x.upn, x.type, fwdWhat(x), x.to, x.external ? 'External' : 'Internal', x.flags.join('; '),
+        x.off ? 'Turned off' : x.enabled === false ? 'Rule turned off' : 'Active']),
+      status: [5],
+    }],
+  });
+  const el = $('.report-page .fw-saved');
+  if (saved && el) el.innerHTML = savedLinks(saved);
+}
+
+// ------------------------------------------------------------------ device lifecycle
+const LC_COLS = [
+  ['deviceName', 'Device name'], ['primaryUser', 'Primary user'], ['serialNumber', 'Serial number'], ['manufacturer', 'Manufacturer'], ['model', 'Model'],
+  ['os', 'OS'], ['edition', 'Edition'], ['support', 'OS support'], ['detail', 'Detail'], ['supportEnds', 'Support ends'], ['action', 'What to do'],
+  ['enrolled', 'Enrolled', true], ['ageYears', 'Age in years (from enrolment)'], ['age', 'Hardware age'], ['lastCheckIn', 'Last check-in', true], ['ownership', 'Ownership'],
+];
+const lcTone = (st) => ({ 'Not supported': 'danger', 'Ends soon': 'warn', 'Update needed': 'warn', Supported: 'success', Replace: 'danger', 'Plan replacement': 'warn', OK: 'success' }[st] || '');
+async function lifecycleReportModal() {
+  await openModal({
+    page: 'lifecycle',
+    title: 'Device lifecycle',
+    body: `<div class="stack">
+      <span class="hint">Every Windows and Mac computer in Intune against its support dates, to plan upgrades and replacements with the client:
+        <b>Windows 10</b> (support ended 14 Oct 2025), Windows 11 versions past or near their end of support (Enterprise and Education get a year longer than Home and Pro),
+        Macs behind the latest macOS, <b>Intel Macs</b> (macOS 26 is the last version they can run), and <b>hardware age</b> from the enrolment date (4+ years: plan a replacement; 5+: replace).</span>
+      <span class="hint">Age is counted from when the device was enrolled in Intune, which is usually close to when it was bought. A device that was reset and enrolled again looks younger than it is.</span>
+      ${formatChooser()}
+      <div id="lc-status"></div>
+    </div>`,
+    onMount: wireFormatChooser,
+    actions: [{ label: 'Create report', kind: 'primary', value: (m) => { runLifecycle(m); return undefined; } }],
+  });
+}
+async function runLifecycle(m) {
+  const status = $('#lc-status', m);
+  const btn = $('.btn.primary', m);
+  btn.disabled = true;
+  status.innerHTML = '<div class="picker-msg"><span class="spinner sm"></span>Reading devices…</div>';
+  try {
+    const r = await invoke('device_lifecycle_report');
+    const n = (f) => r.rows.filter(f).length;
+    const by = (st) => n((d) => d.support === st);
+    const value = ([k, , date], d) => (date ? reportDate(d[k]) : d[k] ?? '');
+    const asRow = (d) => LC_COLS.map((c) => value(c, d));
+    const columns = LC_COLS.map((c) => c[1]);
+    const toneCols = ['support', 'age'].map((k) => LC_COLS.findIndex((c) => c[0] === k));
+    const needs = (d) => d.support !== 'Supported' || (d.age && d.age !== 'OK');
+    const tenant = slug(app.session?.tenantName || 'tenant');
+    const saved = await saveReport({
+      base: `${tenant}-device-lifecycle-${stamp()}`,
+      title: 'Device lifecycle',
+      summary: [['Computers', r.rows.length], ['OS not supported', by('Not supported')], ['OS support ends within 6 months', by('Ends soon')], ['OS update needed', by('Update needed')],
+        ['OS supported', by('Supported')], ['Hardware 5+ years old (replace)', n((d) => d.age === 'Replace')], ['Hardware 4-5 years old (plan replacement)', n((d) => d.age === 'Plan replacement')],
+        ['Latest versions', `Windows 11 ${r.latestWindows}, macOS ${r.latestMacos}`]],
+      notes: ['Hardware age is counted from the Intune enrolment date, which is usually close to the purchase date.'],
+      sheets: [
+        { name: 'Needs action', columns, rows: r.rows.filter(needs).map(asRow), status: toneCols },
+        { name: 'All computers', columns, rows: r.rows.map(asRow), status: toneCols },
+      ],
+    });
+    const shown = r.rows.filter(needs);
+    status.innerHTML = `${scoreRow([[r.rows.length, 'Computers'], [by('Not supported'), 'OS not supported', by('Not supported') ? 'danger' : 'success'], [by('Ends soon'), 'Support ends soon', by('Ends soon') ? 'warn' : ''],
+      [by('Update needed'), 'Update needed', by('Update needed') ? 'warn' : ''], [n((d) => d.age === 'Replace' || d.age === 'Plan replacement'), '4+ years old', n((d) => d.age === 'Replace') ? 'danger' : '']])}
+      ${shown.length ? `<div class="table-wrap" style="max-height:520px"><table><thead><tr><th>Device</th><th>OS</th><th>Support</th><th>What to do</th><th>Age</th></tr></thead><tbody>
+        ${shown.slice(0, 300).map((d) => `<tr><td><b>${esc(d.deviceName)}</b><div class="sub">${esc(d.primaryUser || 'No primary user')}${d.model ? ` · ${esc(d.model)}` : ''}</div></td>
+          <td>${esc(d.os)}${d.edition ? `<div class="sub">${esc(d.edition)}</div>` : ''}</td>
+          <td><span class="chip ${lcTone(d.support)}">${esc(d.support)}</span><div class="sub">${esc(d.detail)}</div></td>
+          <td>${esc(d.action) || '<span class="sub">—</span>'}</td>
+          <td class="nowrap">${d.ageYears != null ? `${d.ageYears} yrs` : '<span class="sub">—</span>'}${d.age && d.age !== 'OK' ? `<div><span class="chip ${lcTone(d.age)}">${esc(d.age)}</span></div>` : ''}</td></tr>`).join('')}
+      </tbody></table></div>${shown.length > 300 ? `<div class="hint" style="margin-top:6px">Showing 300 of ${shown.length}; the export has them all.</div>` : ''}`
+      : `<div class="alert info">${icon('check', 'sm')}<span>Every computer is on a supported version and under 4 years old.</span></div>`}
+      <div class="alert info" style="margin-top:12px">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} computers of ${r.total} devices. ${saved ? savedLinks(saved) : 'Not saved; click Create report to try again.'}</span></div>`;
+  } catch (e) {
+    status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ------------------------------------------------------------------ storage
+const stg = { r: null };
+async function storageReportModal() {
+  await openModal({
+    page: 'storage',
+    title: 'Mailbox and OneDrive storage',
+    body: `<div class="stack">
+      <span class="hint">The largest mailboxes and OneDrives in <b>${esc(app.session?.tenantName || 'this tenant')}</b>: which are nearly full (90%+) or filling up (75%+), and big mailboxes without an online archive. From Microsoft 365's usage reports, which need the <b>Reports.Read.All</b> permission and a role such as Reports Reader or Global Reader.</span>
+      ${formatChooser()}
+      <div id="st-status2"></div>
+    </div>`,
+    onMount: (m) => {
+      wireFormatChooser(m);
+      $('#st-status2', m).addEventListener('click', (e) => {
+        const b = e.target.closest('[data-archive]');
+        if (b) enableArchiveFrom(m, +b.dataset.archive);
+        if (e.target.closest('[data-st-save]')) saveStorage();
+      });
+    },
+    actions: [{ label: 'Create report', kind: 'primary', value: (m) => { runStorage(m); return undefined; } }],
+  });
+}
+async function runStorage(m) {
+  const status = $('#st-status2', m);
+  const btn = $('.btn.primary', m);
+  btn.disabled = true;
+  status.innerHTML = '<div class="picker-msg"><span class="spinner sm"></span>Reading mailbox and OneDrive usage…</div>';
+  try {
+    try {
+      stg.r = await invoke('storage_report');
+    } catch (e) {
+      if (!String(e).startsWith('NEEDS_PERMISSION:')) throw e;
+      status.innerHTML = '';
+      if (!(await approvePermission(String(e).split(':')[1]))) return;
+      status.innerHTML = '<div class="picker-msg"><span class="spinner sm"></span>Reading mailbox and OneDrive usage…</div>';
+      stg.r = await invoke('storage_report');
+    }
+    drawStorage(m);
+    await saveStorage();
+  } catch (e) {
+    status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+const pctText = (p) => (p == null ? '' : `${p}%`);
+const stTone = (st) => ({ 'Nearly full': 'danger', 'Filling up': 'warn' }[st] || '');
+function drawStorage(m) {
+  const r = stg.r;
+  const mAttn = r.mailboxes.filter((x) => x.status !== 'OK' || x.advice);
+  const oAttn = r.onedrives.filter((x) => x.status !== 'OK');
+  const n = (list, st) => list.filter((x) => x.status === st).length;
+  const bar = (p) => (p == null ? '' : `<div class="mini-bar ${p >= 90 ? 'bad' : p >= 75 ? 'warn' : ''}"><i style="width:${Math.min(100, p)}%"></i></div>`);
+  const mRow = (x) => `<tr><td><b>${esc(x.name)}</b><div class="sub">${esc(x.upn)}${x.type && x.type !== 'User' ? ` · ${esc(x.type)}` : ''}</div></td>
+    <td class="nowrap">${esc(gb(x.usedBytes))}${x.quotaBytes ? ` of ${esc(gb(x.quotaBytes))}` : ''}${bar(x.percent)}</td>
+    <td>${x.status !== 'OK' ? `<span class="chip ${stTone(x.status)}">${esc(x.status)}</span>` : ''} ${x.hasArchive ? '<span class="chip">Archive on</span>' : '<span class="chip warn">No archive</span>'}</td>
+    <td>${esc(x.advice)}</td>
+    <td class="nowrap" style="text-align:right">${x.archiveDone ? '<span class="chip success">Archive turned on</span>' : !x.hasArchive && x.advice ? `<button class="btn sm" data-archive="${r.mailboxes.indexOf(x)}">Turn on archive</button>` : ''}</td></tr>`;
+  const oRow = (x) => `<tr><td><b>${esc(x.name)}</b><div class="sub">${esc(x.upn)}</div></td>
+    <td class="nowrap">${esc(gb(x.usedBytes))}${x.allocatedBytes ? ` of ${esc(gb(x.allocatedBytes))}` : ''}${bar(x.percent)}</td>
+    <td><span class="chip ${stTone(x.status)}">${esc(x.status)}</span></td><td class="nowrap">${esc(Number(x.files || 0).toLocaleString())} files</td></tr>`;
+  $('#st-status2', m).innerHTML = `${r.notes.map((t) => `<div class="alert info" style="margin:0 0 8px">${icon('info', 'sm')}<span>${esc(t)}</span></div>`).join('')}
+    ${scoreRow([[r.mailboxes.length, 'Mailboxes'], [n(r.mailboxes, 'Nearly full'), 'Mailboxes nearly full', n(r.mailboxes, 'Nearly full') ? 'danger' : 'success'],
+      [n(r.mailboxes, 'Filling up'), 'Filling up', n(r.mailboxes, 'Filling up') ? 'warn' : ''], [r.mailboxes.filter((x) => x.advice === 'Turn on the online archive').length, 'Need an archive', ''],
+      [n(r.onedrives, 'Nearly full') + n(r.onedrives, 'Filling up'), 'OneDrives 75%+ full', n(r.onedrives, 'Nearly full') ? 'danger' : '']])}
+    <h4 class="sec-title">Mailboxes needing attention</h4>
+    ${mAttn.length ? `<div class="table-wrap" style="max-height:420px"><table><thead><tr><th>Mailbox</th><th>Used</th><th>State</th><th>Suggestion</th><th></th></tr></thead><tbody>${mAttn.map(mRow).join('')}</tbody></table></div>`
+      : `<div class="hint">None: every mailbox is under 75% of its quota, and the ones over half full have an archive.</div>`}
+    <h4 class="sec-title">OneDrives 75% or more full</h4>
+    ${oAttn.length ? `<div class="table-wrap" style="max-height:320px"><table><thead><tr><th>Owner</th><th>Used</th><th>State</th><th>Files</th></tr></thead><tbody>${oAttn.map(oRow).join('')}</tbody></table></div>`
+      : '<div class="hint">None.</div>'}
+    <h4 class="sec-title">Largest mailboxes</h4>
+    <div class="table-wrap" style="max-height:320px"><table><thead><tr><th>Mailbox</th><th>Used</th><th>State</th><th>Suggestion</th><th></th></tr></thead><tbody>
+      ${[...r.mailboxes].sort((a, b) => b.usedBytes - a.usedBytes).slice(0, 10).map(mRow).join('')}</tbody></table></div>
+    <div class="mt-row" style="margin-top:12px"><span class="hint st-saved"></span><span class="spacer"></span><button class="btn sm" data-st-save>${icon('download', 'sm')}Export</button></div>`;
+}
+async function enableArchiveFrom(m, i) {
+  const x = stg.r.mailboxes[i];
+  if (!(await confirmModal({ title: `Turn on the archive for ${x.name}?`, body: 'The online archive is created now, and the retention policy starts moving older mail into it over the next few days. Outlook shows it as "Online Archive".', confirm: 'Turn on archive' }))) return;
+  try {
+    toast(await invoke('mailbox_storage_action', { identity: x.upn, action: 'enableArchive', quotaGb: null }), 'success');
+    x.archiveDone = true;
+    drawStorage(m);
+  } catch (e) {
+    toast(String(e), 'error');
+  }
+}
+async function saveStorage() {
+  const r = stg.r;
+  if (!r) return;
+  const tenant = slug(app.session?.tenantName || 'tenant');
+  const gbN = (b) => (b ? Math.round((b / 1073741824) * 100) / 100 : null);
+  const saved = await saveReport({
+    base: `${tenant}-storage-${stamp()}`,
+    title: 'Mailbox and OneDrive storage',
+    summary: [['Mailboxes', r.mailboxes.length], ['Mailboxes nearly full (90%+)', r.mailboxes.filter((x) => x.status === 'Nearly full').length],
+      ['Mailboxes filling up (75%+)', r.mailboxes.filter((x) => x.status === 'Filling up').length],
+      ['Over half full without an archive', r.mailboxes.filter((x) => x.advice === 'Turn on the online archive').length],
+      ['OneDrives', r.onedrives.length], ['OneDrives 75%+ full', r.onedrives.filter((x) => x.status !== 'OK').length]],
+    notes: r.notes,
+    sheets: [
+      { name: 'Mailboxes', columns: ['Name', 'UPN', 'Type', 'Used (GB)', 'Quota (GB)', '% of quota', 'State', 'Archive', 'Items', 'Last activity', 'Suggestion'],
+        rows: r.mailboxes.map((x) => [x.name, x.upn, x.type, gbN(x.usedBytes), gbN(x.quotaBytes), x.percent, x.status, x.hasArchive || x.archiveDone ? 'Yes' : 'No', x.items, x.lastActivity, x.advice]), status: [6] },
+      { name: 'OneDrive', columns: ['Owner', 'UPN', 'Used (GB)', 'Allocated (GB)', '% used', 'State', 'Files', 'Last activity', 'URL'],
+        rows: r.onedrives.map((x) => [x.name, x.upn, gbN(x.usedBytes), gbN(x.allocatedBytes), x.percent, x.status, x.files, x.lastActivity, x.url]), status: [5] },
+    ],
+  });
+  const el = $('.report-page .st-saved');
+  if (saved && el) el.innerHTML = savedLinks(saved);
+}
+
 // ------------------------------------------------------------------ Reports view
 const REPORTS = [
   { group: 'People and access' },
@@ -3904,8 +4203,12 @@ const REPORTS = [
   { id: 'apps', icon: 'key', title: 'App access', text: 'Apps that sign in with Entra ID, who is assigned to each and when they last signed in.', run: () => appAccessModal() },
   { group: 'Security' },
   { id: 'security', icon: 'shield', title: 'Security posture', text: 'MFA registration, admins without MFA, how MFA is enforced, legacy authentication, global admins, inactive guests and Secure Score, each marked Good, Review or At risk.', run: () => securityReportModal() },
+  { id: 'forwarding', icon: 'mail', title: 'External forwarding', text: 'Mailboxes and inbox rules that send email outside the organisation, rules that hide or delete mail, and whether the outbound policy blocks it. Turn them off from the report.', run: () => forwardingReportModal() },
+  { group: 'Mail and storage' },
+  { id: 'storage', icon: 'inbox', title: 'Mailbox and OneDrive storage', text: 'Mailboxes and OneDrives that are nearly full or filling up, and big mailboxes without an online archive, which you can turn on from the report.', run: () => storageReportModal() },
   { group: 'Devices' },
   { id: 'devices', icon: 'laptop', title: 'Device report', text: 'Laptops and desktops with primary user, serial, OS version, compliance, encryption, enrolment and check-in dates, and fully or partially managed.', run: () => deviceReportModal() },
+  { id: 'lifecycle', icon: 'clock', title: 'Device lifecycle', text: 'Windows 10 and Windows 11 versions past or near end of support, Macs behind the latest macOS, Intel Macs that can\'t update further, and computers 4+ years old.', run: () => lifecycleReportModal() },
   { id: 'checks', icon: 'shield', title: 'Compliance checks (BYOD)', text: 'Pass or fail per device for OS updates, encryption, endpoint protection, password complexity and screen lock.', run: () => checksReportModal() },
   { id: 'rawdevices', icon: 'download', title: 'All devices (raw)', text: 'Every Intune device with its raw Intune fields, for your own analysis.', run: () => exportAllDevicesRaw() },
   { group: 'Across tenants' },
@@ -4029,7 +4332,7 @@ function initRecycle() {
 }
 
 // ------------------------------------------------------------------ mailbox manager (Exchange)
-const gb = (b) => (b == null ? '' : b >= 1073741824 ? `${(b / 1073741824).toFixed(1).replace(/\.0$/, '')} GB` : fmtBytes(b));
+const gb = (b) => (b == null ? '' : b >= 1099511627776 ? `${(b / 1099511627776).toFixed(1).replace(/\.0$/, '')} TB` : b >= 1073741824 ? `${(b / 1073741824).toFixed(1).replace(/\.0$/, '')} GB` : fmtBytes(b));
 /** Date (or ISO string) -> value for <input type="datetime-local"> in local time. */
 const localInput = (d) => {
   const x = new Date(d);
