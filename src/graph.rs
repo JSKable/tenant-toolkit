@@ -101,6 +101,10 @@ pub async fn post(state: &AppState, path: &str, body: &Value) -> Result<Value, S
     request(state, Method::POST, path, Some(body), false).await
 }
 
+pub async fn delete(state: &AppState, path: &str) -> Result<Value, String> {
+    request(state, Method::DELETE, path, None, false).await
+}
+
 pub async fn patch(state: &AppState, path: &str, body: &Value) -> Result<Value, String> {
     request(state, Method::PATCH, path, Some(body), false).await
 }

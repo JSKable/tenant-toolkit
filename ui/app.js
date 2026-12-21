@@ -5338,9 +5338,11 @@ const OFF_STEPS = [
   { id: 'convertShared', short: 'Shared mailbox', title: 'Convert to shared mailbox', desc: 'Keeps the mailbox without a licence (up to 50 GB). Runs before licences are removed.', on: true, exo: true },
   { id: 'hideGal', short: 'Hide', title: 'Hide from address lists', desc: 'Removes them from the global address list.', on: true, exo: true },
   { id: 'delegateMailbox', short: 'Mailbox access', title: 'Give someone access to the mailbox', desc: 'Full Access for a delegate (their manager or someone you choose), optionally with Send As.', on: false, exo: true, delegate: true },
+  { id: 'forwardMail', short: 'Forwarding', title: 'Forward new email to the delegate', desc: 'Sends new email on to the delegate, optionally keeping a copy in the mailbox.', on: false, exo: true, delegate: true },
   { id: 'delegateOneDrive', short: 'OneDrive access', title: 'Give someone access to OneDrive', desc: 'Makes the delegate an admin of the OneDrive so they can open and move the files. Runs before licences are removed.', on: false, spo: true, delegate: true },
+  { id: 'transferOwnership', short: 'Ownership', title: 'Hand over groups and Teams they own', desc: 'Makes the delegate an owner of every group, Team and distribution list they own, then removes them as owner, so nothing is left without an owner.', on: false, delegate: true },
   { id: 'removeGroups', short: 'Groups', title: 'Remove from all groups', desc: 'Security, Microsoft 365 and distribution groups. Dynamic and AD-synced groups are skipped.', on: true },
-  { id: 'removeLicenses', short: 'Licences', title: 'Remove licences', desc: 'Removes directly assigned licences and frees the seats.', on: true },
+  { id: 'removeLicenses', short: 'Licences', title: 'Remove licences', desc: 'Removes directly assigned licences and frees the seats. Licences that include Exchange are kept if the mailbox is over 50 GB, has an archive or is on litigation hold, because it would stop working without one.', on: true },
 ];
 function renderOffSteps() {
   $('#off-steps').innerHTML = OFF_STEPS.map((s) => `<label class="check-row">
@@ -5355,6 +5357,7 @@ function syncOoo() {
   const del = OFF_STEPS.some((s) => s.delegate && $(`#off-steps [data-step=${s.id}]`).checked);
   $('#off-delegate').classList.toggle('hidden', !del);
   $('#off-del-mbx').classList.toggle('hidden', !$('#off-steps [data-step=delegateMailbox]').checked);
+  $('#off-del-fwd').classList.toggle('hidden', !$('#off-steps [data-step=forwardMail]').checked);
 }
 let offDelPick;
 /** Who gets mailbox and OneDrive access, for the confirmation. */
@@ -5500,6 +5503,7 @@ function offOptions(name) {
     internalMessage: fill($('#off-msg-int').value), externalMessage: fill($('#off-msg-ext').value),
     delegate: offDelMode() === 'person' ? person?.userPrincipalName || '' : 'manager',
     delegateAutomap: $('#off-del-automap').checked, delegateSendAs: $('#off-del-sendas').checked,
+    forwardKeepCopy: $('#off-del-keep').checked,
   };
 }
 function setOffMode(mode) {

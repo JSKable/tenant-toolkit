@@ -22,6 +22,8 @@ pub struct OffboardOptions {
     pub delegate_automap: Option<bool>,
     /// Also let the delegate send as the mailbox.
     pub delegate_send_as: bool,
+    /// When forwarding mail, keep a copy in the mailbox too.
+    pub forward_keep_copy: Option<bool>,
 }
 
 #[tauri::command]
@@ -47,9 +49,11 @@ pub async fn offboard_step(
         "convertShared" => ("Offboard: convert to shared mailbox", convert_shared(&app, &state, &upn).await),
         "hideGal" => ("Offboard: hide from address lists", hide_gal(&app, &state, &upn).await),
         "delegateMailbox" => ("Offboard: delegate mailbox access", delegate_mailbox(&app, &state, &uid, &upn, &options).await),
+        "forwardMail" => ("Offboard: forward email", forward_mail(&app, &state, &uid, &upn, &options).await),
+        "transferOwnership" => ("Offboard: hand over group ownership", transfer_ownership(&app, &state, &user, &options).await),
         "delegateOneDrive" => ("Offboard: delegate OneDrive access", delegate_onedrive(&app, &state, &uid, &upn, &options).await),
         "removeGroups" => ("Offboard: remove group memberships", remove_groups(&app, &state, &uid, &upn).await),
-        "removeLicenses" => ("Offboard: remove licences", remove_licenses(&state, &uid).await),
+        "removeLicenses" => ("Offboard: remove licences", remove_licenses(&app, &state, &uid, &upn).await),
         other => return Err(format!("Unknown step '{other}'")),
     };
     match &result {
@@ -107,6 +111,11 @@ async fn hide_gal(app: &AppHandle, state: &AppState, upn: &str) -> Res<String> {
 
 /// The delegate's UPN and display name.
 async fn delegate_of(state: &AppState, uid: &str, o: &OffboardOptions) -> Res<(String, String)> {
+    delegate_user(state, uid, o).await.map(|d| (s(&d, "userPrincipalName"), s(&d, "displayName")))
+}
+
+/// The delegate's user object (id, displayName, userPrincipalName).
+async fn delegate_user(state: &AppState, uid: &str, o: &OffboardOptions) -> Res<Value> {
     let who = o.delegate.trim();
     if who.is_empty() {
         return Err("Choose who gets access".into());
@@ -125,7 +134,97 @@ async fn delegate_of(state: &AppState, uid: &str, o: &OffboardOptions) -> Res<(S
     if d["accountEnabled"] == false {
         return Err(format!("{} has sign-in blocked, so couldn't use the access", s(&d, "displayName")));
     }
-    Ok((s(&d, "userPrincipalName"), s(&d, "displayName")))
+    Ok(d)
+}
+
+async fn forward_mail(app: &AppHandle, state: &AppState, uid: &str, upn: &str, o: &OffboardOptions) -> Res<String> {
+    let (dupn, dname) = delegate_of(state, uid, o).await?;
+    let keep = o.forward_keep_copy.unwrap_or(true);
+    exo::invoke(app, state, "Set-Mailbox", json!({
+        "Identity": upn, "ForwardingAddress": dupn, "DeliverToMailboxAndForward": keep,
+    }))
+    .await?;
+    Ok(format!(
+        "New email is forwarded to {dname} ({dupn}){}",
+        if keep { " and a copy is kept in the mailbox" } else { " and not kept in the mailbox" }
+    ))
+}
+
+/// Makes the delegate an owner of every group, Team and distribution list the person
+/// owns, then removes the person as an owner, so nothing is left without an owner.
+async fn transfer_ownership(app: &AppHandle, state: &AppState, user: &Value, o: &OffboardOptions) -> Res<String> {
+    let uid = s(user, "id");
+    let d = delegate_user(state, &uid, o).await?;
+    let (did, dupn, dname) = (s(&d, "id"), s(&d, "userPrincipalName"), s(&d, "displayName"));
+    let owned = graph::get_all(
+        state,
+        &format!("/users/{uid}/ownedObjects/microsoft.graph.group?$select=id,displayName,groupTypes,securityEnabled,mailEnabled,onPremisesSyncEnabled,mail&$top=999"),
+        false,
+        5000,
+    )
+    .await?;
+    if owned.is_empty() {
+        return Ok("Doesn't own any groups, Teams or distribution lists".into());
+    }
+    let (mut moved, mut skipped, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    for g in owned.iter().map(annotate_group) {
+        let (gid, name) = (s(&g, "id"), s(&g, "displayName"));
+        if g["synced"] == true {
+            skipped.push(name);
+            continue;
+        }
+        let in_exchange = matches!(s(&g, "kind").as_str(), "Distribution list" | "Mail-enabled security");
+        let r: Res<()> = if in_exchange {
+            hand_over_dl(app, state, &gid, user, &dupn).await
+        } else {
+            async {
+                let add = graph::post(state, &format!("/groups/{gid}/owners/$ref"), &json!({ "@odata.id": format!("{}/directoryObjects/{did}", graph::GRAPH) })).await;
+                if let Err(e) = add {
+                    if !e.to_lowercase().contains("already exist") {
+                        return Err(e);
+                    }
+                }
+                graph::delete(state, &format!("/groups/{gid}/owners/{uid}/$ref")).await.map(|_| ())
+            }
+            .await
+        };
+        match r {
+            Ok(()) => moved.push(name),
+            Err(e) => failed.push(format!("{name} ({e})")),
+        }
+    }
+    let mut msg = format!("{dname} ({dupn}) now owns {} of {}", moved.len(), owned.len());
+    if !moved.is_empty() {
+        msg.push_str(&format!(": {}", moved.join(", ")));
+    }
+    if !skipped.is_empty() {
+        msg.push_str(&format!("; synced from AD, change the owner there: {}", skipped.join(", ")));
+    }
+    if !failed.is_empty() {
+        msg.push_str(&format!("; failed: {}", failed.join(", ")));
+        return Err(msg);
+    }
+    Ok(msg)
+}
+
+/// Distribution lists and mail-enabled security groups keep their owners in Exchange (ManagedBy).
+async fn hand_over_dl(app: &AppHandle, state: &AppState, gid: &str, user: &Value, dupn: &str) -> Res<()> {
+    let g = exo::invoke(app, state, "Get-DistributionGroup", json!({ "Identity": gid })).await?;
+    let g = crate::exchange::rows(g).into_iter().next().ok_or("Not found in Exchange Online")?;
+    let current = crate::exchange::list(&g, "ManagedBy");
+    let upn = s(user, "userPrincipalName").to_lowercase();
+    let alias = upn.split('@').next().unwrap_or("").to_string();
+    let name = s(user, "displayName").to_lowercase();
+    let is_leaver = |o: &String| {
+        let o = o.to_lowercase();
+        o == upn || o == alias || o == name || o == s(user, "id").to_lowercase()
+    };
+    let mut next: Vec<String> = current.iter().filter(|o| !is_leaver(o)).cloned().collect();
+    if !current.iter().any(|o| o.eq_ignore_ascii_case(dupn)) {
+        next.push(dupn.to_string());
+    }
+    exo::invoke(app, state, "Set-DistributionGroup", json!({ "Identity": gid, "ManagedBy": next, "BypassSecurityGroupManagerCheck": true })).await?;
+    Ok(())
 }
 
 async fn delegate_mailbox(app: &AppHandle, state: &AppState, uid: &str, upn: &str, o: &OffboardOptions) -> Res<String> {
@@ -225,7 +324,47 @@ async fn remove_groups(app: &AppHandle, state: &AppState, uid: &str, upn: &str) 
     Ok(msg)
 }
 
-async fn remove_licenses(state: &AppState, uid: &str) -> Res<String> {
+const SHARED_LIMIT: u64 = 50 * 1024 * 1024 * 1024;
+
+/// Why a mailbox still needs an Exchange licence once it's shared: over 50 GB,
+/// an online archive, or litigation hold.
+fn licence_reasons(size: Option<u64>, archive: bool, hold: bool) -> Vec<String> {
+    let mut r = Vec::new();
+    if let Some(b) = size.filter(|b| *b > SHARED_LIMIT) {
+        r.push(format!("the mailbox is {:.1} GB (shared mailboxes over 50 GB need a licence)", b as f64 / 1024f64.powi(3)));
+    }
+    if archive {
+        r.push("it has an online archive".into());
+    }
+    if hold {
+        r.push("it's on litigation hold".into());
+    }
+    r
+}
+
+/// Licences that include Exchange Online (mailbox, kiosk or archiving).
+fn has_exchange(plans: &[String]) -> bool {
+    plans.iter().any(|p| p.to_uppercase().starts_with("EXCHANGE_S_"))
+}
+
+/// None when there's no mailbox; otherwise the reasons it must stay licensed.
+async fn mailbox_reasons(app: &AppHandle, state: &AppState, upn: &str) -> Res<Option<Vec<String>>> {
+    use crate::exchange::{bytes, rows, txt};
+    let mbx = match exo::invoke(app, state, "Get-Mailbox", json!({ "Identity": upn })).await {
+        Ok(v) => rows(v).into_iter().next(),
+        Err(e) if crate::exchange::no_mailbox(e.clone()) != e => None,
+        Err(e) => return Err(e),
+    };
+    let Some(mbx) = mbx else { return Ok(None) };
+    let stats = exo::invoke(app, state, "Get-MailboxStatistics", json!({ "Identity": upn })).await?;
+    let size = rows(stats).into_iter().next().and_then(|s| bytes(&txt(&s, "TotalItemSize")));
+    let guid = txt(&mbx, "ArchiveGuid");
+    let archive = txt(&mbx, "ArchiveStatus").eq_ignore_ascii_case("Active") || (!guid.is_empty() && !guid.starts_with("00000000"));
+    let hold = txt(&mbx, "LitigationHoldEnabled").eq_ignore_ascii_case("true");
+    Ok(Some(licence_reasons(size, archive, hold)))
+}
+
+async fn remove_licenses(app: &AppHandle, state: &AppState, uid: &str, upn: &str) -> Res<String> {
     let u = graph::get(state, &format!("/users/{uid}?$select=assignedLicenses,licenseAssignmentStates")).await?;
     let states = u["licenseAssignmentStates"].as_array().cloned().unwrap_or_default();
     let mut direct: Vec<String> = states
@@ -239,14 +378,48 @@ async fn remove_licenses(state: &AppState, uid: &str) -> Res<String> {
     if direct.is_empty() && inherited == 0 {
         return Ok("No licences assigned".into());
     }
+
+    // A mailbox that's too big, archived or on hold stops working without a licence,
+    // so keep the licences that include Exchange in those cases.
+    let mut kept: Vec<String> = Vec::new();
+    let mut note = String::new();
+    if !direct.is_empty() {
+        match mailbox_reasons(app, state, upn).await {
+            Ok(Some(reasons)) if !reasons.is_empty() => {
+                let details = graph::get(state, &format!("/users/{uid}/licenseDetails?$select=skuId,servicePlans")).await?;
+                let exchange: Vec<String> = details["value"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|l| {
+                        let plans: Vec<String> = l["servicePlans"].as_array().into_iter().flatten().map(|p| s(p, "servicePlanName")).collect();
+                        has_exchange(&plans)
+                    })
+                    .map(|l| s(l, "skuId").to_lowercase())
+                    .collect();
+                kept = direct.iter().filter(|id| exchange.contains(&id.to_lowercase())).cloned().collect();
+                direct.retain(|id| !exchange.contains(&id.to_lowercase()));
+                if !kept.is_empty() {
+                    note = format!("Kept {{kept}} because {}", reasons.join(" and "));
+                }
+            }
+            Ok(_) => {}
+            Err(e) => note = format!("Couldn't check the mailbox size first ({e}); check it isn't over 50 GB or archived"),
+        }
+    }
     if !direct.is_empty() {
         graph::post(state, &format!("/users/{uid}/assignLicense"), &json!({ "addLicenses": [], "removeLicenses": direct })).await?;
     }
     let names = crate::licensing::sku_names(state).await;
-    let named: Vec<String> = direct.iter().map(|id| names.get(&id.to_lowercase()).cloned().unwrap_or_else(|| id.clone())).collect();
+    let name = |id: &String| names.get(&id.to_lowercase()).cloned().unwrap_or_else(|| id.clone());
+    let named: Vec<String> = direct.iter().map(name).collect();
     let mut msg = format!("Removed {} directly assigned licence(s)", direct.len());
     if !named.is_empty() {
         msg.push_str(&format!(": {}", named.join(", ")));
+    }
+    if !note.is_empty() {
+        let kept_names: Vec<String> = kept.iter().map(name).collect();
+        msg.push_str(&format!("; {}", note.replace("{kept}", &kept_names.join(", "))));
     }
     if inherited > 0 {
         msg.push_str(&format!(
@@ -292,4 +465,25 @@ pub async fn offboard_check(app: AppHandle, state: State<'_, AppState>, inputs: 
             Err(e) => json!({ "input": input, "found": false, "error": e }),
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mailbox_licence_reasons() {
+        assert!(licence_reasons(Some(10 * 1024 * 1024 * 1024), false, false).is_empty());
+        let r = licence_reasons(Some(62 * 1024 * 1024 * 1024), true, false);
+        assert_eq!(r.len(), 2);
+        assert!(r[0].contains("62.0 GB"));
+        assert!(licence_reasons(None, false, true)[0].contains("litigation hold"));
+    }
+
+    #[test]
+    fn exchange_licences() {
+        assert!(has_exchange(&["EXCHANGE_S_ENTERPRISE".into(), "TEAMS1".into()]));
+        assert!(has_exchange(&["exchange_s_archive_addon".into()]));
+        assert!(!has_exchange(&["TEAMS1".into(), "INTUNE_A".into()]));
+    }
 }

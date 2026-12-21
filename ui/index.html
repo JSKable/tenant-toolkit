@@ -685,13 +685,16 @@
           <div class="step-head"><span class="step-num">2</span><h3>Steps</h3></div>
           <div class="checklist" id="off-steps"></div>
           <div id="off-delegate" class="stack hidden" style="margin-top:14px">
-            <b>Who gets access to the mailbox and OneDrive</b>
+            <b>Who gets access (mailbox, forwarded email, OneDrive and groups they own)</b>
             <label class="radio-row"><input type="radio" name="off-del" value="manager" checked /><div><b>Their manager</b><div class="hint">The manager set in Entra. Anyone without a manager is reported and skipped for these steps.</div></div></label>
             <label class="radio-row"><input type="radio" name="off-del" value="person" /><div><b>Someone else</b><div class="hint">The same person for everyone you offboard.</div></div></label>
             <div id="off-del-who" class="hidden"></div>
             <div id="off-del-mbx" class="stack">
               <label class="check-inline"><input type="checkbox" id="off-del-automap" checked /> Show the mailbox in their Outlook automatically</label>
               <label class="check-inline"><input type="checkbox" id="off-del-sendas" /> Also let them send as this mailbox</label>
+            </div>
+            <div id="off-del-fwd" class="stack hidden">
+              <label class="check-inline"><input type="checkbox" id="off-del-keep" checked /> Keep a copy of forwarded email in the mailbox</label>
             </div>
           </div>
           <div id="off-ooo" class="stack" style="margin-top:14px">
