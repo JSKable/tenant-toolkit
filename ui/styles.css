@@ -805,3 +805,8 @@ body:has(#view-create.active) #toasts { bottom: 96px; }
 .list-head { position: sticky; top: -8px; z-index: 2; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; padding: 6px 4px 10px; margin: -8px -8px 6px; padding-left: 12px; padding-right: 12px; padding-top: 12px; background: var(--surface); border-bottom: 1px solid var(--border); }
 .list-head .seg button .hint { font-weight: 500; }
 .list-more { width: 100%; justify-content: center; margin-top: 6px; }
+
+/* user lookup: ticking users */
+.result-item .pick { width: 16px; height: 16px; flex: none; accent-color: var(--accent); cursor: pointer; margin: 0 -2px 0 0; }
+.sel-bar { position: sticky; bottom: -8px; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px -8px -8px; padding: 10px 12px; background: var(--surface); border-top: 1px solid var(--border-strong); box-shadow: 0 -10px 20px -14px rgba(0, 0, 0, .5); }
+.sel-bar b { font-size: 13px; }

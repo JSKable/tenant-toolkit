@@ -1013,7 +1013,7 @@ function showView(v) {
 }
 
 // ------------------------------------------------------------------ user lookup
-const lookup = { timer: null, seq: 0, activeId: null, detail: null, all: null, loading: null, filter: 'all', shown: 0 };
+const lookup = { timer: null, seq: 0, activeId: null, detail: null, all: null, loading: null, filter: 'all', shown: 0, selected: new Map(), lastRows: [] };
 const USER_FILTERS = [
   ['all', 'All', () => true],
   ['members', 'Members', (u) => u.userType !== 'Guest'],
@@ -1058,12 +1058,14 @@ function showUserList({ more = false } = {}) {
   const q = $('#lookup-q').value.trim().toLowerCase();
   const test = USER_FILTERS.find((f) => f[0] === lookup.filter)[2];
   const rows = lookup.all.filter((u) => test(u) && userMatches(u, q));
+  lookup.lastRows = rows;
   lookup.shown = more ? lookup.shown + LIST_PAGE : LIST_PAGE;
   const el = $('#lookup-results');
   const top = more ? el.scrollTop : 0;
   const counts = Object.fromEntries(USER_FILTERS.map(([k, , f]) => [k, lookup.all.filter(f).length]));
   const head = `<div class="list-head"><div class="seg sm" data-filters>${USER_FILTERS.map(([k, label]) =>
       `<button class="${k === lookup.filter ? 'active' : ''}" data-filter="${k}">${label} <span class="hint">${counts[k]}</span></button>`).join('')}</div>
+    <label class="check-inline" title="Select everyone in this list"><input type="checkbox" data-pickall ${rows.length && rows.every((u) => lookup.selected.has(u.id)) ? 'checked' : ''} /></label>
     <span class="hint">${q ? `${rows.length} match${rows.length === 1 ? '' : 'es'}` : `${rows.length} user${rows.length === 1 ? '' : 's'}`}
       <button class="btn sm ghost icon" data-reload title="Reload the list">${icon('refresh', 'sm')}</button></span></div>`;
   if (!rows.length) {
@@ -1071,7 +1073,8 @@ function showUserList({ more = false } = {}) {
     return;
   }
   el.innerHTML = head + userRows(rows.slice(0, lookup.shown)) +
-    (rows.length > lookup.shown ? `<button class="btn sm ghost list-more" data-more>Show ${Math.min(LIST_PAGE, rows.length - lookup.shown)} more of ${rows.length - lookup.shown}</button>` : '');
+    (rows.length > lookup.shown ? `<button class="btn sm ghost list-more" data-more>Show ${Math.min(LIST_PAGE, rows.length - lookup.shown)} more of ${rows.length - lookup.shown}</button>` : '') +
+    selBar();
   el.scrollTop = top;
 }
 
@@ -1096,14 +1099,63 @@ function renderUserList(users) {
     el.innerHTML = emptyState('search', 'No users found', 'Try part of a name, a full UPN, or an object ID.');
     return;
   }
-  el.innerHTML = userRows(users);
+  lookup.lastRows = users;
+  el.innerHTML = userRows(users) + selBar();
 }
 function userRows(users) {
   return users.map((u) => `<div class="result-item ${u.id === lookup.activeId ? 'active' : ''}" data-id="${esc(u.id)}">
+      <input type="checkbox" class="pick" data-pick="${esc(u.id)}" ${lookup.selected.has(u.id) ? 'checked' : ''} title="Select" />
       ${avatar(u.displayName)}
       <div class="meta"><b>${esc(u.displayName)}</b><span>${esc(u.userPrincipalName)}</span></div>
       <div class="tags">${u.userType === 'Guest' ? '<span class="chip accent">Guest</span>' : ''}${u.accountEnabled === false ? '<span class="chip danger">Blocked</span>' : ''}</div>
     </div>`).join('');
+}
+
+/** The bar of actions for the ticked users. */
+function selBar() {
+  const n = lookup.selected.size;
+  if (!n) return '';
+  return `<div class="sel-bar"><b>${n} selected</b><span class="spacer"></span>
+    <button class="btn sm" data-selact="export" title="Save the selected users as a report">${icon('download', 'sm')}Export</button>
+    <button class="btn sm" data-selact="group" title="Add or remove them from a group">${icon('users', 'sm')}Group</button>
+    <button class="btn sm" data-selact="licences" title="Assign or remove licences">${icon('badge', 'sm')}Licences</button>
+    <button class="btn sm" data-selact="offboard" title="Offboard them as a list">${icon('userMinus', 'sm')}Offboard</button>
+    <button class="btn sm ghost icon" data-selact="clear" title="Clear the selection">${icon('x', 'sm')}</button></div>`;
+}
+function refreshSel() {
+  const el = $('#lookup-results');
+  el.querySelector('.sel-bar')?.remove();
+  el.insertAdjacentHTML('beforeend', selBar());
+  $$('[data-pick]', el).forEach((c) => { c.checked = lookup.selected.has(c.dataset.pick); });
+  const all = $('[data-pickall]', el);
+  if (all) all.checked = lookup.lastRows.length > 0 && lookup.lastRows.every((u) => lookup.selected.has(u.id));
+}
+/** Sends the ticked users to another screen as a pasted list. */
+function selToList(view, textarea, after) {
+  const upns = [...lookup.selected.values()].map((u) => u.userPrincipalName).filter(Boolean);
+  showView(view);
+  $(textarea).value = upns.join('\n');
+  after?.();
+  toast(`${upns.length} ${upns.length === 1 ? 'person' : 'people'} added to the list`, 'info');
+}
+function selAction(act) {
+  const users = [...lookup.selected.values()];
+  if (act === 'clear') { lookup.selected.clear(); refreshSel(); return; }
+  if (act === 'export') {
+    const tenant = slug(app.session?.tenantName || 'tenant');
+    saveReport({
+      base: `${tenant}-selected-users-${stamp()}`, title: 'Selected users',
+      summary: [['Users', users.length], ['Blocked', users.filter((u) => u.accountEnabled === false).length], ['Guests', users.filter((u) => u.userType === 'Guest').length]],
+      sheets: [{ name: 'Users', columns: ['Display name', 'UPN', 'Email', 'Job title', 'Department', 'Type', 'Sign-in'],
+        rows: users.map((u) => [u.displayName, u.userPrincipalName, u.mail || '', u.jobTitle || '', u.department || '', u.userType || 'Member', u.accountEnabled === false ? 'Blocked' : 'Enabled']), status: [6] }],
+    });
+    return;
+  }
+  if (act === 'group') return selToList('group', '#group-users', updateGroupCount);
+  if (act === 'licences') return selToList('licenses', '#lic-users', updateLicCount);
+  if (act === 'offboard') {
+    selToList('offboard', '#off-list', () => { setOffMode('many'); updateOffCount(); });
+  }
 }
 
 async function selectUser(id, { keepScroll = false } = {}) {
@@ -6363,6 +6415,21 @@ async function init() {
     else runLookup(v);
   });
   $('#lookup-results').addEventListener('click', (e) => {
+    const pick = e.target.closest('[data-pick]');
+    if (pick) {
+      const u = lookup.lastRows.find((x) => x.id === pick.dataset.pick) || lookup.all?.find((x) => x.id === pick.dataset.pick);
+      if (pick.checked && u) lookup.selected.set(u.id, u); else lookup.selected.delete(pick.dataset.pick);
+      refreshSel();
+      return;
+    }
+    const pickAll = e.target.closest('[data-pickall]');
+    if (pickAll) {
+      lookup.lastRows.forEach((u) => (pickAll.checked ? lookup.selected.set(u.id, u) : lookup.selected.delete(u.id)));
+      refreshSel();
+      return;
+    }
+    const act = e.target.closest('[data-selact]');
+    if (act) { selAction(act.dataset.selact); return; }
     const f = e.target.closest('[data-filter]');
     if (f) { lookup.filter = f.dataset.filter; showUserList(); return; }
     if (e.target.closest('[data-more]')) { showUserList({ more: true }); return; }
