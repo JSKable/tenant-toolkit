@@ -147,6 +147,9 @@ impl BatchItem {
     pub fn delete(url: impl Into<String>) -> Self {
         Self { method: "DELETE", url: url.into(), body: None }
     }
+    pub fn patch(url: impl Into<String>, body: Value) -> Self {
+        Self { method: "PATCH", url: url.into(), body: Some(body) }
+    }
 }
 
 #[derive(Clone, Debug)]

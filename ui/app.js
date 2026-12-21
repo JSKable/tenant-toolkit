@@ -2634,6 +2634,7 @@ async function editAutopilot(d) {
 }
 
 function initAutopilot() {
+  initEntraDevices();
   $('#dev-tabs').addEventListener('click', (e) => {
     const b = e.target.closest('[data-t]');
     if (b) showDevTab(b.dataset.t);
@@ -2668,8 +2669,134 @@ function initAutopilot() {
   });
 }
 
+// ------------------------------------------------------------------ Entra ID: stale device records
+const ed = { rows: [], total: 0, loaded: false, days: 90, picked: new Set(), busy: false };
+async function loadEntraDevices() {
+  ed.loaded = true;
+  ed.picked.clear();
+  $('#ed-table').innerHTML = '<div class="empty"><div class="spinner"></div><p class="hint">Reading Entra ID device records…</p></div>';
+  try {
+    const r = await invoke('stale_entra_devices', { days: ed.days });
+    ed.rows = r.rows;
+    ed.total = r.total;
+    drawEntraDevices();
+  } catch (e) {
+    ed.loaded = false;
+    $('#ed-table').innerHTML = emptyState('alert', "Couldn't read device records", String(e));
+  }
+}
+function edVisible() {
+  const q = $('#ed-filter').value.trim().toLowerCase();
+  const hide = $('#ed-hide-protected').checked;
+  return ed.rows.filter((d) => (!hide || !d.protected) && (!q || `${d.displayName} ${d.os} ${d.join}`.toLowerCase().includes(q)));
+}
+function drawEntraDevices() {
+  const rows = edVisible();
+  const protectedCount = ed.rows.filter((d) => d.protected).length;
+  $('#ed-count').textContent = `${ed.rows.length} of ${ed.total} records${protectedCount ? ` · ${protectedCount} to leave alone` : ''}`;
+  const n = ed.picked.size;
+  const can = rows.filter((d) => !d.protected);
+  $('#ed-table').innerHTML = `<div class="results-head"><h3>${rows.length} device record${rows.length === 1 ? '' : 's'} not signed in for ${ed.days}+ days</h3><span class="spacer"></span>
+      <span class="hint">${n ? `${n} selected` : ''}</span>
+      <button class="btn sm" data-ed="export">${icon('download', 'sm')}Export</button>
+      <button class="btn sm" data-ed="enable" ${n ? '' : 'disabled'}>Enable</button>
+      <button class="btn sm" data-ed="disable" ${n ? '' : 'disabled'}>Disable</button>
+      <button class="btn sm danger" data-ed="delete" ${n ? '' : 'disabled'}>${icon('trash', 'sm')}Delete</button></div>
+    ${rows.length ? `<div class="table-wrap" style="max-height:calc(100vh - 300px)"><table><thead><tr>
+      <th><input type="checkbox" data-ed-all ${can.length && can.every((d) => ed.picked.has(d.id)) ? 'checked' : ''} title="Select all that can be changed" /></th>
+      <th>Device</th><th>OS</th><th>Join type</th><th>Last sign-in</th><th>Registered</th><th>Status</th></tr></thead><tbody>
+      ${rows.map((d) => `<tr>
+        <td>${d.protected ? '' : `<input type="checkbox" data-ed-pick="${esc(d.id)}" ${ed.picked.has(d.id) ? 'checked' : ''} />`}</td>
+        <td><b>${esc(d.displayName || '(no name)')}</b>${d.protected ? `<div class="sub">${esc(d.protected)}</div>` : ''}</td>
+        <td>${esc(d.os)}</td><td>${esc(d.join)}</td>
+        <td>${d.lastSignIn ? `${esc(fmtDate(d.lastSignIn))}<div class="sub">${esc(d.idleDays)} days ago</div>` : '<span class="hint">Never</span>'}</td>
+        <td>${esc(fmtDate(d.registered) || '')}</td>
+        <td>${d.enabled ? '<span class="chip">Enabled</span>' : '<span class="chip warn">Disabled</span>'}${d.protected ? ' <span class="chip info">Leave alone</span>' : ''}</td>
+      </tr>`).join('')}</tbody></table></div>`
+    : emptyState('check', 'Nothing to clean up', `No device records match (out of ${ed.total}).`)}`;
+}
+async function runEntraAction(action) {
+  const picked = ed.rows.filter((d) => ed.picked.has(d.id));
+  if (!picked.length || ed.busy) return;
+  const verb = { delete: 'Delete', disable: 'Disable', enable: 'Enable' }[action];
+  const what = {
+    delete: 'They are removed from Entra ID. BitLocker recovery keys stored on these records are deleted too. A device that is still in use has to be joined or registered again.',
+    disable: 'They can no longer sign in or use device-based Conditional Access. You can enable them again.',
+    enable: 'They can sign in again.',
+  }[action];
+  const ok = await openModal({
+    title: `${verb} ${picked.length} device record${picked.length === 1 ? '' : 's'}?`,
+    body: `<div class="stack"><span>${what}</span>
+      <span class="hint">${picked.slice(0, 8).map((d) => esc(d.displayName)).join(', ')}${picked.length > 8 ? ` and ${picked.length - 8} more` : ''}</span>
+      ${action === 'delete' ? `<span>Type <b>${picked.length}</b> to confirm.</span><input type="text" id="ed-confirm" autocomplete="off" />` : ''}</div>`,
+    actions: [{ label: 'Cancel', value: null }, {
+      label: verb, kind: action === 'enable' ? 'primary' : 'danger',
+      value: (m) => (action !== 'delete' || $('#ed-confirm', m).value.trim() === String(picked.length) ? true : (toast(`Type ${picked.length} to confirm`, 'error'), undefined)),
+    }],
+  });
+  if (!ok) return;
+  ed.busy = true;
+  setBusy(true);
+  try {
+    let res;
+    try {
+      res = await invoke('entra_device_action', { ids: picked.map((d) => d.id), action });
+    } catch (e) {
+      if (!String(e).startsWith('NEEDS_PERMISSION:')) throw e;
+      const perm = String(e).split(':')[1];
+      if (!(await approvePermission(perm))) return;
+      res = await invoke('entra_device_action', { ids: picked.map((d) => d.id), action });
+    }
+    const done = res.filter((r) => r.ok);
+    const failed = res.filter((r) => !r.ok);
+    for (const r of done) {
+      ed.picked.delete(r.id);
+      if (action === 'delete') ed.rows = ed.rows.filter((d) => d.id !== r.id);
+      else { const d = ed.rows.find((x) => x.id === r.id); if (d) d.enabled = action === 'enable'; }
+    }
+    drawEntraDevices();
+    toast(`${verb}d ${done.length} of ${res.length}${failed.length ? `; ${failed.length} not changed: ${failed.slice(0, 3).map((r) => `${r.name || r.id}: ${r.message}`).join('; ')}` : ''}`, failed.length ? 'error' : 'success');
+  } catch (e) {
+    toast(String(e), 'error');
+  } finally {
+    ed.busy = false;
+    setBusy(false);
+  }
+}
+function initEntraDevices() {
+  $('#ed-filter').addEventListener('input', drawEntraDevices);
+  $('#ed-hide-protected').addEventListener('change', drawEntraDevices);
+  $('#ed-refresh').addEventListener('click', loadEntraDevices);
+  $('#ed-days').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-d]');
+    if (!b) return;
+    ed.days = +b.dataset.d;
+    $$('#ed-days button').forEach((x) => x.classList.toggle('active', x === b));
+    loadEntraDevices();
+  });
+  $('#ed-table').addEventListener('click', (e) => {
+    const pick = e.target.closest('[data-ed-pick]');
+    if (pick) { pick.checked ? ed.picked.add(pick.dataset.edPick) : ed.picked.delete(pick.dataset.edPick); drawEntraDevices(); return; }
+    const all = e.target.closest('[data-ed-all]');
+    if (all) { edVisible().filter((d) => !d.protected).forEach((d) => (all.checked ? ed.picked.add(d.id) : ed.picked.delete(d.id))); drawEntraDevices(); return; }
+    const act = e.target.closest('[data-ed]');
+    if (!act) return;
+    if (act.dataset.ed === 'export') {
+      const rows = edVisible();
+      saveReport({
+        base: `${slug(app.session?.tenantName || 'tenant')}-stale-entra-devices-${stamp()}`, title: `Entra ID devices not signed in for ${ed.days}+ days`,
+        summary: [['Device records', ed.total], [`Not signed in for ${ed.days}+ days`, ed.rows.length], ['To leave alone (AD, Autopilot or Intune)', ed.rows.filter((d) => d.protected).length]],
+        sheets: [{ name: 'Devices', columns: ['Device', 'OS', 'Join type', 'Last sign-in', 'Days since', 'Registered', 'Enabled', 'Note'],
+          rows: rows.map((d) => [d.displayName, d.os, d.join, reportDate(d.lastSignIn) || 'Never', d.idleDays, reportDate(d.registered), d.enabled ? 'Enabled' : 'Disabled', d.protected || '']) }],
+      });
+      return;
+    }
+    runEntraAction(act.dataset.ed);
+  });
+}
+
 // ------------------------------------------------------------------ Intune: tabs
-const DEV_TABS = ['managed', 'compliance', 'bulk', 'policies', 'scripts', 'autopilot'];
+const DEV_TABS = ['managed', 'compliance', 'bulk', 'policies', 'scripts', 'autopilot', 'entra'];
 function showDevTab(tab) {
   $$('#dev-tabs button').forEach((x) => x.classList.toggle('active', x.dataset.t === tab));
   DEV_TABS.forEach((k) => $(`#dev-${k}`).classList.toggle('hidden', k !== tab));
@@ -2677,6 +2804,7 @@ function showDevTab(tab) {
   if (tab === 'compliance' && !dc.loaded) loadCompliance();
   if (tab === 'policies' && !pol.loaded) loadPolicies();
   if (tab === 'scripts' && !scr.loaded) loadScripts();
+  if (tab === 'entra' && !ed.loaded) loadEntraDevices();
 }
 /** Opens a device found by name on the Devices tab. */
 function findDevice(name) {
