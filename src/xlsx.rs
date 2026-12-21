@@ -49,7 +49,7 @@ fn tone(text: &str) -> Tone {
     }
     let bad = ["not compliant", "noncompliant", "fail", "error", "not encrypted", "no ", "blocked", "missing", "at risk", "high"];
     let warn = ["unknown", "not evaluated", "not checked", "not reported", "grace", "warning", "partial", "medium", "review", "couldn't"];
-    let good = ["compliant", "pass", "encrypted", "yes", "ok", "on", "enabled", "registered", "low", "none"];
+    let good = ["good", "compliant", "pass", "encrypted", "yes", "ok", "on", "enabled", "registered", "low", "none"];
     if bad.iter().any(|w| t.starts_with(w)) {
         Tone::Bad
     } else if warn.iter().any(|w| t.starts_with(w)) {

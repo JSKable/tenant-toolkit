@@ -3523,11 +3523,88 @@ async function runChecksReport(m) {
   }
 }
 
+// ------------------------------------------------------------------ security posture
+const PERMISSION_WHY = {
+  'Policy.Read.All': 'read security defaults and Conditional Access policies',
+  'Directory.AccessAsUser.All': 'disable and delete Entra device records as you (your admin role still decides what you can change)',
+};
+/** Asks for an extra Graph permission once, through a browser sign-in. True when approved. */
+async function approvePermission(permission) {
+  if (!(await confirmModal({
+    title: `Approve ${permission}?`,
+    body: `Tenant Toolkit needs the <b>${esc(permission)}</b> permission to ${esc(PERMISSION_WHY[permission] || 'do this')}. Your browser opens so you can approve it; an admin only approves it once per tenant.`,
+    confirm: 'Open browser',
+  }))) return false;
+  try {
+    toast(await invoke('grant_graph_permission', { permission }), 'success');
+    return true;
+  } catch (e) {
+    toast(String(e), 'error');
+    return false;
+  }
+}
+const toneClass = (st) => ({ Good: 'success', Review: 'warn', 'At risk': 'danger' }[st] || '');
+async function securityReportModal() {
+  await openModal({
+    title: 'Security posture report',
+    wide: true,
+    body: `<div class="stack">
+      <span class="hint">A client-ready summary of <b>${esc(app.session?.tenantName || 'this tenant')}</b>'s identity security: MFA registration and enforcement, admins, legacy authentication, inactive accounts and Secure Score. Sign-in based checks need Entra ID P1 or P2.</span>
+      ${formatChooser()}
+      <div id="sec-status"></div>
+    </div>`,
+    onMount: wireFormatChooser,
+    actions: [{ label: 'Close', value: null }, { label: 'Create report', kind: 'primary', value: (m) => { runSecurityReport(m); return undefined; } }],
+  });
+}
+async function runSecurityReport(m) {
+  const status = $('#sec-status', m);
+  const btn = $('.btn.primary', m);
+  btn.disabled = true;
+  status.innerHTML = '<div class="picker-msg"><span class="spinner sm"></span>Reading users, MFA registration, admin roles, policies and 30 days of legacy sign-ins…</div>';
+  try {
+    const r = await invoke('security_report');
+    const tenant = slug(app.session?.tenantName || 'tenant');
+    const d = (v) => reportDate(v);
+    const saved = await saveReport({
+      base: `${tenant}-security-posture-${stamp()}`,
+      title: 'Security posture',
+      summary: r.findings.map((f) => [f.area, `${f.status}: ${f.detail}`]),
+      notes: r.notes,
+      sheets: [
+        { name: 'Findings', columns: ['Area', 'Result', 'Detail'], rows: r.findings.map((f) => [f.area, f.status, f.detail]), status: [1] },
+        { name: 'Admins', columns: ['Name', 'UPN', 'Roles', 'MFA', 'Sign-in'], rows: r.admins.map((a) => [a.displayName, a.userPrincipalName, a.roles, a.mfa, a.enabled ? 'Enabled' : 'Blocked']), status: [3] },
+        { name: 'MFA not registered', columns: ['Name', 'UPN', 'Methods registered', 'Last sign-in'], rows: r.notRegistered.map((u) => [u.displayName, u.userPrincipalName, u.methods || 'None', d(u.lastSignIn)]) },
+        { name: 'Legacy sign-ins', columns: ['UPN', 'Client', 'Succeeded', 'Failed', 'Last seen'], rows: r.legacy.map((x) => [x.userPrincipalName, x.client, x.succeeded, x.failed, d(x.lastSeen)]) },
+        { name: 'Conditional Access', columns: ['Policy', 'State', 'What it does'], rows: r.conditionalAccess.map((p) => [p.name, p.state, p.summary]) },
+        { name: 'Inactive guests', columns: ['Name', 'UPN', 'Last sign-in', 'Created'], rows: r.inactiveGuests.map((u) => [u.displayName, u.userPrincipalName, d(u.lastSignIn) || 'Never', d(u.created)]) },
+        { name: 'Inactive licensed users', columns: ['Name', 'UPN', 'Last sign-in', 'Created'], rows: r.inactiveMembers.map((u) => [u.displayName, u.userPrincipalName, d(u.lastSignIn) || 'Never', d(u.created)]) },
+      ],
+    });
+    const otherNotes = r.notes.filter((n) => !n.includes('Policy.Read.All'));
+    status.innerHTML = `${(r.needs || []).map((p) => `<div class="alert warn" style="margin:0 0 8px">${icon('shield', 'sm')}<span>Security defaults and Conditional Access weren't checked: they need the <b>${esc(p)}</b> permission.</span>
+        <button class="btn sm" data-grant="${esc(p)}">Approve and run again</button></div>`).join('')}
+      ${otherNotes.map((n) => `<div class="alert info" style="margin:0 0 8px">${icon('info', 'sm')}<span>${esc(n)}</span></div>`).join('')}
+      <table class="check-summary"><thead><tr><th>Area</th><th>Result</th><th>Detail</th></tr></thead><tbody>
+      ${r.findings.map((f) => `<tr><td><b>${esc(f.area)}</b></td><td><span class="chip ${toneClass(f.status)}">${esc(f.status)}</span></td><td>${esc(f.detail)}</td></tr>`).join('')}</tbody></table>
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Create report to try again.'}</span></div>`;
+    $$('[data-grant]', status).forEach((b) => b.addEventListener('click', async () => {
+      if (await approvePermission(b.dataset.grant)) runSecurityReport(m);
+    }));
+  } catch (e) {
+    status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 // ------------------------------------------------------------------ Reports view
 const REPORTS = [
   { group: 'People and access' },
   { id: 'users', icon: 'users', title: 'Users report', text: 'Every account with its status (active, blocked or deleted), last sign-in, licence and mailbox type. Can include offboarded users still in the recycle bin.', run: () => exportUsersModal() },
   { id: 'apps', icon: 'key', title: 'App access', text: 'Apps that sign in with Entra ID, who is assigned to each and when they last signed in.', run: () => appAccessModal() },
+  { group: 'Security' },
+  { id: 'security', icon: 'shield', title: 'Security posture', text: 'MFA registration, admins without MFA, how MFA is enforced, legacy authentication, global admins, inactive guests and Secure Score, each marked Good, Review or At risk.', run: () => securityReportModal() },
   { group: 'Devices' },
   { id: 'devices', icon: 'laptop', title: 'Device report', text: 'Laptops and desktops with primary user, serial, OS version, compliance, encryption, enrolment and check-in dates, and fully or partially managed.', run: () => deviceReportModal() },
   { id: 'checks', icon: 'shield', title: 'Compliance checks (BYOD)', text: 'Pass or fail per device for OS updates, encryption, endpoint protection, password complexity and screen lock.', run: () => checksReportModal() },

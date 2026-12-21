@@ -24,6 +24,7 @@ mod tenants;
 mod onboarding;
 mod quarantine;
 mod reports;
+mod security;
 mod session;
 mod signins;
 mod spo;
@@ -54,6 +55,8 @@ fn main() {
             commands::app_version,
             commands::list_domains,
             commands::list_users,
+            security::security_report,
+            session::grant_graph_permission,
             xlsx::save_xlsx,
             commands::search_users,
             commands::get_user_details,
