@@ -30,6 +30,7 @@ mod spo;
 mod state;
 mod users;
 mod vault;
+mod xlsx;
 
 fn main() {
     tauri::Builder::default()
@@ -53,6 +54,7 @@ fn main() {
             commands::app_version,
             commands::list_domains,
             commands::list_users,
+            xlsx::save_xlsx,
             commands::search_users,
             commands::get_user_details,
             commands::search_groups,

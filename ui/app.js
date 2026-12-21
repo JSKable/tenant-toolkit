@@ -283,6 +283,43 @@ async function saveCsv(fileName, header, lines) {
     return false;
   }
 }
+/** A formatted Excel workbook: summary sheet plus one sheet per table. */
+async function saveXlsx(fileName, book) {
+  try {
+    const path = await invoke('save_xlsx', { fileName, book });
+    if (path) toast(`Saved ${path}`, 'success');
+    return path || null;
+  } catch (e) {
+    toast(String(e), 'error');
+    return false;
+  }
+}
+/** Report output format, remembered between reports. */
+const reportFormat = () => localStorage.getItem('reportFormat') || 'xlsx';
+const formatChooser = () => `<div class="mt-row"><span class="hint">Save as</span><div class="seg sm" data-format>
+    <button class="${reportFormat() === 'xlsx' ? 'active' : ''}" data-f="xlsx">Excel (formatted for clients)</button>
+    <button class="${reportFormat() === 'csv' ? 'active' : ''}" data-f="csv">CSV</button></div></div>`;
+function wireFormatChooser(m) {
+  $('[data-format]', m)?.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-f]');
+    if (!b) return;
+    localStorage.setItem('reportFormat', b.dataset.f);
+    $$('[data-format] button', m).forEach((x) => x.classList.toggle('active', x === b));
+  });
+}
+const todayLong = () => new Date().toLocaleDateString(undefined, { day: 'numeric', month: 'long', year: 'numeric' });
+/**
+ * Saves a report table as Excel (with a summary sheet) or CSV, per the chosen format.
+ * `rows` hold plain values; `status` lists the columns coloured by result in Excel.
+ */
+function saveReport({ base, title, summary = [], notes = [], sheets }) {
+  if (reportFormat() === 'csv') {
+    const s = sheets[0];
+    return saveCsv(`${base}.csv`, s.columns, s.rows.map((r) => r.map((c) => csvCell(c))));
+  }
+  const tenant = app.session?.tenantName || app.session?.tenantId || '';
+  return saveXlsx(`${base}.xlsx`, { title, subtitle: `${tenant} · ${todayLong()}`, summary, notes, sheets: sheets.filter((s) => s.rows.length || s === sheets[0]) });
+}
 function pickFile() {
   return new Promise((resolve) => {
     const inp = $('#file-input');
@@ -2719,11 +2756,13 @@ async function deviceReportModal() {
       <label class="radio-row"><input type="radio" name="drs" value="laptops" /><div><b>Laptops only</b><div class="hint">Where Intune knows the chassis type. It's often unknown for older or Mac devices, so check the count.</div></div></label>
       <label class="radio-row"><input type="radio" name="drs" value="all" /><div><b>All devices</b><div class="hint">Including phones and tablets.</div></div></label>
       <span class="hint"><b>Enrolment type</b>: <i>Fully managed</i> means company-owned and Entra or hybrid joined (or Apple Automated Device Enrolment). <i>Partially managed</i> means personal, Entra registered only, or BYOD user enrolment. The basis columns are included.</span>
+      ${formatChooser()}
       <div id="dr-status"></div>
     </div>`,
+    onMount: wireFormatChooser,
     actions: [
       { label: 'Cancel', value: null },
-      { label: 'Export CSV', kind: 'primary', value: (m) => { runDeviceReport(m); return undefined; } },
+      { label: 'Export', kind: 'primary', value: (m) => { runDeviceReport(m); return undefined; } },
     ],
   });
 }
@@ -2742,11 +2781,23 @@ async function runDeviceReport(m) {
       return v ?? '';
     };
     const tenant = slug(app.session?.tenantName || 'tenant');
-    const saved = await saveCsv(`${tenant}-${scope === 'all' ? 'devices' : scope}-${stamp()}.csv`, DEVICE_REPORT_COLS.map((c) => c[1]), r.rows.map((d) => DEVICE_REPORT_COLS.map((c) => csvCell(value(c, d)))));
     const n = (f) => r.rows.filter(f).length;
+    const columns = DEVICE_REPORT_COLS.map((c) => c[1]);
+    const status = ['compliance', 'encryption'].map((k) => DEVICE_REPORT_COLS.findIndex((c) => c[0] === k));
+    const saved = await saveReport({
+      base: `${tenant}-${scope === 'all' ? 'devices' : scope}-${stamp()}`,
+      title: scope === 'all' ? 'Device report' : scope === 'laptops' ? 'Laptop report' : 'Computer report',
+      summary: [['Devices', r.rows.length], ['Compliant', `${n((d) => d.compliance === 'Compliant')} of ${r.rows.length}`],
+        ['Encrypted', `${n((d) => d.encryption === 'Encrypted')} of ${r.rows.length}`],
+        ['Fully managed', n((d) => d.management === 'Fully managed')], ['Partially managed', n((d) => d.management === 'Partially managed')]],
+      sheets: [
+        { name: 'Devices', columns, rows: r.rows.map((d) => DEVICE_REPORT_COLS.map((c) => value(c, d))), status },
+        { name: 'Not compliant', columns, rows: r.rows.filter((d) => d.compliance !== 'Compliant').map((d) => DEVICE_REPORT_COLS.map((c) => value(c, d))), status },
+      ],
+    });
     const laptopNote = scope === 'laptops' && r.computersWithChassis === 0
       ? `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>Intune doesn't know the chassis type for any computer here. Use "Windows and Mac computers" instead.</span></div>` : '';
-    status.innerHTML = `${laptopNote}<div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${n((d) => d.compliance === 'Compliant')} compliant, ${n((d) => d.encryption === 'Encrypted')} encrypted, ${n((d) => d.management === 'Fully managed')} fully managed. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+    status.innerHTML = `${laptopNote}<div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${n((d) => d.compliance === 'Compliant')} compliant, ${n((d) => d.encryption === 'Encrypted')} encrypted, ${n((d) => d.management === 'Fully managed')} fully managed. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export to try again.'}</span></div>`;
   } catch (e) {
     status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   } finally {
@@ -3229,16 +3280,18 @@ async function exportUsersModal() {
       <label class="switch"><input type="checkbox" id="ur-guests" checked /><span class="track"></span>Include guest accounts</label>
       <label class="switch"><input type="checkbox" id="ur-deleted" /><span class="track"></span>Include deleted accounts (recycle bin, last 30 days)</label>
       <span class="hint">Dates are in your local time. Last sign-in needs Entra ID P1 or P2 and is blank for accounts that have never signed in. Large tenants can take a minute.</span>
+      ${formatChooser()}
       <div id="ur-status"></div>
     </div>`,
     onMount: (m) => {
+      wireFormatChooser(m);
       const del = $(`[data-col="${REPORT_COLUMNS.findIndex((c) => c.key === 'deleted')}"]`, m);
       $('#ur-deleted', m).addEventListener('change', (e) => { if (e.target.checked) del.checked = true; });
     },
     actions: [
       { label: 'Cancel', value: null },
       {
-        label: 'Export CSV', kind: 'primary',
+        label: 'Export', kind: 'primary',
         value: (m) => {
           const cols = $$('[data-col]', m).filter((c) => c.checked).map((c) => REPORT_COLUMNS[+c.dataset.col]);
           if (!cols.length) { toast('Choose at least one column', 'error'); return undefined; }
@@ -3266,12 +3319,19 @@ async function runUsersReport(m, cols, guests, deleted = false) {
       return v ?? '';
     };
     const tenant = slug(app.session?.tenantName || 'tenant');
-    const saved = await saveCsv(`${tenant}-m365-users-${stamp()}.csv`, cols.map((c) => c.header), rows.map((u) => cols.map((c) => csvCell(value(c, u)))));
+    const by = (st) => rows.filter((u) => u.status === st).length;
+    const saved = await saveReport({
+      base: `${tenant}-m365-users-${stamp()}`, title: 'Microsoft 365 users',
+      summary: [['Accounts', rows.length], ['Active', by('Active')], ['Blocked', by('Blocked')], ...(deleted ? [['Deleted (recycle bin)', by('Deleted')]] : []),
+        ['Guests', rows.filter((u) => u.userType === 'Guest').length]],
+      notes,
+      sheets: [{ name: 'Users', columns: cols.map((c) => c.header), rows: rows.map((u) => cols.map((c) => value(c, u))), status: cols.map((c, i) => (c.key === 'status' ? i : -1)).filter((i) => i >= 0) }],
+    });
     const counts = cols.some((c) => c.exchange) && !r.mailboxNote
       ? ` · ${rows.filter((u) => u.mailboxType === 'UserMailbox').length} user mailboxes, ${rows.filter((u) => u.mailboxType === 'SharedMailbox').length} shared`
       : '';
     status.innerHTML = `${notes.map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
-      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${rows.length} accounts${counts}${deleted ? ` · ${rows.filter((u) => u.status === 'Blocked').length} blocked, ${rows.filter((u) => u.status === 'Deleted').length} deleted` : ''}. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${rows.length} accounts${counts}${deleted ? ` · ${rows.filter((u) => u.status === 'Blocked').length} blocked, ${rows.filter((u) => u.status === 'Deleted').length} deleted` : ''}. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export to try again.'}</span></div>`;
   } catch (e) {
     status.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
   } finally {
@@ -3393,9 +3453,11 @@ async function checksReportModal() {
       <label class="radio-row"><input type="radio" name="crs" value="personal" /><div><b>All personal devices</b><div class="hint">Including personal phones and tablets.</div></div></label>
       <label class="radio-row"><input type="radio" name="crs" value="computers" /><div><b>All computers</b><div class="hint">Corporate and personal Windows and Mac devices.</div></div></label>
       <span class="hint">Each check reads <i>Compliant</i>, <i>Not compliant</i> with the reason, <i>Not evaluated yet</i>, or <i>Not checked by policy</i> when the compliance policy that applies to the device doesn't include that setting. OS updates are measured against the policy's minimum OS version. When Intune doesn't say which setting failed, the device's own OS version and encryption status are used, and anything still unclear reads <i>Unknown</i>.</span>
+      ${formatChooser()}
       <div id="cr-status"></div>
     </div>`,
-    actions: [cancelReport, { label: 'Export CSV', kind: 'primary', value: (m) => { runChecksReport(m); return undefined; } }],
+    onMount: wireFormatChooser,
+    actions: [cancelReport, { label: 'Export', kind: 'primary', value: (m) => { runChecksReport(m); return undefined; } }],
   });
 }
 async function runChecksReport(m) {
@@ -3414,7 +3476,25 @@ async function runChecksReport(m) {
     }
     const value = ([k, , date], d) => (date ? reportDate(d[k]) : d[k] ?? '');
     const tenant = slug(app.session?.tenantName || 'tenant');
-    const saved = await saveCsv(`${tenant}-${scope === 'byod' ? 'byod' : scope}-compliance-checks-${stamp()}.csv`, CHECK_COLS.map((c) => c[1]), r.rows.map((d) => CHECK_COLS.map((c) => csvCell(value(c, d)))));
+    const columns = CHECK_COLS.map((c) => c[1]);
+    const status = ['compliance', 'updates', 'encryption', 'protection', 'password', 'screenlock', 'encryptedNow'].map((k) => CHECK_COLS.findIndex((c) => c[0] === k));
+    const asRow = (d) => CHECK_COLS.map((c) => value(c, d));
+    const passCount = (k) => {
+      const ok = r.rows.filter((d) => d[k] === 'Compliant').length;
+      const bad = r.rows.filter((d) => String(d[k]).startsWith('Not compliant')).length;
+      return `${ok} compliant · ${bad} not compliant · ${r.rows.length - ok - bad} other`;
+    };
+    const saved = await saveReport({
+      base: `${tenant}-${scope === 'byod' ? 'byod' : scope}-compliance-checks-${stamp()}`,
+      title: scope === 'byod' ? 'BYOD compliance checks' : scope === 'personal' ? 'Personal device compliance checks' : 'Computer compliance checks',
+      summary: [['Devices', r.rows.length], ['Compliant overall', `${r.rows.filter((d) => d.compliance === 'Compliant').length} of ${r.rows.length}`],
+        ...Object.entries(CHECK_NAMES).map(([k, label]) => [label, passCount(k)])],
+      notes: r.notes || [],
+      sheets: [
+        { name: 'Devices', columns, rows: r.rows.map(asRow), status },
+        { name: 'Needs attention', columns, rows: r.rows.filter((d) => d.compliance !== 'Compliant').map(asRow), status },
+      ],
+    });
     const summary = Object.entries(CHECK_NAMES).map(([k, label]) => {
       const ok = r.rows.filter((d) => d[k] === 'Compliant').length;
       const bad = r.rows.filter((d) => String(d[k]).startsWith('Not compliant')).length;
@@ -3422,7 +3502,7 @@ async function runChecksReport(m) {
     }).join('');
     status.innerHTML = `${(r.notes || []).map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
       <table class="check-summary"><thead><tr><th>Check</th><th>Compliant</th><th>Not compliant</th><th>Other</th></tr></thead><tbody>${summary}</tbody></table>
-      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${r.rows.filter((d) => d.compliance === 'Compliant').length} compliant overall. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export CSV to try again.'}</span></div>`;
+      <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${r.rows.filter((d) => d.compliance === 'Compliant').length} compliant overall. ${saved ? `Saved to ${esc(saved)}` : 'Not saved; click Export to try again.'}</span></div>`;
     if (r.diagnostics) {
       status.insertAdjacentHTML('beforeend', `<div class="mt-row" style="margin-top:8px"><span class="hint">A result looks wrong? Save the raw Intune data behind this report and send it to whoever supports Tenant Toolkit. It has no user names or serial numbers.</span>
         <button class="btn sm ghost" data-diag>${icon('download', 'sm')}Save diagnostics</button></div>`);
