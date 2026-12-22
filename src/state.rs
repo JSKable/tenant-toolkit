@@ -26,6 +26,8 @@ pub struct Session {
     pub exo: Option<Tokens>,
     /// SharePoint admin token (host, token), acquired on first use and kept for this run only.
     pub spo: Option<(String, Tokens)>,
+    /// Defender for Endpoint API token, acquired on first use and kept for this run only.
+    pub mde: Option<Tokens>,
 }
 
 #[derive(Default)]

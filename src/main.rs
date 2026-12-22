@@ -4,6 +4,7 @@
 mod audit;
 mod auth;
 mod commands;
+mod defender;
 mod devices;
 mod distlists;
 mod intune;
@@ -64,6 +65,7 @@ fn main() {
             insights::forwarding_report,
             insights::device_lifecycle_report,
             insights::storage_report,
+            defender::defender_vulnerability_report,
             entra_devices::stale_entra_devices,
             entra_devices::entra_device_action,
             security::security_report,

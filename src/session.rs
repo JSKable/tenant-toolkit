@@ -76,7 +76,7 @@ async fn activate(app: &AppHandle, state: &AppState, mut cfg: AuthConfig, tokens
         if let Some(old) = cur.take() {
             state.parked.lock().await.insert(old.info.profile_id.clone(), old);
         }
-        *cur = Some(Session { cfg: cfg.clone(), tokens, info: SessionInfo::default(), remember, exo: None, spo: None });
+        *cur = Some(Session { cfg: cfg.clone(), tokens, info: SessionInfo::default(), remember, exo: None, spo: None, mde: None });
     }
 
     let me = match graph::get(state, "/me?$select=displayName,userPrincipalName").await {

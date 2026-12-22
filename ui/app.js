@@ -4196,6 +4196,102 @@ async function saveStorage() {
   if (saved && el) el.innerHTML = savedLinks(saved);
 }
 
+// ------------------------------------------------------------------ Defender vulnerabilities
+const sevTone = (s) => ({ Critical: 'danger', High: 'danger', Medium: 'warn', Low: '' }[s] || '');
+async function defenderReportModal() {
+  await openModal({
+    page: 'defender',
+    title: 'Defender vulnerabilities',
+    body: `<div class="stack">
+      <span class="hint">Vulnerabilities that Microsoft Defender for Business (or Defender for Endpoint) has found on <b>${esc(app.session?.tenantName || 'this tenant')}</b>'s onboarded devices: each one's severity, CVSS score, whether an exploit is known, the affected software and devices, when it was first seen, and the update that fixes it. Fixes from the last 14 days are listed too.</span>
+      <span class="hint">It uses the Defender for Endpoint API, so the first run opens a browser sign-in for it. Your account needs a role that can see vulnerability data, such as Security Reader, Security Administrator or Global Reader.</span>
+      <div class="mt-row"><span class="hint">Count as new if first seen in the last</span><div class="seg sm" id="dv-days">
+        <button data-d="30">30 days</button><button data-d="90" class="active">3 months</button><button data-d="180">6 months</button></div></div>
+      ${formatChooser()}
+      <div id="dv-status"></div>
+    </div>`,
+    onMount: (m) => {
+      wireFormatChooser(m);
+      $('#dv-days', m).addEventListener('click', (e) => {
+        const b = e.target.closest('[data-d]');
+        if (b) $$('#dv-days button', m).forEach((x) => x.classList.toggle('active', x === b));
+      });
+      $('#dv-status', m).addEventListener('click', (e) => {
+        const c = e.target.closest('[data-cve]');
+        if (c) e.preventDefault();
+        if (c) invoke('open_url', { url: `https://nvd.nist.gov/vuln/detail/${encodeURIComponent(c.dataset.cve)}` }).catch((err) => toast(String(err), 'error'));
+      });
+    },
+    actions: [{ label: 'Create report', kind: 'primary', value: (m) => { runDefenderReport(m); return undefined; } }],
+  });
+}
+async function runDefenderReport(m) {
+  const status = $('#dv-status', m);
+  const btn = $('.btn.primary', m);
+  const days = +($('#dv-days .active', m)?.dataset.d || 90);
+  btn.disabled = true;
+  m.dataset.running = '1';
+  const stop = await trackReport('defender', status, 'Signing in to the Defender API…');
+  try {
+    const r = await invoke('defender_vulnerability_report', { days });
+    stop();
+    const period = days === 90 ? '3 months' : days === 180 ? '6 months' : `${days} days`;
+    const cv = (sev) => r.cves.filter((c) => c.severity === sev);
+    const serious = r.cves.filter((c) => c.severity === 'Critical' || c.severity === 'High');
+    const exploited = r.cves.filter((c) => c.exploit !== 'No known exploit' && c.exploit !== 'Unknown');
+    const devSerious = r.devices.filter((d) => d.critical + d.high > 0);
+    const newSerious = serious.filter((c) => c.new);
+    const tenant = slug(app.session?.tenantName || 'tenant');
+    const d = (v) => reportDate(v);
+    const cveRow = (c) => [c.cveId, c.severity, c.cvss || '', c.exploit, c.software, c.deviceCount, c.devices, d(c.firstSeen), c.new ? 'Yes' : 'No', c.update];
+    const cveCols = ['CVE', 'Severity', 'CVSS', 'Exploit', 'Software', 'Devices affected', 'Device names', 'First seen', `New (last ${period})`, 'Fix'];
+    const saved = await saveReport({
+      base: `${tenant}-defender-vulnerabilities-${stamp()}`,
+      title: 'Defender vulnerability report',
+      summary: [['Devices onboarded to Defender', r.devices.length], ['Devices with critical or high vulnerabilities', devSerious.length],
+        ['Critical vulnerabilities (unique CVEs)', cv('Critical').length], ['High', cv('High').length], ['Medium', cv('Medium').length], ['Low', cv('Low').length],
+        ['With a known exploit', exploited.length], [`Critical or high first seen in the last ${period}`, newSerious.length],
+        ['Fixed in the last 14 days', r.fixed.length]],
+      notes: r.notes,
+      sheets: [
+        { name: 'Critical and high', columns: cveCols, rows: serious.map(cveRow), status: [1] },
+        { name: 'All vulnerabilities', columns: cveCols, rows: r.cves.map(cveRow), status: [1] },
+        { name: 'By device', columns: ['Device', 'OS', 'Exposure level', 'Critical', 'High', 'Medium', 'Low', 'Total', `New (last ${period})`, 'With known exploit', 'Last seen'],
+          rows: r.devices.map((x) => [x.device, x.os, x.exposure, x.critical, x.high, x.medium, x.low, x.total, x.new, x.exploitable, d(x.lastSeen)]), status: [2] },
+        { name: 'Every finding', columns: ['Device', 'OS', 'CVE', 'Severity', 'CVSS', 'Exploit', 'Software', 'Version', 'Fix', 'First seen', 'Last seen'],
+          rows: r.findings.map((x) => [x.device, x.os, x.cveId, x.severity, x.cvss || '', x.exploit, x.software, x.version, x.update, d(x.firstSeen), d(x.lastSeen)]), status: [3] },
+        { name: 'Fixed (last 14 days)', columns: ['Device', 'CVE', 'Severity', 'Software', 'Fixed'], rows: r.fixed.map((x) => [x.device, x.cveId, x.severity, x.software, d(x.fixed)]), status: [2] },
+      ],
+    });
+    const top = serious.slice(0, 100);
+    status.innerHTML = `${r.notes.map((n) => `<div class="alert info" style="margin:0 0 8px">${icon('info', 'sm')}<span>${esc(n)}</span></div>`).join('')}
+      ${scoreRow([[r.devices.length, 'Devices onboarded'], [cv('Critical').length, 'Critical', cv('Critical').length ? 'danger' : 'success'], [cv('High').length, 'High', cv('High').length ? 'danger' : 'success'],
+        [exploited.length, 'Known exploit', exploited.length ? 'warn' : ''], [newSerious.length, `New critical/high (${period})`, newSerious.length ? 'warn' : ''], [r.fixed.length, 'Fixed (14 days)', r.fixed.length ? 'success' : '']])}
+      ${!r.findings.length ? `<div class="alert info">${icon('check', 'sm')}<span>${r.devices.length ? `Defender has no open vulnerabilities on the ${r.devices.length} onboarded devices.` : 'No devices are onboarded to Defender, so there is nothing to report.'}</span></div>`
+        : `<h4 class="sec-title">Critical and high vulnerabilities${serious.length > 100 ? ` (top 100 of ${serious.length})` : ''}</h4>
+      ${top.length ? `<div class="table-wrap" style="max-height:460px"><table><thead><tr><th>Vulnerability</th><th>Severity</th><th>Software</th><th>Devices</th><th>First seen</th><th>Fix</th></tr></thead><tbody>
+        ${top.map((c) => `<tr><td class="nowrap"><a href="#" class="link" data-cve="${esc(c.cveId)}" title="Open in the National Vulnerability Database">${esc(c.cveId)}</a>${c.exploit !== 'No known exploit' ? `<div><span class="chip warn">${esc(c.exploit)}</span></div>` : ''}</td>
+          <td><span class="chip ${sevTone(c.severity)}">${esc(c.severity)}</span>${c.cvss ? `<div class="sub">CVSS ${esc(c.cvss)}</div>` : ''}</td>
+          <td>${esc(c.software)}</td>
+          <td><b>${c.deviceCount}</b><div class="sub">${esc(c.devices.length > 80 ? c.devices.slice(0, 80) + '…' : c.devices)}</div></td>
+          <td class="nowrap">${esc(fmtDay(c.firstSeen))}${c.new ? '<div><span class="chip accent">New</span></div>' : ''}</td>
+          <td>${esc(c.update) || '<span class="sub">Update the software</span>'}</td></tr>`).join('')}</tbody></table></div>`
+        : '<div class="hint">None: only medium and low severity findings.</div>'}
+      <h4 class="sec-title">Devices with the most findings</h4>
+      <div class="table-wrap" style="max-height:360px"><table><thead><tr><th>Device</th><th>Exposure</th><th>Critical</th><th>High</th><th>Medium</th><th>Low</th></tr></thead><tbody>
+        ${r.devices.filter((x) => x.total).slice(0, 50).map((x) => `<tr><td><b>${esc(x.device)}</b><div class="sub">${esc(x.os)}</div></td>
+          <td>${x.exposure ? `<span class="chip ${x.exposure === 'High' ? 'danger' : x.exposure === 'Medium' ? 'warn' : ''}">${esc(x.exposure)}</span>` : ''}</td>
+          <td>${x.critical ? `<b class="txt-danger">${x.critical}</b>` : 0}</td><td>${x.high ? `<b class="txt-danger">${x.high}</b>` : 0}</td><td>${x.medium}</td><td>${x.low}</td></tr>`).join('')}</tbody></table></div>`}
+      <div class="alert info" style="margin-top:12px">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.findings.length} findings, ${r.cves.length} distinct vulnerabilities. ${saved ? savedLinks(saved) : 'Not saved; click Create report to try again.'}</span></div>`;
+  } catch (e) {
+    stop();
+    status.innerHTML = String(e) === 'Cancelled' ? `<div class="alert info">${icon('info', 'sm')}<span>Stopped.</span></div>` : `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+    delete m.dataset.running;
+  }
+}
+
 // ------------------------------------------------------------------ Reports view
 const REPORTS = [
   { group: 'People and access' },
@@ -4203,6 +4299,7 @@ const REPORTS = [
   { id: 'apps', icon: 'key', title: 'App access', text: 'Apps that sign in with Entra ID, who is assigned to each and when they last signed in.', run: () => appAccessModal() },
   { group: 'Security' },
   { id: 'security', icon: 'shield', title: 'Security posture', text: 'MFA registration, admins without MFA, how MFA is enforced, legacy authentication, global admins, inactive guests and Secure Score, each marked Good, Review or At risk.', run: () => securityReportModal() },
+  { id: 'defender', icon: 'alert', title: 'Defender vulnerabilities', text: 'Vulnerabilities Microsoft Defender for Business has found on devices: critical and high first, known exploits, new in the last 3 months, the fix for each, and recent fixes.', run: () => defenderReportModal() },
   { id: 'forwarding', icon: 'mail', title: 'External forwarding', text: 'Mailboxes and inbox rules that send email outside the organisation, rules that hide or delete mail, and whether the outbound policy blocks it. Turn them off from the report.', run: () => forwardingReportModal() },
   { group: 'Mail and storage' },
   { id: 'storage', icon: 'inbox', title: 'Mailbox and OneDrive storage', text: 'Mailboxes and OneDrives that are nearly full or filling up, and big mailboxes without an online archive, which you can turn on from the report.', run: () => storageReportModal() },
