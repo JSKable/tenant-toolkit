@@ -4241,6 +4241,10 @@ async function runDefenderReport(m) {
     const exploited = r.cves.filter((c) => c.exploit !== 'No known exploit' && c.exploit !== 'Unknown');
     const devSerious = r.devices.filter((d) => d.critical + d.high > 0);
     const newSerious = serious.filter((c) => c.new);
+    const oldSerious = serious.filter((c) => c.firstSeen && !c.new);
+    const actions = r.actions || [];
+    const seriousActions = actions.filter((a) => a.critical + a.high > 0);
+    const actRow = (a) => [a.software, a.fix, a.critical, a.high, a.medium, a.low, a.cves, a.exploitable, a.cvss || '', a.deviceCount, a.devices, d(a.oldest)];
     const tenant = slug(app.session?.tenantName || 'tenant');
     const d = (v) => reportDate(v);
     const cveRow = (c) => [c.cveId, c.severity, c.cvss || '', c.exploit, c.software, c.deviceCount, c.devices, d(c.firstSeen), c.new ? 'Yes' : 'No', c.update];
@@ -4251,9 +4255,12 @@ async function runDefenderReport(m) {
       summary: [['Devices onboarded to Defender', r.devices.length], ['Devices with critical or high vulnerabilities', devSerious.length],
         ['Critical vulnerabilities (unique CVEs)', cv('Critical').length], ['High', cv('High').length], ['Medium', cv('Medium').length], ['Low', cv('Low').length],
         ['With a known exploit', exploited.length], [`Critical or high first seen in the last ${period}`, newSerious.length],
+        [`Critical or high open for longer than ${period}`, oldSerious.length], ['Products to update to close every critical or high vulnerability', seriousActions.length],
         ['Fixed in the last 14 days', r.fixed.length]],
       notes: r.notes,
       sheets: [
+        { name: 'What to fix', columns: ['Software', 'Fix', 'Critical', 'High', 'Medium', 'Low', 'Vulnerabilities fixed', 'With known exploit', 'Highest CVSS', 'Devices', 'Device names', 'Oldest finding'],
+          rows: actions.map(actRow) },
         { name: 'Critical and high', columns: cveCols, rows: serious.map(cveRow), status: [1] },
         { name: 'All vulnerabilities', columns: cveCols, rows: r.cves.map(cveRow), status: [1] },
         { name: 'By device', columns: ['Device', 'OS', 'Exposure level', 'Critical', 'High', 'Medium', 'Low', 'Total', `New (last ${period})`, 'With known exploit', 'Last seen'],
@@ -4264,11 +4271,18 @@ async function runDefenderReport(m) {
       ],
     });
     const top = serious.slice(0, 100);
+    const topActions = seriousActions.slice(0, 30);
     status.innerHTML = `${r.notes.map((n) => `<div class="alert info" style="margin:0 0 8px">${icon('info', 'sm')}<span>${esc(n)}</span></div>`).join('')}
       ${scoreRow([[r.devices.length, 'Devices onboarded'], [cv('Critical').length, 'Critical', cv('Critical').length ? 'danger' : 'success'], [cv('High').length, 'High', cv('High').length ? 'danger' : 'success'],
-        [exploited.length, 'Known exploit', exploited.length ? 'warn' : ''], [newSerious.length, `New critical/high (${period})`, newSerious.length ? 'warn' : ''], [r.fixed.length, 'Fixed (14 days)', r.fixed.length ? 'success' : '']])}
+        [exploited.length, 'Known exploit', exploited.length ? 'warn' : ''], [newSerious.length, `New critical/high (${period})`, newSerious.length ? 'warn' : ''], [oldSerious.length, `Critical/high open > ${period}`, oldSerious.length ? 'danger' : 'success'], [r.fixed.length, 'Fixed (14 days)', r.fixed.length ? 'success' : '']])}
       ${!r.findings.length ? `<div class="alert info">${icon('check', 'sm')}<span>${r.devices.length ? `Defender has no open vulnerabilities on the ${r.devices.length} onboarded devices.` : 'No devices are onboarded to Defender, so there is nothing to report.'}</span></div>`
-        : `<h4 class="sec-title">Critical and high vulnerabilities${serious.length > 100 ? ` (top 100 of ${serious.length})` : ''}</h4>
+        : `${topActions.length ? `<h4 class="sec-title">What to fix: updating ${seriousActions.length} product${seriousActions.length === 1 ? '' : 's'} closes all ${serious.length} critical and high vulnerabilities</h4>
+      <div class="table-wrap" style="max-height:420px"><table><thead><tr><th>Software</th><th>Fix</th><th>Critical</th><th>High</th><th>Devices</th><th>Oldest</th></tr></thead><tbody>
+        ${topActions.map((a) => `<tr><td><b>${esc(a.software)}</b>${a.exploitable ? `<div><span class="chip warn">${a.exploitable} with known exploit</span></div>` : ''}</td><td>${esc(a.fix)}</td>
+          <td>${a.critical ? `<b class="txt-danger">${a.critical}</b>` : 0}</td><td>${a.high ? `<b class="txt-danger">${a.high}</b>` : 0}</td>
+          <td><b>${a.deviceCount}</b><div class="sub">${esc(a.devices.length > 80 ? a.devices.slice(0, 80) + '…' : a.devices)}</div></td>
+          <td class="nowrap">${esc(fmtDay(a.oldest))}${a.old ? '<div><span class="chip danger">Over ' + esc(period) + '</span></div>' : ''}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      <h4 class="sec-title">Critical and high vulnerabilities${serious.length > 100 ? ` (top 100 of ${serious.length})` : ''}</h4>
       ${top.length ? `<div class="table-wrap" style="max-height:460px"><table><thead><tr><th>Vulnerability</th><th>Severity</th><th>Software</th><th>Devices</th><th>First seen</th><th>Fix</th></tr></thead><tbody>
         ${top.map((c) => `<tr><td class="nowrap"><a href="#" class="link" data-cve="${esc(c.cveId)}" title="Open in the National Vulnerability Database">${esc(c.cveId)}</a>${c.exploit !== 'No known exploit' ? `<div><span class="chip warn">${esc(c.exploit)}</span></div>` : ''}</td>
           <td><span class="chip ${sevTone(c.severity)}">${esc(c.severity)}</span>${c.cvss ? `<div class="sub">CVSS ${esc(c.cvss)}</div>` : ''}</td>

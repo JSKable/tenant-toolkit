@@ -174,6 +174,11 @@ fn software_label(vendor: &str, name: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+        .replace("Mac Os", "macOS")
+        .replace(".net", ".NET")
+        .replace("Openssl", "OpenSSL")
+        .replace("Nodejs", "Node.js")
+        .replace("Edge Chromium-based", "Edge")
 }
 
 fn severity_rank(s: &str) -> u8 {
@@ -186,8 +191,62 @@ fn severity_rank(s: &str) -> u8 {
     }
 }
 
+/// Defender's timestamps come as RFC 3339 ("2026-12-08T02:49:14Z") or, in the exports,
+/// as "2026-12-08 02:49:14.8476880" with no zone (UTC).
 fn when(s: &str) -> Option<DateTime<Utc>> {
-    s.parse::<DateTime<Utc>>().ok()
+    let s = s.trim();
+    s.parse::<DateTime<Utc>>().ok().or_else(|| {
+        let bare = s.trim_end_matches('Z');
+        ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"]
+            .iter()
+            .find_map(|fmt| chrono::NaiveDateTime::parse_from_str(bare, fmt).ok())
+            .map(|n| n.and_utc())
+    })
+}
+
+/// A timestamp as RFC 3339, or as given if it can't be read.
+fn iso(s: &str) -> String {
+    when(s).map(|t| t.to_rfc3339()).unwrap_or_else(|| s.to_string())
+}
+
+/// One action for all of a product's vulnerabilities: newer updates include earlier fixes,
+/// so the latest monthly update (Windows, Office, Edge) or the latest version is enough.
+fn action_label(fixes: &BTreeSet<String>) -> String {
+    const MONTHS: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let monthly = fixes
+        .iter()
+        .filter_map(|f| {
+            let mut w = f.split_whitespace();
+            let first = w.next()?;
+            let m = MONTHS.iter().position(|m| *m == first)?;
+            let y: u32 = w.next()?.parse().ok()?;
+            f.ends_with("Security Updates").then_some((y, m, f))
+        })
+        .max();
+    match (monthly, fixes.len()) {
+        (Some((_, _, f)), _) => format!("Install the latest updates (includes {f})"),
+        (None, 1) => fixes.iter().next().cloned().unwrap_or_default(),
+        _ => "Update to the latest version".into(),
+    }
+}
+
+/// What the client should do, in words, from Defender's recommended security update.
+fn fix_label(update: &str, cve: &str, software: &str) -> String {
+    let u = update.trim();
+    let apple = software.contains("macOS") || software.starts_with("Apple") || software.contains("Safari");
+    if u.is_empty() || u.eq_ignore_ascii_case(cve) {
+        "Update to the latest version".into()
+    } else if u.chars().all(|c| c.is_ascii_digit()) && apple {
+        format!("Apple security update (support.apple.com/{u})")
+    } else if u.to_lowercase().starts_with("mfsa") {
+        format!("Mozilla security advisory {u}")
+    } else if u.starts_with("https://chromereleases.googleblog.com") {
+        "Update Chrome to the latest version".into()
+    } else if u.chars().all(|c| c.is_ascii_digit()) {
+        format!("KB{u}")
+    } else {
+        u.to_string()
+    }
 }
 
 /// Open vulnerabilities per device and per CVE, what's new in the last `days` days,
@@ -229,6 +288,17 @@ pub async fn defender_vulnerability_report(app: AppHandle, state: tauri::State<'
         update: BTreeSet<String>,
     }
     let mut cves: HashMap<String, Cve> = HashMap::new();
+    // Per fix: one action (an update to install) usually closes many vulnerabilities.
+    struct Action {
+        counts: [usize; 5],
+        cves: BTreeSet<String>,
+        devices: BTreeSet<String>,
+        exploitable: BTreeSet<String>,
+        cvss: f64,
+        oldest: Option<DateTime<Utc>>,
+        fixes: BTreeSet<String>,
+    }
+    let mut actions: HashMap<String, Action> = HashMap::new();
     let mut rows = Vec::with_capacity(findings.len());
     for v in &findings {
         let dev_id = f(v, "deviceId");
@@ -240,7 +310,7 @@ pub async fn defender_vulnerability_report(app: AppHandle, state: tauri::State<'
         let exploit = exploit_label(&f(v, "exploitabilityLevel"));
         let software = software_label(&f(v, "softwareVendor"), &f(v, "softwareName"));
         let version = f(v, "softwareVersion");
-        let update = f(v, "recommendedSecurityUpdate");
+        let update = fix_label(&f(v, "recommendedSecurityUpdate"), &cve_id, &software);
         let cvss: f64 = f(v, "cvssScore").parse().unwrap_or(0.0);
         let d = devices.entry(dev_id).or_insert_with(|| Dev { name: name.clone(), os: f(v, "osPlatform"), counts: [0; 5], new: 0, exploitable: 0 });
         d.counts[severity_rank(&sev) as usize] += 1;
@@ -255,6 +325,27 @@ pub async fn defender_vulnerability_report(app: AppHandle, state: tauri::State<'
             first_seen: first,
             update: BTreeSet::new(),
         });
+        let a = actions.entry(software.clone()).or_insert_with(|| Action {
+            counts: [0; 5],
+            cves: BTreeSet::new(),
+            devices: BTreeSet::new(),
+            exploitable: BTreeSet::new(),
+            cvss: 0.0,
+            oldest: None,
+            fixes: BTreeSet::new(),
+        });
+        a.fixes.insert(update.clone());
+        if a.cves.insert(cve_id.clone()) {
+            a.counts[severity_rank(&sev) as usize] += 1;
+        }
+        a.devices.insert(name.clone());
+        if exploit != "No known exploit" && exploit != "Unknown" {
+            a.exploitable.insert(cve_id.clone());
+        }
+        a.cvss = a.cvss.max(cvss);
+        if first.is_some() && (a.oldest.is_none() || first < a.oldest) {
+            a.oldest = first;
+        }
         c.software.insert(software.clone());
         c.devices.insert(name.clone());
         if !update.is_empty() {
@@ -265,8 +356,8 @@ pub async fn defender_vulnerability_report(app: AppHandle, state: tauri::State<'
         }
         rows.push(json!({
             "device": name, "os": f(v, "osPlatform"), "cveId": cve_id, "severity": sev, "cvss": cvss, "exploit": exploit,
-            "software": software, "version": version, "update": update, "firstSeen": f(v, "firstSeenTimestamp"),
-            "lastSeen": f(v, "lastSeenTimestamp"), "new": is_new,
+            "software": software, "version": version, "update": update, "firstSeen": iso(&f(v, "firstSeenTimestamp")),
+            "lastSeen": iso(&f(v, "lastSeenTimestamp")), "new": is_new,
         }));
     }
     rows.sort_by_key(|r| (severity_rank(r["severity"].as_str().unwrap_or("")), r["device"].as_str().unwrap_or("").to_lowercase()));
@@ -283,6 +374,25 @@ pub async fn defender_vulnerability_report(app: AppHandle, state: tauri::State<'
             })
         })
         .collect();
+    let mut action_rows: Vec<Value> = actions
+        .into_iter()
+        .map(|(software, a)| {
+            json!({
+                "fix": action_label(&a.fixes), "software": software, "cves": a.cves.len(),
+                "critical": a.counts[0], "high": a.counts[1], "medium": a.counts[2], "low": a.counts[3],
+                "exploitable": a.exploitable.len(), "cvss": a.cvss,
+                "deviceCount": a.devices.len(), "devices": a.devices.into_iter().collect::<Vec<_>>().join(", "),
+                "oldest": a.oldest.map(|t| t.to_rfc3339()), "old": a.oldest.map(|t| t < since).unwrap_or(false),
+            })
+        })
+        .collect();
+    let n = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+    action_rows.sort_by(|a, b| {
+        n(b, "critical")
+            .cmp(&n(a, "critical"))
+            .then(n(b, "high").cmp(&n(a, "high")))
+            .then(n(b, "cves").cmp(&n(a, "cves")))
+    });
     cve_rows.sort_by(|a, b| {
         severity_rank(a["severity"].as_str().unwrap_or(""))
             .cmp(&severity_rank(b["severity"].as_str().unwrap_or("")))
@@ -329,23 +439,52 @@ pub async fn defender_vulnerability_report(app: AppHandle, state: tauri::State<'
         )
     });
 
+    // One row per device and vulnerability (the latest fix), leaving out ones that are open again.
+    let open: std::collections::HashSet<(String, String)> = rows
+        .iter()
+        .map(|r| (r["device"].as_str().unwrap_or("").to_lowercase(), r["cveId"].as_str().unwrap_or("").to_string()))
+        .collect();
     let fixed: Vec<Value> = match changes {
-        Ok(cs) => cs
-            .iter()
-            .filter(|c| f(c, "status") == "Fixed")
-            .map(|c| {
-                json!({
-                    "device": f(c, "deviceName"), "cveId": f(c, "cveId"), "severity": f(c, "vulnerabilitySeverityLevel"),
-                    "software": software_label(&f(c, "softwareVendor"), &f(c, "softwareName")),
-                    "fixed": f(c, "eventTimestamp"),
-                })
-            })
-            .collect(),
+        Ok(cs) => {
+            let mut latest: HashMap<(String, String), Value> = HashMap::new();
+            for c in cs.iter().filter(|c| f(c, "status") == "Fixed") {
+                let key = (f(c, "deviceName").to_lowercase(), f(c, "cveId"));
+                if open.contains(&key) {
+                    continue;
+                }
+                let at = iso(&f(c, "eventTimestamp"));
+                if latest.get(&key).is_some_and(|v| v["fixed"].as_str().unwrap_or("") >= at.as_str()) {
+                    continue;
+                }
+                latest.insert(
+                    key,
+                    json!({
+                        "device": f(c, "deviceName"), "cveId": f(c, "cveId"), "severity": f(c, "vulnerabilitySeverityLevel"),
+                        "software": software_label(&f(c, "softwareVendor"), &f(c, "softwareName")), "fixed": at,
+                    }),
+                );
+            }
+            let mut v: Vec<Value> = latest.into_values().collect();
+            v.sort_by_key(|r| (severity_rank(r["severity"].as_str().unwrap_or("")), r["device"].as_str().unwrap_or("").to_lowercase()));
+            v
+        }
         Err(e) => {
             notes.push(format!("Recent fixes couldn't be read: {e}"));
             vec![]
         }
     };
+    let stale: Vec<String> = device_rows
+        .iter()
+        .filter(|d| when(d["lastSeen"].as_str().unwrap_or("")).is_some_and(|t| t < Utc::now() - CDuration::days(14)))
+        .map(|d| d["device"].as_str().unwrap_or("").to_string())
+        .collect();
+    if !stale.is_empty() {
+        notes.push(format!(
+            "{} hasn't checked in with Defender for over 14 days, so its findings may be out of date: {}.",
+            if stale.len() == 1 { "One device" } else { "Some devices" },
+            stale.join(", ")
+        ));
+    }
     notes.push(format!(
         "Defender lists vulnerabilities that are open now, with when each was first seen; \"new\" means first seen in the last {days} days. \
 The API keeps only 14 days of fixes, so vulnerabilities found and fixed before then aren't listed. Data refreshes every 6 to 24 hours."
@@ -353,7 +492,7 @@ The API keeps only 14 days of fixes, so vulnerabilities found and fixed before t
 
     let who = state.who().await;
     crate::audit::record(&app, &who, "Defender vulnerability report", &who.tenant_name, true, &format!("{} findings, {} CVEs", rows.len(), cve_rows.len()));
-    Ok(json!({ "days": days, "findings": rows, "cves": cve_rows, "devices": device_rows, "fixed": fixed, "notes": notes }))
+    Ok(json!({ "days": days, "findings": rows, "cves": cve_rows, "actions": action_rows, "devices": device_rows, "fixed": fixed, "notes": notes }))
 }
 
 #[cfg(test)]
@@ -376,6 +515,22 @@ mod tests {
         assert_eq!(sign_in_help("Sign-in cancelled"), "Sign-in cancelled");
         assert_eq!(exploit_label("ExploitIsVerified"), "Verified exploit");
         assert_eq!(software_label("google", "chrome"), "Google Chrome");
+        assert_eq!(software_label("apple", "mac_os"), "Apple macOS");
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
+        assert_eq!(
+            action_label(&set(&["October 2026 Security Updates", "December 2026 Security Updates", "July 2026 Security Updates"])),
+            "Install the latest updates (includes December 2026 Security Updates)"
+        );
+        assert_eq!(action_label(&set(&["Mozilla security advisory mfsa2026-1", "Mozilla security advisory mfsa2026-2"])), "Update to the latest version");
+        assert_eq!(action_label(&set(&["KB5050001"])), "KB5050001");
+        assert_eq!(fix_label("CVE-2026-1", "CVE-2026-1", "Python"), "Update to the latest version");
+        assert_eq!(fix_label("149043", "CVE-2026-2", "Apple macOS"), "Apple security update (support.apple.com/149043)");
+        assert_eq!(fix_label("mfsa2026-74", "CVE-2026-3", "Mozilla Firefox"), "Mozilla security advisory mfsa2026-74");
+        assert_eq!(fix_label("December 2026 Security Updates", "CVE-2026-4", "Microsoft Windows 11"), "December 2026 Security Updates");
+        let t = when("2026-12-08 02:49:14.8476880").unwrap();
+        assert_eq!(t.to_rfc3339(), "2026-12-08T02:49:14.847688+00:00");
+        assert!(when("2026-12-08T02:49:14Z").is_some());
+        assert!(when("2026-12-08T02:49:14.1234567").is_some());
         assert_eq!(software_label("notepad++", "notepad++"), "Notepad++");
         assert_eq!(software_label("microsoft", "windows_11"), "Microsoft Windows 11");
         assert!(severity_rank("Critical") < severity_rank("Low"));
