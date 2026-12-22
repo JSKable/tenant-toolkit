@@ -144,8 +144,11 @@ pub async fn app_assign(app: AppHandle, state: State<'_, AppState>, app_id: Stri
     if !["required", "available", "uninstall"].contains(&intent.as_str()) {
         return Err(format!("Unknown assignment type '{intent}'"));
     }
-    let base = format!("/deviceAppManagement/mobileApps/{}", seg(&app_id));
-    let existing = graph::get_all(&state, &format!("{base}/assignments"), false, 500).await.unwrap_or_default();
+    let base = format!("{BETA}/deviceAppManagement/mobileApps/{}", seg(&app_id));
+    let existing = graph::get_all(&state, &format!("{base}/assignments"), false, 500)
+        .await
+        // Never carry on without this list: /assign below replaces every assignment.
+        .map_err(|e| format!("Couldn't read {app_name}'s current assignments, so nothing was changed: {e}"))?;
     if let Some(a) = existing.iter().find(|a| s(&a["target"], "groupId") == group_id && !a["target"]["@odata.type"].as_str().unwrap_or("").contains("exclusion")) {
         return if s(a, "intent") == intent {
             Ok(format!("{app_name} is already assigned to {group_name}"))
@@ -196,7 +199,7 @@ pub async fn app_assign(app: AppHandle, state: State<'_, AppState>, app_id: Stri
 /// Removes one of an app's assignments.
 #[tauri::command]
 pub async fn app_unassign(app: AppHandle, state: State<'_, AppState>, app_id: String, app_name: String, assignment_id: String, group_name: String) -> Res<()> {
-    let path = format!("/deviceAppManagement/mobileApps/{}/assignments/{}", seg(&app_id), seg(&assignment_id));
+    let path = format!("{BETA}/deviceAppManagement/mobileApps/{}/assignments/{}", seg(&app_id), seg(&assignment_id));
     let r = graph::request(&state, Method::DELETE, &path, None, false).await.map(|_| ());
     let who = state.who().await;
     match r {
@@ -214,19 +217,34 @@ pub async fn app_unassign(app: AppHandle, state: State<'_, AppState>, app_id: St
     }
 }
 
-/// Install status of one app on every device it's targeted at.
+/// Columns of Intune's DeviceInstallStatusByApp report.
+const STATUS_COLUMNS: [&str; 13] = [
+    "DeviceId", "DeviceName", "UserPrincipalName", "UserName", "Platform", "AppVersion", "InstallState",
+    "InstallStateDetail", "AppInstallState", "AppInstallStateDetails", "ErrorCode", "HexErrorCode", "LastModifiedDateTime",
+];
+
+/// Install status of one app on every device it's targeted at. (Microsoft removed the older
+/// getDeviceInstallStatusReport action; this is its replacement.)
 #[tauri::command]
 pub async fn app_install_status(state: State<'_, AppState>, app_id: String) -> Res<Vec<Value>> {
     if !is_guid(&app_id) {
         return Err("Pick an app".into());
     }
-    let url = format!("{BETA}/deviceManagement/reports/getDeviceInstallStatusReport");
+    let url = format!("{BETA}/deviceManagement/reports/retrieveDeviceAppInstallationStatusReport");
     let filter = format!("(ApplicationId eq '{app_id}')");
     let mut out = Vec::new();
     let mut skip = 0;
     loop {
-        let body = json!({ "select": [], "filter": filter, "skip": skip, "top": 500, "orderBy": ["DeviceName"] });
-        let v = graph::post(&state, &url, &body).await?;
+        let mut body = json!({ "select": STATUS_COLUMNS, "filter": filter, "skip": skip, "top": 500, "orderBy": [] });
+        let v = match graph::post(&state, &url, &body).await {
+            Ok(v) => v,
+            Err(e) if missing_permission(&e) => return Err(e),
+            // A column this report no longer has: take its default columns instead.
+            Err(e) => {
+                body["select"] = json!([]);
+                graph::post(&state, &url, &body).await.map_err(|_| e)?
+            }
+        };
         let rows = report_rows(&v);
         let n = rows.len();
         out.extend(rows.iter().map(|r| {
@@ -309,6 +327,25 @@ pub async fn add_devices_to_group(app: AppHandle, state: State<'_, AppState>, gr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_platforms() {
+        use crate::apps::app_platform;
+        for (t, p) in [
+            ("androidManagedStoreApp", "android"),
+            ("androidManagedStoreWebApp", "android"),
+            ("iosiPadOSWebClip", "ios"),
+            ("macOSPkgApp", "macos"),
+            ("windowsWebApp", "windows"),
+            ("winGetApp", "windows"),
+            ("win32LobApp", "windows"),
+            ("officeSuiteApp", "windows"),
+            ("webApp", "web"),
+            ("mobileApp", "other"),
+        ] {
+            assert_eq!(app_platform(&format!("#microsoft.graph.{t}")), p, "{t}");
+        }
+    }
 
     #[test]
     fn reads_package_names_and_play_links() {
