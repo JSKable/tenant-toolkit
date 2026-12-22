@@ -30,7 +30,28 @@ async fn interactive(state: &AppState, cfg: &AuthConfig, hint: &str) -> Res<Toke
 
 /// Extra Graph permissions asked for only when a feature first needs them, so a normal
 /// sign-in doesn't ask for more than it uses.
-const EXTRA_PERMISSIONS: [&str; 3] = ["Policy.Read.All", "Directory.AccessAsUser.All", "Reports.Read.All"];
+const EXTRA_PERMISSIONS: [&str; 5] = [
+    "Policy.Read.All",
+    "Directory.AccessAsUser.All",
+    "Reports.Read.All",
+    "DeviceManagementApps.ReadWrite.All",
+    "DeviceManagementConfiguration.ReadWrite.All",
+];
+
+/// Whether the current Graph access token carries a permission (its `scp` claim).
+pub(crate) async fn has_scope(state: &AppState, scope: &str) -> bool {
+    use base64::Engine;
+    let token = match state.session.lock().await.as_ref() {
+        Some(s) => s.tokens.access_token.clone(),
+        None => return false,
+    };
+    let claims = token
+        .split('.')
+        .nth(1)
+        .and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok())
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    claims.map(|c| s(&c, "scp").split(' ').any(|x| x.eq_ignore_ascii_case(scope))).unwrap_or(false)
+}
 
 /// Signs in again through the browser asking for one more Graph permission (the admin
 /// approves it once for the tenant). Later tokens for this session include it.

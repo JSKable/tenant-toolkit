@@ -2902,7 +2902,7 @@ function initEntraDevices() {
 }
 
 // ------------------------------------------------------------------ Intune: tabs
-const DEV_TABS = ['managed', 'compliance', 'bulk', 'policies', 'scripts', 'autopilot', 'entra'];
+const DEV_TABS = ['managed', 'intuneapps', 'compliance', 'bulk', 'policies', 'scripts', 'autopilot', 'entra'];
 function showDevTab(tab) {
   $$('#dev-tabs button').forEach((x) => x.classList.toggle('active', x.dataset.t === tab));
   DEV_TABS.forEach((k) => $(`#dev-${k}`).classList.toggle('hidden', k !== tab));
@@ -2911,6 +2911,7 @@ function showDevTab(tab) {
   if (tab === 'policies' && !pol.loaded) loadPolicies();
   if (tab === 'scripts' && !scr.loaded) loadScripts();
   if (tab === 'entra' && !ed.loaded) loadEntraDevices();
+  if (tab === 'intuneapps' && !iapps.loaded) loadIntuneApps();
 }
 /** Opens a device found by name on the Devices tab. */
 function findDevice(name) {
@@ -3345,6 +3346,398 @@ async function remediationModal(d) {
   } catch (e) {
     toast(String(e), 'error');
   }
+}
+
+// ------------------------------------------------------------------ Intune apps (Devices > Apps)
+const iapps = { loaded: false, rows: [], plat: '', assigned: false };
+const PLATFORM_LABEL = { android: 'Android', ios: 'iOS', windows: 'Windows', macos: 'macOS', web: 'Web link' };
+/** Runs a command; if it needs a Graph permission the session lacks, asks for it once and retries. */
+async function invokeWithPermission(cmd, args) {
+  try {
+    return await invoke(cmd, args);
+  } catch (e) {
+    if (!String(e).startsWith('NEEDS_PERMISSION:')) throw e;
+    if (!(await approvePermission(String(e).split(':')[1]))) throw new Error('Permission not approved');
+    return await invoke(cmd, args);
+  }
+}
+const errText = (e) => String(e?.message || e);
+async function loadIntuneApps() {
+  $('#ia2-table').innerHTML = '<div class="empty"><span class="spinner"></span>Loading apps…</div>';
+  try {
+    iapps.rows = await invoke('all_intune_apps');
+    iapps.loaded = true;
+    intuneAppCache = null;
+    drawIntuneApps();
+  } catch (e) {
+    $('#ia2-table').innerHTML = `<div class="alert error">${icon('alert', 'sm')}<span>${esc(e)}</span></div>`;
+  }
+}
+const targetChips = (a, max = 4) => (a.targets.length
+  ? a.targets.slice(0, max).map((t) => `<span class="chip ${t.kind === 'exclude' ? '' : INTENT[t.intent]?.[0] || ''}" title="${esc(INTENT[t.intent]?.[1] || t.intent)}">${t.kind === 'exclude' ? 'Excluded: ' : `${esc(INTENT[t.intent]?.[1] || t.intent)}: `}${esc(t.name)}</span>`).join(' ')
+    + (a.targets.length > max ? ` <span class="hint">+${a.targets.length - max} more</span>` : '')
+  : '<span class="hint">Not assigned</span>');
+function drawIntuneApps() {
+  const q = $('#ia2-filter').value.trim().toLowerCase();
+  const list = iapps.rows.filter((a) => (!iapps.plat || a.platform === iapps.plat) && (!iapps.assigned || a.targets.length)
+    && (!q || [a.name, a.publisher, a.packageId, ...a.targets.map((t) => t.name)].join(' ').toLowerCase().includes(q)));
+  $('#ia2-count').textContent = `${list.length} of ${iapps.rows.length}`;
+  $('#ia2-table').innerHTML = list.length ? `<div class="table-wrap"><table><thead><tr><th>App</th><th>Platform</th><th>Assignments</th><th>Added</th></tr></thead><tbody>
+    ${list.slice(0, 500).map((a) => `<tr class="clickable" data-iapp="${esc(a.id)}"><td><b>${esc(a.name)}</b><div class="sub">${esc(a.publisher || '')}${a.packageId ? ` · <span class="mono">${esc(a.packageId)}</span>` : ''}</div></td>
+      <td><span class="chip">${esc(PLATFORM_LABEL[a.platform] || a.platform)}</span><div class="sub">${esc(a.kind)}</div></td>
+      <td>${targetChips(a)}</td><td class="nowrap">${esc(fmtDay(a.created))}</td></tr>`).join('')}</tbody></table></div>`
+    : emptyState('sparkle', 'No apps match', iapps.rows.length ? 'Try another filter.' : 'This tenant has no Intune apps yet.');
+}
+
+/** Name and description for a new security group. Resolves to the created group, or null. */
+async function newGroupModal(defaultName = '') {
+  let created = null;
+  await openModal({
+    title: 'New security group',
+    body: `<div class="stack">
+      <label class="field">Name<input type="text" id="ng-name" value="${esc(defaultName)}" placeholder="e.g. Intune - Teams - Android" /></label>
+      <label class="field">Description <span class="hint">(optional)</span><input type="text" id="ng-desc" placeholder="What the group is for" /></label>
+      <span class="hint">An assigned-membership security group: you choose its members. It isn't mail-enabled.</span></div>`,
+    onMount: (m) => setTimeout(() => $('#ng-name', m).select(), 50),
+    actions: [{ label: 'Cancel', value: null }, { label: 'Create group', kind: 'primary', value: (m) => {
+      const b = $('[data-a="1"]', m);
+      b.disabled = true;
+      invoke('create_security_group', { name: $('#ng-name', m).value, description: $('#ng-desc', m).value })
+        .then((g) => { created = g; toast(`Created ${g.displayName}`, 'success'); $('[data-a="0"]', m).click(); })
+        .catch((e) => { b.disabled = false; toast(String(e), 'error'); });
+      return undefined;
+    } }],
+  });
+  return created;
+}
+
+/** Approves an app in Managed Google Play and waits for it to appear in Intune. */
+async function addPlayApp(input, progress = () => {}) {
+  progress('Approving the app in Managed Google Play…');
+  const r = await invokeWithPermission('managed_play_add', { package: input });
+  if (r.app) return { app: r.app, already: r.already, note: r.note };
+  for (let i = 0; i < 24; i++) {
+    progress(`Approved ${r.package}. Waiting for it to sync into Intune (this can take a few minutes)…`);
+    await new Promise((res) => setTimeout(res, 15000));
+    const found = await invoke('find_play_app', { package: r.package }).catch(() => null);
+    if (found) return { app: found, already: false, note: r.note };
+  }
+  throw new Error(`${r.package} was approved but hasn't appeared in Intune yet. Try again in a few minutes; Intune also syncs Managed Google Play on its own.`);
+}
+async function playAddModal() {
+  let added = null;
+  await openModal({
+    title: 'Add an Android app from Managed Google Play',
+    body: `<div class="stack">
+      <span class="hint">Paste the app's Google Play link (open the app on play.google.com and copy the address) or its package name. The app is approved for the organisation with the permissions it asks for, then synced into Intune.</span>
+      <label class="field">Play Store link or package name<input type="text" id="pa-in" placeholder="https://play.google.com/store/apps/details?id=com.example.app" spellcheck="false" /></label>
+      <div id="pa-status"></div></div>`,
+    onMount: (m) => setTimeout(() => $('#pa-in', m).focus(), 50),
+    actions: [{ label: 'Close', value: null }, { label: 'Add app', kind: 'primary', value: (m) => {
+      const b = $('[data-a="1"]', m);
+      const st = $('#pa-status', m);
+      b.disabled = true;
+      addPlayApp($('#pa-in', m).value, (t) => { st.innerHTML = `<div class="alert info"><span class="spinner sm"></span><span>${esc(t)}</span></div>`; })
+        .then((r) => {
+          added = r.app;
+          st.innerHTML = `<div class="alert success">${icon('check', 'sm')}<span><b>${esc(r.app.name)}</b> ${r.already ? 'is already in Intune' : 'is now in Intune'}. ${esc(r.note || '')}</span></div>`;
+          loadIntuneApps();
+        })
+        .catch((e) => { st.innerHTML = `<div class="alert error">${icon('alert', 'sm')}<span>${esc(errText(e))}</span></div>`; })
+        .finally(() => { b.disabled = false; });
+      return undefined;
+    } }],
+  });
+  return added;
+}
+
+const installBucket = (st) => {
+  const t = String(st || '').toLowerCase();
+  if (/fail|error/.test(t)) return 'failed';
+  if (/not installed|uninstalled|not applicable/.test(t)) return 'notInstalled';
+  if (/pend|progress|wait|download|unknown/.test(t) || !t) return 'pending';
+  return /install/.test(t) ? 'installed' : 'pending';
+};
+function statusTable(rows, devices) {
+  // devices: optional [{id, deviceName}] that should be listed even before they report.
+  const byId = new Map(rows.map((r) => [r.deviceId, r]));
+  const list = devices ? devices.map((d) => byId.get(d.id) || { deviceId: d.id, device: d.deviceName, user: d.userPrincipalName || '', state: '', waiting: true }) : rows;
+  const order = { failed: 0, pending: 1, notInstalled: 2, installed: 3 };
+  const sorted = [...list].sort((a, b) => order[installBucket(a.state)] - order[installBucket(b.state)] || a.device.localeCompare(b.device));
+  return sorted.length ? `<div class="table-wrap" style="max-height:380px"><table><thead><tr><th>Device</th><th>Status</th><th>Details</th></tr></thead><tbody>
+    ${sorted.map((r) => `<tr><td><b>${esc(r.device)}</b><div class="sub">${esc(r.user || '')}${r.platform ? ' · ' + esc(r.platform) : ''}</div></td>
+      <td>${r.waiting ? '<span class="chip info">Waiting for check-in</span>' : appStateChip(r.state)}${r.version ? `<div class="sub">${esc(r.version)}</div>` : ''}</td>
+      <td class="msg">${r.waiting ? '<span class="hint">The device hasn\'t reported on this app yet. Phones usually check in within minutes of a sync.</span>' : esc(r.detail || '')}${r.error && !/^(0|0x0)$/.test(r.error) ? `<div class="sub mono">Error ${esc(r.error)}</div>` : ''}${r.updated ? `<div class="sub">${esc(ago(r.updated))}</div>` : ''}</td></tr>`).join('')}
+    </tbody></table></div>` : '<span class="hint">No devices have reported on this app yet.</span>';
+}
+const statusCounts = (rows) => rows.reduce((c, r) => { c[installBucket(r.state)]++; return c; }, { installed: 0, failed: 0, pending: 0, notInstalled: 0 });
+async function syncDevices(ids) {
+  let ok = 0;
+  for (const id of ids) {
+    try { await invoke('device_action', { id, action: 'sync' }); ok++; } catch { /* reported below */ }
+  }
+  return ok;
+}
+
+async function appDetailModal(a) {
+  let status = null;
+  const drawAssign = (m) => {
+    $('#ad-assign', m).innerHTML = a.targets.length ? `<div class="method-list">${a.targets.map((t) => `<div class="method-row">
+      <div class="mi">${icon(t.kind === 'group' || t.kind === 'exclude' ? 'users' : 'zap', 'sm')}</div>
+      <div class="txt"><b>${esc(t.name)}</b><div>${t.kind === 'exclude' ? 'Excluded' : esc(INTENT[t.intent]?.[1] || t.intent)}</div></div>
+      ${t.groupId ? `<button class="btn sm ghost" data-ad-open="${esc(t.groupId)}">Members</button>` : ''}
+      ${t.id ? `<button class="btn sm ghost icon" title="Remove this assignment" data-ad-rm="${esc(t.id)}" data-gn="${esc(t.name)}">${icon('x', 'sm')}</button>` : ''}</div>`).join('')}</div>`
+      : '<span class="hint">Not assigned to anyone yet.</span>';
+  };
+  const drawStatus = (m) => {
+    const el = $('#ad-status', m);
+    if (!status) return;
+    const c = statusCounts(status);
+    const stuck = status.filter((r) => ['failed', 'pending'].includes(installBucket(r.state)) && r.deviceId);
+    el.innerHTML = `${scoreRow([[c.installed, 'Installed', 'success'], [c.failed, 'Failed', c.failed ? 'danger' : ''], [c.pending, 'Pending', c.pending ? 'warn' : ''], [c.notInstalled, 'Not installed']])}
+      <div class="mt-row" style="margin:6px 0 10px"><span class="hint">Status as Intune last heard it from each device.</span><span class="spacer"></span>
+        ${stuck.length ? `<button class="btn sm" data-ad-sync>${icon('refresh', 'sm')}Sync ${stuck.length} failed or pending device${stuck.length === 1 ? '' : 's'}</button>` : ''}
+        <button class="btn sm ghost" data-ad-reload>${icon('refresh', 'sm')}Refresh</button></div>
+      ${statusTable(status)}`;
+  };
+  const loadStatus = async (m) => {
+    $('#ad-status', m).innerHTML = '<div class="hint"><span class="spinner sm"></span> Loading install status…</div>';
+    try { status = await invoke('app_install_status', { appId: a.id }); drawStatus(m); } catch (e) { $('#ad-status', m).innerHTML = `<span class="hint">${esc(e)}</span>`; }
+  };
+  const refreshApp = async () => {
+    await loadIntuneApps();
+    a = iapps.rows.find((x) => x.id === a.id) || a;
+  };
+  let gp;
+  const v = await openModal({
+    title: a.name,
+    wide: true,
+    body: `<div class="stack">
+      <div class="hint">${esc(PLATFORM_LABEL[a.platform] || '')} · ${esc(a.kind)}${a.publisher ? ' · ' + esc(a.publisher) : ''}${a.packageId ? ` · <span class="mono">${esc(a.packageId)}</span>` : ''}</div>
+      <h4 class="sec-title">Assignments</h4><div id="ad-assign"></div>
+      <div class="ad-add"><div id="ad-group" style="flex:1;min-width:260px"></div>
+        <select id="ad-intent"><option value="required">Required (installs automatically)</option><option value="available">Available (Company Portal, users only)</option><option value="uninstall">Uninstall</option></select>
+        <button class="btn" id="ad-assign-btn">${icon('plus', 'sm')}Assign</button><button class="btn ghost" id="ad-new-group">New group…</button></div>
+      <h4 class="sec-title">Install status</h4><div id="ad-status"></div></div>`,
+    onMount: (m) => {
+      drawAssign(m);
+      gp = groupPicker($('#ad-group', m));
+      loadStatus(m);
+      const assign = async (g) => {
+        try {
+          toast(await invokeWithPermission('app_assign', { appId: a.id, appName: a.name, groupId: g.id, groupName: g.displayName, intent: $('#ad-intent', m).value }), 'success');
+          gp.clear();
+          await refreshApp();
+          drawAssign(m);
+        } catch (e) { toast(errText(e), 'error'); }
+      };
+      $('#ad-assign-btn', m).addEventListener('click', () => { const g = gp.get(); if (!g) return toast('Pick a group first', 'error'); assign(g); });
+      $('#ad-new-group', m).addEventListener('click', async () => { const g = await newGroupModal(`Intune - ${a.name}`); if (g) assign(g); });
+      m.addEventListener('click', async (e) => {
+        const rm = e.target.closest('[data-ad-rm]');
+        if (rm) {
+          if (!(await confirmModal({ title: 'Remove assignment?', body: `${esc(a.name)} will no longer be assigned to <b>${esc(rm.dataset.gn)}</b>. Already installed copies stay unless you assign it as Uninstall.`, confirm: 'Remove', danger: true }))) return;
+          try {
+            await invokeWithPermission('app_unassign', { appId: a.id, appName: a.name, assignmentId: rm.dataset.adRm, groupName: rm.dataset.gn });
+            toast('Assignment removed', 'success');
+            await refreshApp();
+            drawAssign(m);
+          } catch (err) { toast(errText(err), 'error'); }
+          return;
+        }
+        const og = e.target.closest('[data-ad-open]');
+        if (og) return groupModal(og.dataset.adOpen);
+        if (e.target.closest('[data-ad-reload]')) return loadStatus(m);
+        const sy = e.target.closest('[data-ad-sync]');
+        if (sy) {
+          sy.disabled = true;
+          const ids = [...new Set(status.filter((r) => ['failed', 'pending'].includes(installBucket(r.state)) && r.deviceId).map((r) => r.deviceId))];
+          const ok = await syncDevices(ids);
+          toast(`Sync sent to ${ok} of ${ids.length} device${ids.length === 1 ? '' : 's'}`, ok === ids.length ? 'success' : 'error');
+          sy.disabled = false;
+        }
+      });
+    },
+    actions: [{ label: 'Close', value: null }, { label: 'Deploy to devices…', kind: 'primary', value: 'deploy' }],
+  });
+  if (v === 'deploy') deployAppWizard(a);
+}
+
+/** The whole job in one go: app (existing, or approved from Google Play) → group → assign → add devices → sync → watch install. */
+async function deployAppWizard(preApp = null) {
+  if (!iapps.loaded) { try { iapps.rows = await invoke('all_intune_apps'); iapps.loaded = true; } catch (e) { return toast(String(e), 'error'); } }
+  let appMode = preApp ? 'existing' : 'existing', groupMode = 'new', chosenApp = preApp, devices = [], nameTouched = false, ap, gp, dp, running = false;
+  const appPicker = (root) => picker(root, {
+    placeholder: 'Search Intune apps…',
+    browse: true,
+    search: async (q) => iapps.rows.filter((x) => !q || `${x.name} ${x.publisher} ${x.packageId}`.toLowerCase().includes(q.toLowerCase())).slice(0, 40),
+    option: (x) => `<div class="avatar sm" style="background:var(--accent-soft);color:var(--accent)">${icon('sparkle', 'sm')}</div><div class="name"><b>${esc(x.name)}</b><span>${esc(PLATFORM_LABEL[x.platform] || '')} · ${esc(x.kind)}</span></div>`,
+    selected: (x) => `<div class="picked"><div class="gi">${icon('sparkle')}</div><div class="name"><b>${esc(x.name)}</b><span>${esc(PLATFORM_LABEL[x.platform] || '')} · ${esc(x.kind)}${x.targets.length ? ' · assigned to ' + esc(x.targets.map((t) => t.name).join(', ')) : ''}</span></div>
+      <button class="btn sm ghost icon" data-clear title="Choose another app">${icon('x', 'sm')}</button></div>`,
+    onChange: (x) => { chosenApp = x; suggestName(); },
+  });
+  let m0;
+  const suggestName = () => {
+    if (!m0 || nameTouched) return;
+    const n = appMode === 'play' ? ($('#dw-play', m0).value.match(/id=([\w.]+)/)?.[1] || $('#dw-play', m0).value.trim()) : chosenApp?.name;
+    $('#dw-gname', m0).value = n ? `Intune - ${n} - Required` : '';
+  };
+  const drawDevices = () => {
+    $('#dw-devs', m0).innerHTML = devices.length ? devices.map((d) => `<span class="chip lg">${icon(devIcon(d), 'sm')}${esc(d.deviceName)}<span class="hint">${esc(d.userPrincipalName || '')}</span>
+      <button class="x" data-dw-rm="${esc(d.id)}" title="Remove">${icon('x', 'sm')}</button></span>`).join(' ') : '<span class="hint">No devices yet. Search above and pick each phone or computer.</span>';
+  };
+  const step = (k, st, text) => {
+    const el = $(`[data-step="${k}"]`, m0);
+    if (!el) return;
+    el.className = `dw-step ${st}`;
+    el.querySelector('.st').innerHTML = st === 'run' ? '<span class="spinner sm"></span>' : icon(st === 'ok' ? 'check' : st === 'err' ? 'alert' : st === 'skip' ? 'dot' : 'dot', 'sm');
+    if (text !== undefined) el.querySelector('.tx').innerHTML = text;
+  };
+  const run = async () => {
+    if (running) return;
+    const intent = $('#dw-intent .active', m0).dataset.v;
+    const sync = $('#dw-sync', m0).checked;
+    if (appMode === 'existing' && !chosenApp) return toast('Choose the app', 'error');
+    if (appMode === 'play' && !$('#dw-play', m0).value.trim()) return toast('Paste the Play Store link or package name', 'error');
+    if (groupMode === 'existing' && !gp.get()) return toast('Choose the group', 'error');
+    if (groupMode === 'new' && !$('#dw-gname', m0).value.trim()) return toast('Name the new group', 'error');
+    if (!devices.length && !(await confirmModal({ title: 'No devices chosen', body: 'The app will be assigned to the group, but no devices will be added to it. Continue?', confirm: 'Continue' }))) return;
+    running = true;
+    m0.dataset.running = '1';
+    $('[data-a="1"]', m0).disabled = true;
+    $('#dw-form', m0).classList.add('locked');
+    $('#dw-run', m0).classList.remove('hidden');
+    const steps = [['app', 'App'], ['group', 'Group'], ['assign', 'Assignment'], ['members', 'Devices added to the group'], ['sync', 'Sync'], ['status', 'Install status']];
+    $('#dw-steps', m0).innerHTML = steps.map(([k, l]) => `<div class="dw-step" data-step="${k}"><span class="st">${icon('dot', 'sm')}</span><div><b>${l}</b><div class="tx hint"></div></div></div>`).join('');
+    const fail = (k, e) => { step(k, 'err', esc(errText(e))); running = false; delete m0.dataset.running; $('[data-a="1"]', m0).disabled = false; $('#dw-form', m0).classList.remove('locked'); };
+    // 1. app
+    let theApp = chosenApp;
+    if (appMode === 'play') {
+      step('app', 'run', 'Approving in Managed Google Play…');
+      try {
+        const r = await addPlayApp($('#dw-play', m0).value, (t) => step('app', 'run', esc(t)));
+        theApp = { id: r.app.id, name: r.app.name };
+        step('app', 'ok', `${esc(theApp.name)} ${r.already ? 'was already in Intune' : 'approved and synced into Intune'}`);
+        loadIntuneApps();
+      } catch (e) { return fail('app', e); }
+    } else step('app', 'ok', esc(theApp.name));
+    // 2. group
+    let group = groupMode === 'existing' ? gp.get() : null;
+    if (!group && appMode === 'play' && !nameTouched) $('#dw-gname', m0).value = `Intune - ${theApp.name} - Required`;
+    if (!group) {
+      step('group', 'run', 'Creating the security group…');
+      try { group = await invoke('create_security_group', { name: $('#dw-gname', m0).value, description: `Devices that get ${theApp.name} from Intune` }); step('group', 'ok', `Created <b>${esc(group.displayName)}</b>`); } catch (e) { return fail('group', e); }
+    } else step('group', 'ok', esc(group.displayName));
+    // 3. assign
+    step('assign', 'run', `Assigning ${esc(theApp.name)} as ${intent}…`);
+    try { step('assign', 'ok', esc(await invokeWithPermission('app_assign', { appId: theApp.id, appName: theApp.name, groupId: group.id, groupName: group.displayName, intent }))); } catch (e) { return fail('assign', e); }
+    // 4. members
+    let added = [];
+    if (devices.length) {
+      step('members', 'run', `Adding ${devices.length} device${devices.length === 1 ? '' : 's'}…`);
+      try {
+        const res = await invoke('add_devices_to_group', { groupId: group.id, deviceIds: devices.map((d) => d.id) });
+        added = devices.filter((d) => res.find((r) => r.id === d.id)?.ok);
+        const bad = res.filter((r) => !r.ok);
+        step('members', bad.length ? (added.length ? 'warn' : 'err') : 'ok', `${added.length} of ${devices.length} added${bad.length ? ': ' + bad.map((b) => esc(b.message)).join('; ') : ''}`);
+      } catch (e) { step('members', 'err', esc(e)); }
+    } else step('members', 'skip', 'No devices chosen');
+    // 5. sync
+    if (sync && added.length) {
+      step('sync', 'run', 'Asking the devices to check in…');
+      const ok = await syncDevices(added.map((d) => d.id));
+      step('sync', ok === added.length ? 'ok' : 'warn', `Sync sent to ${ok} of ${added.length}`);
+    } else step('sync', 'skip', sync ? 'Nothing to sync' : 'Skipped');
+    // 6. watch
+    running = false;
+    delete m0.dataset.running;
+    $('[data-a="1"]', m0).textContent = 'Done';
+    if (!added.length) { step('status', 'skip', 'Open the app on the Apps tab to see its install status later.'); return; }
+    const started = Date.now();
+    const watch = async () => {
+      if (!document.body.contains(m0)) return;
+      step('status', 'run', 'Checking…');
+      let rows = [];
+      try { rows = await invoke('app_install_status', { appId: theApp.id }); } catch (e) { step('status', 'warn', esc(e)); }
+      const mine = added.map((d) => rows.find((r) => r.deviceId === d.id)).filter(Boolean);
+      const done = mine.filter((r) => installBucket(r.state) === 'installed').length;
+      const failed = mine.filter((r) => installBucket(r.state) === 'failed').length;
+      const finished = done + failed === added.length;
+      step('status', finished ? (failed ? 'warn' : 'ok') : 'run', `${done} of ${added.length} installed${failed ? `, ${failed} failed` : ''}${finished ? '' : '. Checking again every 30 seconds while this is open (installs usually take 5 to 20 minutes).'} <button class="btn sm ghost" data-dw-check>Check now</button>`);
+      $('#dw-table', m0).innerHTML = statusTable(rows, added);
+      if (!finished && Date.now() - started < 30 * 60000) { clearTimeout(m0.watchTimer); m0.watchTimer = setTimeout(watch, 30000); }
+    };
+    m0.watch = watch;
+    setTimeout(watch, 5000);
+  };
+  await openModal({
+    title: 'Deploy an app to devices',
+    wide: true,
+    body: `<div class="stack" id="dw-form">
+      <div class="step-head"><span class="step-num">1</span><h3>App</h3><span class="spacer"></span>
+        <div class="seg sm" id="dw-appmode"><button data-v="existing" class="active">Already in Intune</button><button data-v="play">Add from Google Play</button></div></div>
+      <div id="dw-app-existing"><div id="dw-app"></div></div>
+      <div id="dw-app-play" class="hidden"><input type="text" id="dw-play" placeholder="Play Store link or package name, e.g. https://play.google.com/store/apps/details?id=com.example.app" spellcheck="false" />
+        <span class="hint">It's approved in Managed Google Play with the permissions it asks for, then synced into Intune (a few minutes).</span></div>
+      <div class="step-head"><span class="step-num">2</span><h3>Group</h3><span class="spacer"></span>
+        <div class="seg sm" id="dw-groupmode"><button data-v="new" class="active">Create a new group</button><button data-v="existing">Use an existing group</button></div></div>
+      <div id="dw-group-new"><input type="text" id="dw-gname" placeholder="Group name" /></div>
+      <div id="dw-group-existing" class="hidden"><div id="dw-group"></div></div>
+      <div class="step-head"><span class="step-num">3</span><h3>Devices</h3></div>
+      <div id="dw-dev"></div><div id="dw-devs" class="dw-devs"></div>
+      <div class="mt-row"><span class="hint">Assign as</span><div class="seg sm" id="dw-intent"><button data-v="required" class="active">Required</button><button data-v="available">Available</button></div>
+        <label class="switch" style="margin-left:12px"><input type="checkbox" id="dw-sync" checked /><span class="track"></span>Sync the devices when done</label></div>
+      <span class="hint">Required installs automatically. Available only shows the app in Company Portal and only works for groups of users, not devices.</span>
+    </div>
+    <div id="dw-run" class="hidden"><div id="dw-steps" class="dw-steps"></div><div id="dw-table" style="margin-top:12px"></div></div>`,
+    onMount: (m) => {
+      m0 = m;
+      ap = appPicker($('#dw-app', m));
+      if (preApp) ap.set(preApp);
+      gp = groupPicker($('#dw-group', m));
+      dp = devicePicker($('#dw-dev', m), { onChange: (d) => { if (!d) return; if (!devices.some((x) => x.id === d.id)) devices.push(d); drawDevices(); setTimeout(() => dp.clear(), 0); } });
+      drawDevices();
+      suggestName();
+      const seg = (id, fn) => $(id, m).addEventListener('click', (e) => { const b = e.target.closest('[data-v]'); if (!b || running) return; $$(`${id} button`, m).forEach((x) => x.classList.toggle('active', x === b)); fn(b.dataset.v); });
+      seg('#dw-appmode', (v) => { appMode = v; $('#dw-app-existing', m).classList.toggle('hidden', v !== 'existing'); $('#dw-app-play', m).classList.toggle('hidden', v !== 'play'); suggestName(); });
+      seg('#dw-groupmode', (v) => { groupMode = v; $('#dw-group-new', m).classList.toggle('hidden', v !== 'new'); $('#dw-group-existing', m).classList.toggle('hidden', v !== 'existing'); });
+      seg('#dw-intent', () => {});
+      $('#dw-play', m).addEventListener('input', suggestName);
+      $('#dw-gname', m).addEventListener('input', () => { nameTouched = true; });
+      m.addEventListener('click', (e) => {
+        const rm = e.target.closest('[data-dw-rm]');
+        if (rm && !running) { devices = devices.filter((d) => d.id !== rm.dataset.dwRm); drawDevices(); }
+        if (e.target.closest('[data-dw-check]')) { clearTimeout(m.watchTimer); m.watch?.(); }
+      });
+    },
+    actions: [{ label: 'Close', value: (m) => { clearTimeout(m.watchTimer); return null; } }, { label: 'Deploy', kind: 'primary', value: (m) => { if ($('[data-a="1"]', m).textContent === 'Done') { clearTimeout(m.watchTimer); return null; } run(); return undefined; } }],
+  });
+  if (iapps.loaded && $('#dev-intuneapps') && !$('#dev-intuneapps').classList.contains('hidden')) loadIntuneApps();
+}
+
+/** Group membership view: open any group, or make a new security group. */
+async function openGroupModal() {
+  let gp;
+  const g = await openModal({
+    title: 'Open a group',
+    body: '<div class="stack"><div id="og-pick"></div><span class="hint">See and change a group\'s members and owners.</span></div>',
+    onMount: (m) => { gp = groupPicker($('#og-pick', m), { onChange: (x) => { if (x) { $('[data-a="0"]', m).click(); groupModal(x.id); } } }); },
+    actions: [{ label: 'Close', value: null }],
+  });
+  return g;
+}
+
+function initIntuneApps() {
+  $('#ia2-filter').addEventListener('input', drawIntuneApps);
+  $('#ia2-assigned').addEventListener('change', (e) => { iapps.assigned = e.target.checked; drawIntuneApps(); });
+  $('#ia2-plat').addEventListener('click', (e) => { const b = e.target.closest('[data-p]'); if (!b) return; $$('#ia2-plat button').forEach((x) => x.classList.toggle('active', x === b)); iapps.plat = b.dataset.p; drawIntuneApps(); });
+  $('#ia2-refresh').addEventListener('click', loadIntuneApps);
+  $('#ia2-deploy').addEventListener('click', () => deployAppWizard());
+  $('#ia2-play').addEventListener('click', playAddModal);
+  $('#ia2-group').addEventListener('click', async () => { const g = await newGroupModal(''); if (g) groupModal(g.id); });
+  $('#ia2-table').addEventListener('click', (e) => { const tr = e.target.closest('tr[data-iapp]'); const a = tr && iapps.rows.find((x) => x.id === tr.dataset.iapp); if (a) appDetailModal(a); });
+  $('#grp-open').addEventListener('click', openGroupModal);
+  $('#grp-new').addEventListener('click', async () => { const g = await newGroupModal(''); if (g) groupModal(g.id); });
 }
 
 function initIntune() {
@@ -3823,6 +4216,8 @@ const PERMISSION_WHY = {
   'Policy.Read.All': 'read security defaults and Conditional Access policies',
   'Directory.AccessAsUser.All': 'disable and delete Entra device records as you (your admin role still decides what you can change)',
   'Reports.Read.All': 'read Microsoft 365 usage reports (mailbox and OneDrive sizes)',
+  'DeviceManagementApps.ReadWrite.All': 'assign Intune apps to groups (your Intune role still decides what you can change)',
+  'DeviceManagementConfiguration.ReadWrite.All': 'approve apps in Managed Google Play for your organisation',
 };
 /** Asks for an extra Graph permission once, through a browser sign-in. True when approved. */
 async function approvePermission(permission) {
@@ -7213,6 +7608,7 @@ async function init() {
   initDls();
   initQuarantine();
   initIntune();
+  initIntuneApps();
   initEntraAudit();
   initUpdates();
 

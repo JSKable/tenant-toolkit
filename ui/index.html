@@ -135,7 +135,7 @@
     <section class="view" id="view-devices">
       <header class="view-head stacked">
         <div><h1>Devices</h1><p>Find an Intune device by name, serial number or user, then see why it's non-compliant, get its recovery keys, or act on it.</p></div>
-        <div class="seg tabs" id="dev-tabs"><button class="active" data-t="managed"><svg class="i sm" data-icon="laptop"></svg>Devices</button><button data-t="compliance"><svg class="i sm" data-icon="activity"></svg>Compliance</button><button data-t="bulk"><svg class="i sm" data-icon="list"></svg>Bulk actions</button><button data-t="policies"><svg class="i sm" data-icon="shield"></svg>Policies</button><button data-t="scripts"><svg class="i sm" data-icon="file"></svg>Scripts</button><button data-t="autopilot"><svg class="i sm" data-icon="zap"></svg>Autopilot</button><button data-t="entra"><svg class="i sm" data-icon="trash"></svg>Entra cleanup</button></div>
+        <div class="seg tabs" id="dev-tabs"><button class="active" data-t="managed"><svg class="i sm" data-icon="laptop"></svg>Devices</button><button data-t="intuneapps"><svg class="i sm" data-icon="sparkle"></svg>Apps</button><button data-t="compliance"><svg class="i sm" data-icon="activity"></svg>Compliance</button><button data-t="bulk"><svg class="i sm" data-icon="list"></svg>Bulk actions</button><button data-t="policies"><svg class="i sm" data-icon="shield"></svg>Policies</button><button data-t="scripts"><svg class="i sm" data-icon="file"></svg>Scripts</button><button data-t="autopilot"><svg class="i sm" data-icon="zap"></svg>Autopilot</button><button data-t="entra"><svg class="i sm" data-icon="trash"></svg>Entra cleanup</button></div>
       </header>
       <div id="dev-compliance" class="hidden">
         <div class="mt-row" style="margin-bottom:14px">
@@ -172,6 +172,23 @@
         </div>
         <div id="db-progress"></div>
         <div id="db-results"></div>
+      </div>
+      <div id="dev-intuneapps" class="hidden">
+        <div class="mt-row" style="margin-bottom:12px">
+          <button class="btn primary" id="ia2-deploy"><svg class="i sm" data-icon="download"></svg>Deploy an app to devices</button>
+          <button class="btn" id="ia2-play"><svg class="i sm" data-icon="plus"></svg>Add an Android app</button>
+          <button class="btn" id="ia2-group"><svg class="i sm" data-icon="users"></svg>New security group</button>
+          <span class="spacer"></span><span class="hint">Click an app to see its assignments and install status.</span>
+        </div>
+        <div class="search-bar" style="height:44px">
+          <svg class="i" data-icon="search"></svg>
+          <input id="ia2-filter" type="text" placeholder="Filter by app, publisher, package or assigned group…" spellcheck="false" />
+          <div class="seg sm" id="ia2-plat"><button data-p="" class="active">All</button><button data-p="android">Android</button><button data-p="ios">iOS</button><button data-p="windows">Windows</button><button data-p="macos">macOS</button></div>
+          <label class="switch" style="margin-left:8px"><input type="checkbox" id="ia2-assigned" /><span class="track"></span>Only assigned</label>
+          <span id="ia2-count" class="hint"></span>
+          <button class="btn sm ghost" id="ia2-refresh"><svg class="i sm" data-icon="refresh"></svg>Refresh</button>
+        </div>
+        <div class="card results" id="ia2-table"></div>
       </div>
       <div id="dev-policies" class="hidden">
         <div class="search-bar" style="height:44px">
@@ -432,6 +449,8 @@
       <header class="view-head">
         <div><h1>Group membership</h1><p>Paste or import a list of users and add them to, or remove them from, a security or Microsoft 365 group in one go.</p></div>
         <span class="spacer"></span>
+        <button class="btn sm ghost" id="grp-open"><svg class="i sm" data-icon="search"></svg>Open a group</button>
+        <button class="btn sm ghost" id="grp-new"><svg class="i sm" data-icon="plus"></svg>New security group</button>
         <div class="seg" id="group-mode"><button class="active" data-mode="add"><svg class="i sm" data-icon="userPlus"></svg>Add</button><button data-mode="remove"><svg class="i sm" data-icon="userMinus"></svg>Remove</button></div>
       </header>
       <div class="grid-2">

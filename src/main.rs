@@ -13,6 +13,7 @@ mod apps;
 mod graph;
 mod groups;
 mod insights;
+mod intune_apps;
 mod tenant;
 mod updates;
 mod exchange;
@@ -66,6 +67,15 @@ fn main() {
             insights::device_lifecycle_report,
             insights::storage_report,
             defender::defender_vulnerability_report,
+            intune_apps::all_intune_apps,
+            intune_apps::managed_play_status,
+            intune_apps::managed_play_add,
+            intune_apps::find_play_app,
+            intune_apps::app_assign,
+            intune_apps::app_unassign,
+            intune_apps::app_install_status,
+            intune_apps::create_security_group,
+            intune_apps::add_devices_to_group,
             entra_devices::stale_entra_devices,
             entra_devices::entra_device_action,
             security::security_report,
