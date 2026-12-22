@@ -4644,24 +4644,36 @@ async function runDefenderReport(m) {
     const d = (v) => reportDate(v);
     const cveRow = (c) => [c.cveId, c.severity, c.cvss || '', c.exploit, c.software, c.deviceCount, c.devices, d(c.firstSeen), c.new ? 'Yes' : 'No', c.update];
     const cveCols = ['CVE', 'Severity', 'CVSS', 'Exploit', 'Software', 'Devices affected', 'Device names', 'First seen', `New (last ${period})`, 'Fix'];
+    // What a client should take from it, ahead of the notes on how to read it.
+    const biggest = [...seriousActions].sort((a, b) => (b.critical + b.high) - (a.critical + a.high)).slice(0, 6);
+    const inBiggest = serious.filter((c) => c.software.split(', ').some((s) => biggest.some((a) => a.software === s))).length;
+    const seriousExploited = serious.filter((c) => exploited.includes(c));
+    const key = serious.length ? [
+      `Where to start: ${biggest.map((a) => a.software).join(', ')} account for ${inBiggest} of the ${serious.length} critical and high vulnerabilities (${Math.round((inBiggest / serious.length) * 100)}%). The What to fix sheet lists the action for each product.`,
+      ...(seriousExploited.length ? [`${seriousExploited.length} critical or high ${seriousExploited.length === 1 ? 'vulnerability has' : 'vulnerabilities have'} a known exploit, so fix those first.`] : []),
+      `Devices with the most critical and high findings: ${[...devSerious].sort((a, b) => (b.critical + b.high) - (a.critical + a.high)).slice(0, 4).map((x) => x.device).join(', ')}.`,
+    ] : [];
+    const unrated = cv('Not rated').length;
+    const noData = r.devices.filter((x) => x.status === 'No recent data').length;
     const saved = await saveReport({
       base: `${tenant}-defender-vulnerabilities-${stamp()}`,
-      title: 'Defender vulnerability report',
+      title: `Defender vulnerability report: last ${period}`,
       summary: [['Devices onboarded to Defender', r.devices.length], ['Devices with critical or high vulnerabilities', devSerious.length],
-        ['Critical vulnerabilities (unique CVEs)', cv('Critical').length], ['High', cv('High').length], ['Medium', cv('Medium').length], ['Low', cv('Low').length],
-        ['With a known exploit', exploited.length], [`Critical or high first seen in the last ${period}`, newSerious.length],
-        [`Critical or high open for longer than ${period}`, oldSerious.length], ['Products to update to close every critical or high vulnerability', seriousActions.length],
-        ['Fixed in the last 14 days', r.fixed.length]],
-      notes: r.notes,
+        ...(noData ? [['Devices with no recent data', noData]] : []),
+        ['Critical vulnerabilities', cv('Critical').length], ['High', cv('High').length], ['Medium', cv('Medium').length], ['Low', cv('Low').length], ...(unrated ? [['Not rated', unrated]] : []),
+        ['Critical or high with a known exploit', seriousExploited.length], [`Critical or high first seen in the last ${period}`, newSerious.length],
+        [`Critical or high open for longer than ${period}`, oldSerious.length], ['Products with critical or high vulnerabilities', seriousActions.length],
+        ['Fixes in the last 14 days (counted per device)', r.fixed.length]],
+      notes: [...key, ...r.notes],
       sheets: [
-        { name: 'What to fix', columns: ['Software', 'Fix', 'Critical', 'High', 'Medium', 'Low', 'Vulnerabilities fixed', 'With known exploit', 'Highest CVSS', 'Devices', 'Device names', 'Oldest finding'],
+        { name: 'What to fix', columns: ['Software', 'Fix', 'Critical', 'High', 'Medium', 'Low', 'Total vulnerabilities', 'With known exploit', 'Highest CVSS', 'Devices', 'Device names', 'Oldest finding'],
           rows: actions.map(actRow) },
+        { name: 'By device', columns: ['Device', 'OS', 'Status', 'Exposure level', 'Critical', 'High', 'Medium', 'Low', 'Total', `New (last ${period})`, 'With known exploit', 'Last seen'],
+          rows: r.devices.map((x) => (x.status === 'No recent data' ? [x.device, x.os, x.status, '', '', '', '', '', '', '', '', d(x.lastSeen)] : [x.device, x.os, x.status, x.exposure, x.critical, x.high, x.medium, x.low, x.total, x.new, x.exploitable, d(x.lastSeen)])), status: [2] },
         { name: 'Critical and high', columns: cveCols, rows: serious.map(cveRow), status: [1] },
         { name: 'All vulnerabilities', columns: cveCols, rows: r.cves.map(cveRow), status: [1] },
-        { name: 'By device', columns: ['Device', 'OS', 'Exposure level', 'Critical', 'High', 'Medium', 'Low', 'Total', `New (last ${period})`, 'With known exploit', 'Last seen'],
-          rows: r.devices.map((x) => [x.device, x.os, x.exposure, x.critical, x.high, x.medium, x.low, x.total, x.new, x.exploitable, d(x.lastSeen)]), status: [2] },
-        { name: 'Every finding', columns: ['Device', 'OS', 'CVE', 'Severity', 'CVSS', 'Exploit', 'Software', 'Version', 'Fix', 'First seen', 'Last seen'],
-          rows: r.findings.map((x) => [x.device, x.os, x.cveId, x.severity, x.cvss || '', x.exploit, x.software, x.version, x.update, d(x.firstSeen), d(x.lastSeen)]), status: [3] },
+        { name: 'Every finding', columns: ['Device', 'OS', 'CVE', 'Severity', 'CVSS', 'Exploit', 'Software', 'Version', 'Fix', 'First seen', 'Last seen', 'File location'],
+          rows: r.findings.map((x) => [x.device, x.os, x.cveId, x.severity, x.cvss || '', x.exploit, x.software, x.version, x.update, d(x.firstSeen), d(x.lastSeen), x.path || '']), status: [3] },
         { name: 'Fixed (last 14 days)', columns: ['Device', 'CVE', 'Severity', 'Software', 'Fixed'], rows: r.fixed.map((x) => [x.device, x.cveId, x.severity, x.software, d(x.fixed)]), status: [2] },
       ],
     });
@@ -4671,7 +4683,7 @@ async function runDefenderReport(m) {
       ${scoreRow([[r.devices.length, 'Devices onboarded'], [cv('Critical').length, 'Critical', cv('Critical').length ? 'danger' : 'success'], [cv('High').length, 'High', cv('High').length ? 'danger' : 'success'],
         [exploited.length, 'Known exploit', exploited.length ? 'warn' : ''], [newSerious.length, `New critical/high (${period})`, newSerious.length ? 'warn' : ''], [oldSerious.length, `Critical/high open > ${period}`, oldSerious.length ? 'danger' : 'success'], [r.fixed.length, 'Fixed (14 days)', r.fixed.length ? 'success' : '']])}
       ${!r.findings.length ? `<div class="alert info">${icon('check', 'sm')}<span>${r.devices.length ? `Defender has no open vulnerabilities on the ${r.devices.length} onboarded devices.` : 'No devices are onboarded to Defender, so there is nothing to report.'}</span></div>`
-        : `${topActions.length ? `<h4 class="sec-title">What to fix: updating ${seriousActions.length} product${seriousActions.length === 1 ? '' : 's'} closes all ${serious.length} critical and high vulnerabilities</h4>
+        : `${topActions.length ? `<h4 class="sec-title">What to fix: ${serious.length} critical and high vulnerabilities in ${seriousActions.length} product${seriousActions.length === 1 ? '' : 's'}</h4>
       <div class="table-wrap" style="max-height:420px"><table><thead><tr><th>Software</th><th>Fix</th><th>Critical</th><th>High</th><th>Devices</th><th>Oldest</th></tr></thead><tbody>
         ${topActions.map((a) => `<tr><td><b>${esc(a.software)}</b>${a.exploitable ? `<div><span class="chip warn">${a.exploitable} with known exploit</span></div>` : ''}</td><td>${esc(a.fix)}</td>
           <td>${a.critical ? `<b class="txt-danger">${a.critical}</b>` : 0}</td><td>${a.high ? `<b class="txt-danger">${a.high}</b>` : 0}</td>
