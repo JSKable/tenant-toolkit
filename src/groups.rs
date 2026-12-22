@@ -34,7 +34,7 @@ fn not_member(e: &str) -> bool {
 }
 
 /// Adds or removes a user or device. `add` = true to add.
-async fn change_membership(app: &AppHandle, state: &AppState, gid: &str, member_id: &str, add: bool) -> Res<String> {
+pub(crate) async fn change_membership(app: &AppHandle, state: &AppState, gid: &str, member_id: &str, add: bool) -> Res<String> {
     if !is_guid(member_id) {
         return Err("Pick a user or device from the list".into());
     }

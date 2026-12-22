@@ -141,7 +141,7 @@ pub async fn remove_app_assignment(app: AppHandle, state: State<'_, AppState>, i
 
 // ---------------------------------------------------------------- Intune apps
 
-fn app_kind(t: &str) -> &'static str {
+pub(crate) fn app_kind(t: &str) -> &'static str {
     let t = t.trim_start_matches("#microsoft.graph.");
     match t {
         "win32LobApp" | "win32CatalogApp" => "Windows app (Win32)",
@@ -164,11 +164,34 @@ fn app_kind(t: &str) -> &'static str {
 /// Intune apps that are assigned to at least one group, with the groups.
 #[tauri::command]
 pub async fn intune_apps(state: State<'_, AppState>) -> Res<Vec<Value>> {
-    let st: &AppState = &state;
-    let filtered = graph::get_all(st, "/deviceAppManagement/mobileApps?$filter=isAssigned%20eq%20true&$expand=assignments&$top=999", false, 3000).await;
-    let apps = match filtered {
-        Ok(a) => a,
-        Err(_) => graph::get_all(st, "/deviceAppManagement/mobileApps?$expand=assignments&$top=999", false, 3000).await?,
+    load_apps(&state, true).await
+}
+
+/// Which platform an Intune app type is for.
+pub(crate) fn app_platform(t: &str) -> &'static str {
+    let l = t.to_lowercase();
+    if l.contains("android") {
+        "android"
+    } else if l.contains("ios") {
+        "ios"
+    } else if l.contains("macos") {
+        "macos"
+    } else if l.contains("webapp") {
+        "web"
+    } else {
+        "windows"
+    }
+}
+
+/// Intune apps with their assignments; `assigned_only` leaves out apps assigned to nobody.
+pub(crate) async fn load_apps(st: &AppState, assigned_only: bool) -> Res<Vec<Value>> {
+    let apps = if assigned_only {
+        match graph::get_all(st, "/deviceAppManagement/mobileApps?$filter=isAssigned%20eq%20true&$expand=assignments&$top=999", false, 3000).await {
+            Ok(a) => a,
+            Err(_) => graph::get_all(st, "/deviceAppManagement/mobileApps?$expand=assignments&$top=999", false, 3000).await?,
+        }
+    } else {
+        graph::get_all(st, "/deviceAppManagement/mobileApps?$expand=assignments&$top=999", false, 5000).await?
     };
     // Resolve group names in one go.
     let mut gids: Vec<String> = apps
@@ -189,7 +212,7 @@ pub async fn intune_apps(state: State<'_, AppState>) -> Res<Vec<Value>> {
     }
     let mut out: Vec<Value> = apps
         .iter()
-        .filter(|a| a["assignments"].as_array().map(|x| !x.is_empty()).unwrap_or(false))
+        .filter(|a| !assigned_only || a["assignments"].as_array().map(|x| !x.is_empty()).unwrap_or(false))
         .map(|a| {
             let targets: Vec<Value> = a["assignments"]
                 .as_array()
@@ -206,7 +229,7 @@ pub async fn intune_apps(state: State<'_, AppState>) -> Res<Vec<Value>> {
                         "exclusionGroupAssignmentTarget" => ("exclude", names.get(&gid).cloned().unwrap_or(gid.clone())),
                         _ => ("group", names.get(&gid).cloned().unwrap_or(gid.clone())),
                     };
-                    json!({ "intent": s(x, "intent"), "kind": kind, "groupId": gid, "name": name })
+                    json!({ "id": s(x, "id"), "intent": s(x, "intent"), "kind": kind, "groupId": gid, "name": name })
                 })
                 .collect();
             json!({
@@ -214,6 +237,9 @@ pub async fn intune_apps(state: State<'_, AppState>) -> Res<Vec<Value>> {
                 "name": s(a, "displayName"),
                 "publisher": s(a, "publisher"),
                 "kind": app_kind(a["@odata.type"].as_str().unwrap_or("")),
+                "platform": app_platform(a["@odata.type"].as_str().unwrap_or("")),
+                "packageId": s(a, "packageId"),
+                "created": s(a, "createdDateTime"),
                 "targets": targets,
             })
         })
@@ -223,7 +249,7 @@ pub async fn intune_apps(state: State<'_, AppState>) -> Res<Vec<Value>> {
 }
 
 /// Turns an Intune report ({Schema:[{Column}], Values:[[..]]}) into objects.
-fn report_rows(v: &Value) -> Vec<HashMap<String, Value>> {
+pub(crate) fn report_rows(v: &Value) -> Vec<HashMap<String, Value>> {
     let cols: Vec<String> = v["Schema"].as_array().map(|a| a.iter().map(|c| s(c, "Column")).collect()).unwrap_or_default();
     v["Values"]
         .as_array()
@@ -235,7 +261,7 @@ fn report_rows(v: &Value) -> Vec<HashMap<String, Value>> {
         .unwrap_or_default()
 }
 
-fn pick(row: &HashMap<String, Value>, keys: &[&str]) -> String {
+pub(crate) fn pick(row: &HashMap<String, Value>, keys: &[&str]) -> String {
     for k in keys {
         if let Some(v) = row.get(*k) {
             let t = match v {

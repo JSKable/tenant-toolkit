@@ -881,3 +881,21 @@ body.compact .check-row { padding-top: 6px; padding-bottom: 6px; }
 .mini-bar.bad i { background: var(--danger); }
 a.link { color: var(--accent); font-weight: 600; text-decoration: none; }
 a.link:hover { text-decoration: underline; }
+
+/* Intune apps: deploy wizard and app detail */
+.ad-add { display: flex; gap: 8px; align-items: flex-start; flex-wrap: wrap; margin-top: 10px; }
+.ad-add select { height: 38px; width: auto; }
+.dw-devs { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.chip.lg { height: 30px; padding: 0 6px 0 10px; font-size: 12.5px; gap: 7px; }
+.chip .x { background: none; border: 0; color: inherit; cursor: pointer; display: inline-flex; padding: 2px; border-radius: 6px; opacity: .7; }
+.chip .x:hover { opacity: 1; background: var(--surface-2); }
+#dw-form.locked { opacity: .55; pointer-events: none; }
+.dw-steps { display: grid; gap: 8px; margin-top: 14px; }
+.dw-step { display: flex; gap: 10px; align-items: flex-start; padding: 9px 12px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--border); }
+.dw-step .st { width: 20px; display: inline-flex; justify-content: center; padding-top: 2px; color: var(--muted); }
+.dw-step.ok .st { color: var(--success); }
+.dw-step.err { border-color: var(--danger); }
+.dw-step.err .st { color: var(--danger); }
+.dw-step.warn .st { color: var(--warn); }
+.dw-step.run .st { color: var(--accent); }
+.dw-step .tx .btn { margin-left: 6px; }
