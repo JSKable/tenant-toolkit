@@ -1,0 +1,383 @@
+//! Vulnerability report from Microsoft Defender for Endpoint / Defender for Business
+//! (Defender Vulnerability Management core). Graph has no vulnerability data and
+//! advanced hunting isn't part of Defender for Business, so this uses the Defender
+//! for Endpoint API (`api.security.microsoft.com`) with a delegated token:
+//! - the software vulnerabilities export: every open vulnerability on every onboarded
+//!   device, with severity, CVSS, exploitability, first and last seen;
+//! - the delta export: what was fixed or newly found (the API keeps 14 days of changes);
+//! - the device list: onboarded devices and their exposure level.
+//!
+//! The signed-in admin needs a role that can see vulnerability data in the Defender
+//! portal, such as Security Reader, Security Administrator or Global Reader.
+
+use crate::auth::{self, AuthConfig, Tokens};
+use crate::commands::Res;
+use crate::state::AppState;
+use chrono::{DateTime, Duration as CDuration, Utc};
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::oneshot;
+
+const API: &str = "https://api.security.microsoft.com";
+/// The resource Defender for Endpoint tokens are issued for.
+const RESOURCE: &str = "https://api.securitycenter.microsoft.com";
+
+/// What to do when the built-in sign-in client can't get a Defender token.
+const OWN_APP_HELP: &str = "Microsoft's built-in sign-in client isn't allowed to call the Defender API in this tenant. \
+To use this report, sign in with your own app registration: in Entra ID, App registrations, New registration \
+(Accounts in any organizational directory), add the redirect URI http://localhost under Mobile and desktop applications, \
+then under API permissions add APIs my organization uses, WindowsDefenderATP, Delegated: Vulnerability.Read and Machine.Read, \
+plus Microsoft Graph's delegated permissions, and grant admin consent. Then sign in to Tenant Toolkit with that app's \
+client ID (Advanced on the sign-in screen).";
+
+/// A friendlier message for a failed Defender sign-in.
+fn sign_in_help(e: &str) -> String {
+    let l = e.to_lowercase();
+    if l.contains("aadsts500011") || l.contains("was not found in the tenant") {
+        "Microsoft Defender for Endpoint or Defender for Business doesn't seem to be set up in this tenant (its API wasn't found). \
+Check the tenant has Defender for Business and that devices have been onboarded."
+            .into()
+    } else if l.contains("aadsts65002") || l.contains("preauthoriz") || l.contains("aadsts650057") || l.contains("aadsts70011") {
+        OWN_APP_HELP.into()
+    } else if l.contains("cancelled") || l.contains("timed out") {
+        e.to_string()
+    } else {
+        format!("Signing in to the Defender API failed: {e}")
+    }
+}
+
+fn token_config(sess: &crate::state::Session) -> AuthConfig {
+    // Your own app registration: ask for exactly what's needed (dynamic consent).
+    // The built-in client: Microsoft Azure CLI, a first-party public client, with .default.
+    let own = sess.cfg.client_id != auth::DEFAULT_CLIENT_ID;
+    AuthConfig {
+        tenant: sess.cfg.tenant.clone(),
+        client_id: if own { sess.cfg.client_id.clone() } else { crate::spo::SPO_CLIENT_ID.to_string() },
+        scopes: if own {
+            format!("offline_access {RESOURCE}/Vulnerability.Read {RESOURCE}/Machine.Read")
+        } else {
+            format!("offline_access {RESOURCE}/.default")
+        },
+    }
+}
+
+/// An access token for the Defender API, signing in through the browser on first use.
+async fn token(app: &AppHandle, state: &AppState) -> Res<String> {
+    let (cfg, hint) = {
+        let mut guard = state.session.lock().await;
+        let sess = guard.as_mut().ok_or("Not signed in")?;
+        let cfg = token_config(sess);
+        if let Some(t) = &sess.mde {
+            if t.expires_at > Instant::now() + Duration::from_secs(120) {
+                return Ok(t.access_token.clone());
+            }
+            if let Some(rt) = t.refresh_token.clone() {
+                if let Ok(t) = auth::refresh(&state.http, &cfg, &rt).await {
+                    let at = t.access_token.clone();
+                    sess.mde = Some(t);
+                    return Ok(at);
+                }
+            }
+        }
+        (cfg, sess.info.user_principal_name.clone())
+    };
+    if state.quiet {
+        return Err("The Defender API needs you to sign in".into());
+    }
+    let _ = app.emit("defender-auth", json!({ "pending": true }));
+    let (tx, rx) = oneshot::channel();
+    if let Some(old) = state.cancel_login.lock().unwrap().replace(tx) {
+        let _ = old.send(());
+    }
+    let result = auth::interactive_login(&state.http, &cfg, &hint, rx).await;
+    state.cancel_login.lock().unwrap().take();
+    let _ = app.emit("defender-auth", json!({ "pending": false }));
+    let t: Tokens = result.map_err(|e| sign_in_help(&e))?;
+    let at = t.access_token.clone();
+    if let Some(sess) = state.session.lock().await.as_mut() {
+        sess.mde = Some(t);
+    }
+    Ok(at)
+}
+
+fn api_error(body: &Value, status: u16) -> String {
+    let msg = body["error"]["message"].as_str().unwrap_or("").to_string();
+    match status {
+        401 | 403 => format!(
+            "{}Your account can't read Defender vulnerability data. It needs a role such as Security Reader, Security Administrator or Global Reader.",
+            if msg.is_empty() { String::new() } else { format!("{msg}. ") }
+        ),
+        404 => "Defender vulnerability data isn't available in this tenant (Defender for Business or Defender for Endpoint with vulnerability management is needed).".into(),
+        _ if msg.is_empty() => format!("The Defender API returned HTTP {status}"),
+        _ => msg,
+    }
+}
+
+/// Every row of a paged Defender API result, following @odata.nextLink.
+async fn get_all(app: &AppHandle, state: &AppState, url: &str, max: usize) -> Res<Vec<Value>> {
+    let mut out = Vec::new();
+    let mut next = Some(url.to_string());
+    while let Some(u) = next.take() {
+        let mut attempt = 0u32;
+        let page = loop {
+            let token = token(app, state).await?;
+            let resp = state.http.get(&u).bearer_auth(token).send().await.map_err(|e| format!("Could not reach the Defender API: {e}"))?;
+            let status = resp.status().as_u16();
+            if matches!(status, 429 | 503) && attempt < 4 {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_secs(5 * 2u64.pow(attempt))).await;
+                continue;
+            }
+            let body: Value = serde_json::from_str(&resp.text().await.unwrap_or_default()).unwrap_or(Value::Null);
+            if !(200..300).contains(&status) {
+                return Err(api_error(&body, status));
+            }
+            break body;
+        };
+        out.extend(page["value"].as_array().cloned().unwrap_or_default());
+        next = page["@odata.nextLink"].as_str().filter(|_| out.len() < max).map(String::from);
+    }
+    Ok(out)
+}
+
+/// A field in either camelCase or PascalCase (the export documents PascalCase, returns camelCase).
+fn f(v: &Value, k: &str) -> String {
+    let pascal = format!("{}{}", k[..1].to_uppercase(), &k[1..]);
+    match v.get(k).or_else(|| v.get(&pascal)) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(o) => o.to_string(),
+    }
+}
+
+fn exploit_label(e: &str) -> &'static str {
+    match e {
+        "ExploitIsVerified" => "Verified exploit",
+        "ExploitIsInKit" => "Exploit kit available",
+        "ExploitIsPublic" => "Public exploit",
+        "NoExploit" | "" => "No known exploit",
+        _ => "Unknown",
+    }
+}
+
+/// "Google Chrome" from vendor "google" and name "chrome"; "Notepad++" from "notepad++" twice.
+fn software_label(vendor: &str, name: &str) -> String {
+    let (v, n) = (vendor.replace('_', " "), name.replace('_', " "));
+    let joined = if v.is_empty() || n.to_lowercase().starts_with(&v.to_lowercase()) { n } else { format!("{v} {n}") };
+    joined
+        .split_whitespace()
+        .map(|w| {
+            let mut c = w.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn severity_rank(s: &str) -> u8 {
+    match s {
+        "Critical" => 0,
+        "High" => 1,
+        "Medium" => 2,
+        "Low" => 3,
+        _ => 4,
+    }
+}
+
+fn when(s: &str) -> Option<DateTime<Utc>> {
+    s.parse::<DateTime<Utc>>().ok()
+}
+
+/// Open vulnerabilities per device and per CVE, what's new in the last `days` days,
+/// and what was fixed in the last 14 days (as far back as the API keeps changes).
+#[tauri::command]
+pub async fn defender_vulnerability_report(app: AppHandle, state: tauri::State<'_, AppState>, days: Option<i64>) -> Res<Value> {
+    let days = days.unwrap_or(90).clamp(7, 365);
+    let since = Utc::now() - CDuration::days(days);
+    let run = crate::reports::Run::new(&app, "defender");
+    run.progress("Signing in to the Defender API…");
+    token(&app, &state).await?;
+    run.progress("Reading open vulnerabilities on every onboarded device…");
+    let findings = get_all(&app, &state, &format!("{API}/api/machines/SoftwareVulnerabilitiesByMachine?pageSize=50000"), 1_000_000).await?;
+    run.check()?;
+    run.progress("Reading devices and recent changes…");
+    let delta_since = (Utc::now() - CDuration::days(14)).format("%Y-%m-%dT%H:%M:%SZ");
+    let (machines_url, changes_url) =
+        (format!("{API}/api/machines?$top=10000"), format!("{API}/api/machines/SoftwareVulnerabilityChangesByMachine?pageSize=50000&sinceTime={delta_since}"));
+    let (machines, changes) = tokio::join!(get_all(&app, &state, &machines_url, 100_000), get_all(&app, &state, &changes_url, 1_000_000));
+    let mut notes = Vec::new();
+
+    // Per device
+    struct Dev {
+        name: String,
+        os: String,
+        counts: [usize; 5],
+        new: usize,
+        exploitable: usize,
+    }
+    let mut devices: HashMap<String, Dev> = HashMap::new();
+    // Per CVE
+    struct Cve {
+        severity: String,
+        cvss: f64,
+        exploit: &'static str,
+        software: BTreeSet<String>,
+        devices: BTreeSet<String>,
+        first_seen: Option<DateTime<Utc>>,
+        update: BTreeSet<String>,
+    }
+    let mut cves: HashMap<String, Cve> = HashMap::new();
+    let mut rows = Vec::with_capacity(findings.len());
+    for v in &findings {
+        let dev_id = f(v, "deviceId");
+        let name = f(v, "deviceName");
+        let sev = f(v, "vulnerabilitySeverityLevel");
+        let cve_id = f(v, "cveId");
+        let first = when(&f(v, "firstSeenTimestamp"));
+        let is_new = first.map(|t| t >= since).unwrap_or(false);
+        let exploit = exploit_label(&f(v, "exploitabilityLevel"));
+        let software = software_label(&f(v, "softwareVendor"), &f(v, "softwareName"));
+        let version = f(v, "softwareVersion");
+        let update = f(v, "recommendedSecurityUpdate");
+        let cvss: f64 = f(v, "cvssScore").parse().unwrap_or(0.0);
+        let d = devices.entry(dev_id).or_insert_with(|| Dev { name: name.clone(), os: f(v, "osPlatform"), counts: [0; 5], new: 0, exploitable: 0 });
+        d.counts[severity_rank(&sev) as usize] += 1;
+        d.new += is_new as usize;
+        d.exploitable += (exploit != "No known exploit" && exploit != "Unknown") as usize;
+        let c = cves.entry(cve_id.clone()).or_insert_with(|| Cve {
+            severity: sev.clone(),
+            cvss,
+            exploit,
+            software: BTreeSet::new(),
+            devices: BTreeSet::new(),
+            first_seen: first,
+            update: BTreeSet::new(),
+        });
+        c.software.insert(software.clone());
+        c.devices.insert(name.clone());
+        if !update.is_empty() {
+            c.update.insert(update.clone());
+        }
+        if first.is_some() && (c.first_seen.is_none() || first < c.first_seen) {
+            c.first_seen = first;
+        }
+        rows.push(json!({
+            "device": name, "os": f(v, "osPlatform"), "cveId": cve_id, "severity": sev, "cvss": cvss, "exploit": exploit,
+            "software": software, "version": version, "update": update, "firstSeen": f(v, "firstSeenTimestamp"),
+            "lastSeen": f(v, "lastSeenTimestamp"), "new": is_new,
+        }));
+    }
+    rows.sort_by_key(|r| (severity_rank(r["severity"].as_str().unwrap_or("")), r["device"].as_str().unwrap_or("").to_lowercase()));
+
+    let mut cve_rows: Vec<Value> = cves
+        .into_iter()
+        .map(|(id, c)| {
+            json!({
+                "cveId": id, "severity": c.severity, "cvss": c.cvss, "exploit": c.exploit,
+                "software": c.software.into_iter().collect::<Vec<_>>().join(", "),
+                "deviceCount": c.devices.len(), "devices": c.devices.into_iter().collect::<Vec<_>>().join(", "),
+                "firstSeen": c.first_seen.map(|t| t.to_rfc3339()), "new": c.first_seen.map(|t| t >= since).unwrap_or(false),
+                "update": c.update.into_iter().collect::<Vec<_>>().join(", "),
+            })
+        })
+        .collect();
+    cve_rows.sort_by(|a, b| {
+        severity_rank(a["severity"].as_str().unwrap_or(""))
+            .cmp(&severity_rank(b["severity"].as_str().unwrap_or("")))
+            .then(b["cvss"].as_f64().unwrap_or(0.0).total_cmp(&a["cvss"].as_f64().unwrap_or(0.0)))
+            .then(b["deviceCount"].as_u64().cmp(&a["deviceCount"].as_u64()))
+    });
+
+    // Every onboarded device, so clean ones show too.
+    let mut device_rows: Vec<Value> = Vec::new();
+    match machines {
+        Ok(ms) => {
+            for m in &ms {
+                if f(m, "onboardingStatus") != "Onboarded" && !f(m, "onboardingStatus").is_empty() {
+                    continue;
+                }
+                let id = f(m, "id");
+                let d = devices.remove(&id);
+                let counts = d.as_ref().map(|d| d.counts).unwrap_or([0; 5]);
+                device_rows.push(json!({
+                    "device": f(m, "computerDnsName"), "os": format!("{} {}", f(m, "osPlatform"), f(m, "version")).trim().to_string(),
+                    "exposure": f(m, "exposureLevel"), "lastSeen": f(m, "lastSeen"), "health": f(m, "healthStatus"),
+                    "critical": counts[0], "high": counts[1], "medium": counts[2], "low": counts[3],
+                    "total": counts.iter().sum::<usize>(), "new": d.as_ref().map(|d| d.new).unwrap_or(0),
+                    "exploitable": d.as_ref().map(|d| d.exploitable).unwrap_or(0),
+                }));
+            }
+        }
+        Err(e) => notes.push(format!("The device list couldn't be read, so devices with no findings aren't listed: {e}")),
+    }
+    // Devices with findings that weren't in the device list.
+    for d in devices.into_values() {
+        device_rows.push(json!({
+            "device": d.name, "os": d.os, "exposure": "", "lastSeen": "", "health": "",
+            "critical": d.counts[0], "high": d.counts[1], "medium": d.counts[2], "low": d.counts[3],
+            "total": d.counts.iter().sum::<usize>(), "new": d.new, "exploitable": d.exploitable,
+        }));
+    }
+    device_rows.sort_by_key(|d| {
+        (
+            std::cmp::Reverse(d["critical"].as_u64().unwrap_or(0)),
+            std::cmp::Reverse(d["high"].as_u64().unwrap_or(0)),
+            std::cmp::Reverse(d["total"].as_u64().unwrap_or(0)),
+            d["device"].as_str().unwrap_or("").to_lowercase(),
+        )
+    });
+
+    let fixed: Vec<Value> = match changes {
+        Ok(cs) => cs
+            .iter()
+            .filter(|c| f(c, "status") == "Fixed")
+            .map(|c| {
+                json!({
+                    "device": f(c, "deviceName"), "cveId": f(c, "cveId"), "severity": f(c, "vulnerabilitySeverityLevel"),
+                    "software": software_label(&f(c, "softwareVendor"), &f(c, "softwareName")),
+                    "fixed": f(c, "eventTimestamp"),
+                })
+            })
+            .collect(),
+        Err(e) => {
+            notes.push(format!("Recent fixes couldn't be read: {e}"));
+            vec![]
+        }
+    };
+    notes.push(format!(
+        "Defender lists vulnerabilities that are open now, with when each was first seen; \"new\" means first seen in the last {days} days. \
+The API keeps only 14 days of fixes, so vulnerabilities found and fixed before then aren't listed. Data refreshes every 6 to 24 hours."
+    ));
+
+    let who = state.who().await;
+    crate::audit::record(&app, &who, "Defender vulnerability report", &who.tenant_name, true, &format!("{} findings, {} CVEs", rows.len(), cve_rows.len()));
+    Ok(json!({ "days": days, "findings": rows, "cves": cve_rows, "devices": device_rows, "fixed": fixed, "notes": notes }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_both_field_casings() {
+        let v = json!({ "CveId": "CVE-2025-1", "cvssScore": 9.8, "deviceName": "PC1" });
+        assert_eq!(f(&v, "cveId"), "CVE-2025-1");
+        assert_eq!(f(&v, "cvssScore"), "9.8");
+        assert_eq!(f(&v, "deviceName"), "PC1");
+        assert_eq!(f(&v, "missing"), "");
+    }
+
+    #[test]
+    fn explains_sign_in_failures() {
+        assert!(sign_in_help("AADSTS65002: Consent between first party application ... preauthorization").contains("own app registration"));
+        assert!(sign_in_help("AADSTS500011: The resource principal named https://api.securitycenter.microsoft.com was not found in the tenant").contains("doesn't seem to be set up"));
+        assert_eq!(sign_in_help("Sign-in cancelled"), "Sign-in cancelled");
+        assert_eq!(exploit_label("ExploitIsVerified"), "Verified exploit");
+        assert_eq!(software_label("google", "chrome"), "Google Chrome");
+        assert_eq!(software_label("notepad++", "notepad++"), "Notepad++");
+        assert_eq!(software_label("microsoft", "windows_11"), "Microsoft Windows 11");
+        assert!(severity_rank("Critical") < severity_rank("Low"));
+    }
+}
