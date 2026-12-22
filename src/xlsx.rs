@@ -52,10 +52,10 @@ fn tone(text: &str) -> Tone {
     if t.is_empty() {
         return Tone::Plain;
     }
-    let bad = ["critical", "not compliant", "noncompliant", "fail", "error", "not encrypted", "no ", "blocked", "missing", "at risk", "high", "not supported", "replace", "nearly full", "external"];
-    let warn = ["unknown", "not evaluated", "not checked", "not reported", "grace", "warning", "partial", "medium", "review", "couldn't", "ends soon", "update needed", "plan replacement", "filling up"];
+    let bad = ["critical", "needs action", "not compliant", "noncompliant", "fail", "error", "not encrypted", "no ", "blocked", "missing", "at risk", "high", "not supported", "replace", "nearly full", "external"];
+    let warn = ["no recent data", "out of date", "unknown", "not evaluated", "not checked", "not reported", "grace", "warning", "partial", "medium", "review", "couldn't", "ends soon", "update needed", "plan replacement", "filling up"];
     let good = ["good", "supported", "compliant", "pass", "encrypted", "yes", "ok", "on", "enabled", "registered", "low", "none"];
-    if bad.iter().any(|w| t.starts_with(w)) {
+    if bad.iter().any(|w| t.starts_with(w)) && t != "no recent data" {
         Tone::Bad
     } else if warn.iter().any(|w| t.starts_with(w)) {
         Tone::Warn
@@ -153,8 +153,10 @@ pub fn build(book: &Book, brand: &Brand) -> Result<Vec<u8>, String> {
     // Summary
     let ws = wb.add_worksheet();
     ws.set_name(sheet_name("Summary", &mut used)).map_err(e)?;
-    ws.set_column_width(0, 28).map_err(e)?;
-    ws.set_column_width(1, 62).map_err(e)?;
+    // Wide enough for the longest label (bold); the two columns keep the same total width.
+    let label_width = book.summary.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(0).clamp(26, 62) as f64 + 2.0;
+    ws.set_column_width(0, label_width).map_err(e)?;
+    ws.set_column_width(1, 90.0 - label_width).map_err(e)?;
     ws.set_print_fit_to_pages(1, 0);
     // With a logo, it sits in the top rows and the title moves below it.
     let mut r = 0u32;
@@ -277,6 +279,10 @@ mod tests {
         assert_eq!(tone("Supported"), Tone::Good);
         assert_eq!(tone("Filling up"), Tone::Warn);
         assert_eq!(tone("Critical"), Tone::Bad);
+        assert_eq!(tone("Needs action"), Tone::Bad);
+        assert_eq!(tone("No recent data"), Tone::Warn);
+        assert_eq!(tone("Out of date"), Tone::Warn);
+        assert_eq!(tone("None found"), Tone::Good);
     }
 
     #[test]
