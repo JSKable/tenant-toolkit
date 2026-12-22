@@ -3350,7 +3350,7 @@ async function remediationModal(d) {
 
 // ------------------------------------------------------------------ Intune apps (Devices > Apps)
 const iapps = { loaded: false, rows: [], plat: '', assigned: false };
-const PLATFORM_LABEL = { android: 'Android', ios: 'iOS', windows: 'Windows', macos: 'macOS', web: 'Web link' };
+const PLATFORM_LABEL = { android: 'Android', ios: 'iOS', windows: 'Windows', macos: 'macOS', web: 'Web link', other: 'Other' };
 /** Runs a command; if it needs a Graph permission the session lacks, asks for it once and retries. */
 async function invokeWithPermission(cmd, args) {
   try {

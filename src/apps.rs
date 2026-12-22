@@ -154,7 +154,7 @@ pub(crate) fn app_kind(t: &str) -> &'static str {
         "iosVppApp" | "iosStoreApp" => "iOS app",
         "iosLobApp" => "iOS line-of-business app",
         "macOSLobApp" | "macOSDmgApp" | "macOSPkgApp" | "macOsVppApp" | "macOSMicrosoftEdgeApp" | "macOSOfficeSuiteApp" => "macOS app",
-        "managedAndroidStoreApp" | "androidManagedStoreApp" | "androidStoreApp" | "androidManagedStoreWebApp" => "Android app",
+        "managedAndroidStoreApp" | "androidManagedStoreApp" | "androidForWorkApp" | "androidStoreApp" | "androidManagedStoreWebApp" => "Android app",
         "androidLobApp" | "managedAndroidLobApp" => "Android line-of-business app",
         "managedIOSStoreApp" | "managedIOSLobApp" => "iOS app (MAM)",
         _ => "App",
@@ -176,22 +176,25 @@ pub(crate) fn app_platform(t: &str) -> &'static str {
         "ios"
     } else if l.contains("macos") {
         "macos"
-    } else if l.contains("webapp") {
+    } else if l.ends_with(".webapp") {
         "web"
-    } else {
+    } else if l.contains("win") || l.contains("officesuite") || l.contains("microsoftstoreforbusiness") {
         "windows"
+    } else {
+        "other"
     }
 }
 
 /// Intune apps with their assignments; `assigned_only` leaves out apps assigned to nobody.
+/// Uses beta: v1.0 has no Managed Google Play, winget or macOS PKG app types and leaves them out.
 pub(crate) async fn load_apps(st: &AppState, assigned_only: bool) -> Res<Vec<Value>> {
     let apps = if assigned_only {
-        match graph::get_all(st, "/deviceAppManagement/mobileApps?$filter=isAssigned%20eq%20true&$expand=assignments&$top=999", false, 3000).await {
+        match graph::get_all(st, &format!("{BETA}/deviceAppManagement/mobileApps?$filter=isAssigned%20eq%20true&$expand=assignments&$top=999"), false, 3000).await {
             Ok(a) => a,
-            Err(_) => graph::get_all(st, "/deviceAppManagement/mobileApps?$expand=assignments&$top=999", false, 3000).await?,
+            Err(_) => graph::get_all(st, &format!("{BETA}/deviceAppManagement/mobileApps?$expand=assignments&$top=999"), false, 3000).await?,
         }
     } else {
-        graph::get_all(st, "/deviceAppManagement/mobileApps?$expand=assignments&$top=999", false, 5000).await?
+        graph::get_all(st, &format!("{BETA}/deviceAppManagement/mobileApps?$expand=assignments&$top=999"), false, 5000).await?
     };
     // Resolve group names in one go.
     let mut gids: Vec<String> = apps
