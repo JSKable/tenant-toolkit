@@ -28,6 +28,8 @@ pub struct Session {
     pub spo: Option<(String, Tokens)>,
     /// Defender for Endpoint API token, acquired on first use and kept for this run only.
     pub mde: Option<Tokens>,
+    /// Azure Resource Manager token, acquired on first use and kept for this run only.
+    pub arm: Option<Tokens>,
 }
 
 #[derive(Default)]

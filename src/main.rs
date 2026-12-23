@@ -4,6 +4,7 @@
 mod audit;
 mod auth;
 mod commands;
+mod billing;
 mod defender;
 mod devices;
 mod distlists;
@@ -67,6 +68,7 @@ fn main() {
             insights::device_lifecycle_report,
             insights::storage_report,
             defender::defender_vulnerability_report,
+            billing::billing_snapshot,
             intune_apps::all_intune_apps,
             intune_apps::managed_play_status,
             intune_apps::managed_play_add,

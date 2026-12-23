@@ -4781,6 +4781,118 @@ async function runDefenderReport(m) {
   }
 }
 
+// ------------------------------------------------------------------ Billing snapshot
+const money = (cur, v) => (typeof v === 'number' ? `${cur ? cur + ' ' : ''}${v.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}` : '');
+async function billingReportModal() {
+  await openModal({
+    page: 'billing',
+    title: 'Billing snapshot',
+    body: `<div class="stack">
+      <span class="hint">What <b>${esc(app.session?.tenantName || 'this tenant')}</b> buys from Microsoft and how it's paid for: Microsoft 365 and Azure subscriptions, ones with nothing assigned or nothing in them, renewal dates, billing accounts, payment methods, Azure credits and the last 12 months of invoices. It only reads, and never changes anything.</span>
+      <span class="hint">The first run opens a separate browser sign-in for Azure. Payment methods and credits are only available for clients on a Microsoft Customer Agreement, and clients who buy through a partner have no Microsoft invoices of their own. Anything that can't be read is listed with the reason.</span>
+      ${formatChooser()}
+      <div id="bl-status"></div>
+    </div>`,
+    onMount: (m) => wireFormatChooser(m),
+    actions: [{ label: 'Create report', kind: 'primary', value: (m) => { runBillingReport(m); return undefined; } }],
+  });
+}
+async function runBillingReport(m) {
+  const status = $('#bl-status', m);
+  const btn = $('.btn.primary', m);
+  btn.disabled = true;
+  m.dataset.running = '1';
+  const stop = await trackReport('billing', status, 'Reading Microsoft 365 subscriptions…');
+  try {
+    const r = await invoke('billing_snapshot');
+    stop();
+    const day = (v) => reportDate(v).slice(0, 10);
+    const active = r.m365.filter((x) => x.active);
+    const azActive = r.azure.filter((x) => x.active);
+    // Licences are pooled by product, so count products rather than subscriptions.
+    const unused = active.filter((x) => x.usage === 'Nothing assigned');
+    const empty = azActive.filter((x) => x.contents === 'Nothing in it');
+    const unchecked = azActive.filter((x) => x.contents.startsWith("Couldn't check"));
+    const spare = active.filter((x) => x.usage.endsWith(' spare'));
+    const spareProducts = new Set(spare.map((x) => x.sku)).size;
+    const soon = active.filter((x) => x.soon);
+    const overdue = r.invoices.filter((x) => x.status === 'Overdue');
+    // A zero must mean none, so anything that couldn't be read says so instead.
+    const unread = (re) => r.gaps.some((g) => re.test(g.area));
+    const noM365 = unread(/^Microsoft 365/);
+    const noUse = noM365 || unread(/^Licence use/);
+    const noAzure = unread(/^Azure (and|subscriptions)/) && !r.azure.length;
+    const noInvoices = unread(/invoices|Azure and billing/i) && !r.invoices.length;
+    const noCredits = unread(/credits|Azure and billing/i) && !r.credits.length;
+    const na = (missing, v) => (missing ? 'Not available' : v);
+    const badCards = r.payments.filter((x) => x.expired);
+    const credit = r.creditTotals.map((c) => money(c.currency, c.left)).join(', ');
+    const payText = (p) => `${p.method}${p.lastFour ? ` ending ${p.lastFour}` : ''}`;
+    const uniq = (a) => [...new Set(a.filter(Boolean))];
+    const list = (a, none) => uniq(a).join('; ') || none;
+    const notes = [
+      ...(unused.length ? [`No licences are assigned for: ${list(unused.map((x) => skuName(x.sku)))}.`] : []),
+      ...(empty.length ? [`Azure subscriptions with nothing in them: ${list(empty.map((x) => x.name))}.`] : []),
+      ...(unchecked.length ? [`Couldn't check what's in ${unchecked.length} Azure subscription${unchecked.length === 1 ? '' : 's'}, so ${unchecked.length === 1 ? "it isn't" : "they aren't"} counted as empty.`] : []),
+      ...(badCards.length ? [`Expired payment method: ${list(badCards.map(payText))}.`] : []),
+      ...r.notes,
+      ...(r.gaps.length ? ['Some billing details could not be read. The Not available sheet says what and why.'] : []),
+    ];
+    const sheets = [
+      { name: 'Microsoft 365', columns: ['Product', 'Status', 'Licence use', 'Licences in this subscription', 'Assigned (all of this product)', 'Owned (all of this product)', 'Trial', 'Renews or ends', 'Auto-renew', 'Term', 'Billed by', 'Billing profile', 'Started', 'Product code', 'Subscription ID'],
+        rows: r.m365.map((x) => [skuName(x.sku), x.status, x.usage, x.quantity, x.assigned, x.owned, x.trial ? 'Yes' : 'No', day(x.next), x.autoRenew, x.term, x.billedBy, x.profile, day(x.created), x.sku, x.id]), status: [1, 2] },
+      { name: 'Azure', columns: ['Subscription', 'Status', 'What\'s in it', 'Offer', 'Billing account', 'Billing profile', 'Agreement', 'Currency', 'Last month', 'This month so far', 'Spending limit', 'Subscription ID'],
+        rows: r.azure.map((x) => [x.name, x.status, x.contents, x.offer, x.account || (x.partner ? 'Partner' : ''), x.profile, x.agreement, x.currency, x.lastMonth, x.monthToDate, x.spendingLimit, x.id]), status: [1, 2] },
+      { name: 'Billing accounts', columns: ['Billing account', 'Agreement', 'Status', 'Type', 'Sold to', 'Address', 'Email', 'Set up in another tenant', 'Account ID'],
+        rows: r.accounts.map((x) => [x.name, x.agreement, x.status, x.type, x.soldTo, x.address, x.email, x.elsewhere ? `Yes: ${x.billingTenant}` : 'No', x.id]) },
+      { name: 'Billing profiles', columns: ['Billing account', 'Billing profile', 'Status', 'Bill to', 'Address', 'Email', 'Invoices sent to', 'Currency', 'Invoice day', 'PO number'],
+        rows: r.profiles.map((x) => [x.account, x.name, x.status, x.billTo, x.address, x.email, x.recipients, x.currency, x.invoiceDay, x.poNumber]), status: [2] },
+      { name: 'Payment methods', columns: ['Billing account', 'Billing profile', 'Method', 'Last four digits', 'Expires', 'Name on card', 'Status'],
+        rows: r.payments.map((x) => [x.account, x.profile, x.method, x.lastFour, x.expiration, x.holder, x.status]), status: [6] },
+      { name: 'Azure credits', columns: ['Billing account', 'Billing profile', 'Type', 'Status', 'Currency', 'Original amount', 'Left at last invoice', 'Starts', 'Expires'],
+        rows: r.credits.map((x) => [x.account, x.profile, x.source, x.status, x.currency, x.original, x.left, day(x.starts), day(x.expires)]), status: [3] },
+      { name: 'Invoices', columns: ['Billing account', 'Billing profile', 'Invoice', 'Type', 'Date', 'Period from', 'Period to', 'Due', 'Currency', 'Amount', 'Still owing', 'Credit used', 'Status', 'Paid by'],
+        rows: r.invoices.map((x) => [x.account, x.profile, x.number, x.type, day(x.date), day(x.from), day(x.to), day(x.due), x.currency, x.amount, x.owing, x.credit, x.status, x.paidBy]), status: [12] },
+      { name: 'On the billing account', columns: ['Billing account', 'Billing profile', 'Customer', 'Subscription', 'Product', 'Category', 'Status', 'Quantity', 'Term', 'Billed', 'Auto-renew', 'Purchased', 'Term starts', 'Term ends', 'Subscription ID'],
+        rows: r.billed.map((x) => [x.account, x.profile, x.customer, x.name, x.product, x.category, x.status, x.quantity, x.term, x.frequency, x.autoRenew, day(x.purchased), day(x.starts), day(x.ends), x.id]), status: [6] },
+      { name: 'Not available', columns: ['Area', 'For', 'Why'], rows: r.gaps.map((x) => [x.area, x.what, x.reason]) },
+    ].filter((x) => x.rows.length);
+    const saved = await saveReport({
+      base: `${slug(app.session?.tenantName || 'tenant')}-billing-${stamp()}`,
+      title: 'Billing snapshot',
+      summary: [['Active Microsoft 365 subscriptions', na(noM365, active.length)], ['Microsoft 365 subscriptions with nothing assigned', na(noUse, unused.length)], ['Microsoft 365 products with spare licences', na(noUse, spareProducts)],
+        [`Microsoft 365 renewing or ending in ${r.soonDays} days`, na(noM365, soon.length)],
+        ['Active Azure subscriptions', na(noAzure, azActive.length)], ['Azure subscriptions with nothing in them', na(noAzure, empty.length)],
+        ['Billing accounts', list(r.accounts.map((x) => x.name), 'None visible')], ['Agreement', list(r.accounts.map((x) => x.agreement), 'Not available')],
+        ['Billed to', list(r.profiles.map((x) => x.billTo), 'Not available')], ['Payment method', list(r.payments.map(payText), 'Not available')],
+        ['Azure credit left', na(noCredits, credit || 'None')], ['Invoices in the last 12 months', na(noInvoices, r.invoices.length)], ['Overdue invoices', na(noInvoices, overdue.length)]],
+      notes,
+      sheets,
+    });
+    const chip = (t, tone) => `<span class="chip ${tone}">${esc(t)}</span>`;
+    const useTone = (u) => (u === 'Nothing assigned' || u === 'Nothing in it' || u.startsWith("Couldn't") || u.startsWith('Over by') ? 'warn' : '');
+    const table = (title, heads, rows, h = 360) => (rows.length ? `<h4 class="sec-title">${esc(title)}</h4><div class="table-wrap" style="max-height:${h}px"><table><thead><tr>${heads.map((x) => `<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${rows.map((c) => `<tr>${c.map((x) => `<td>${x}</td>`).join('')}</tr>`).join('')}</tbody></table></div>` : '');
+    const sub = (t) => (t ? `<div class="sub">${esc(t)}</div>` : '');
+    status.innerHTML = `${notes.map((n) => `<div class="alert info" style="margin:0 0 8px">${icon('info', 'sm')}<span>${esc(n)}</span></div>`).join('')}
+      ${scoreRow([!noM365 && [active.length, 'Microsoft 365 active'], !noUse && [unused.length, 'Nothing assigned', unused.length ? 'warn' : 'success'], !noAzure && [azActive.length, 'Azure active'], !noAzure && [empty.length, 'Azure with nothing in it', empty.length ? 'warn' : ''],
+        !noM365 && [soon.length, `Renewing or ending in ${r.soonDays} days`, soon.length ? 'warn' : ''], !noInvoices && [overdue.length, 'Overdue invoices', overdue.length ? 'danger' : ''], !noCredits && [credit || '0', 'Azure credit left']])}
+      ${table('Microsoft 365 subscriptions', ['Product', 'Status', 'Licence use', 'Licences', 'Renews or ends', 'Billed by'], r.m365.map((x) => [`<b>${esc(skuName(x.sku))}</b>${x.trial ? ` ${chip('Trial', '')}` : ''}`, esc(x.status), chip(x.usage, useTone(x.usage)), esc(x.quantity ?? ''), `${esc(fmtDay(x.next))}${x.soon ? ` ${chip('Soon', 'warn')}` : ''}${sub(x.autoRenew ? `Auto-renew ${x.autoRenew.toLowerCase()}` : '')}`, esc(x.billedBy)]), 420)}
+      ${table('Azure subscriptions', ['Subscription', 'Status', "What's in it", 'Billed to', 'Last month'], r.azure.map((x) => [`<b>${esc(x.name)}</b>${sub(x.offer)}`, esc(x.status), chip(x.contents, useTone(x.contents)), `${esc(x.account || (x.partner ? 'Partner' : 'Unknown'))}${sub(x.profile)}`, esc(money(x.currency, x.lastMonth))]))}
+      ${table('Who is billed', ['Billing account', 'Billing profile', 'Bill to', 'Invoices sent to'], r.profiles.length ? r.profiles.map((x) => [`<b>${esc(x.account)}</b>`, esc(x.name), `${esc(x.billTo)}${sub(x.address)}`, esc(x.recipients || x.email)]) : r.accounts.map((x) => [`<b>${esc(x.name)}</b>${sub(x.agreement)}`, '', `${esc(x.soldTo)}${sub(x.address)}`, esc(x.email)]))}
+      ${table('Payment methods', ['Billing profile', 'Method', 'Expires', 'Name on card', 'Status'], r.payments.map((x) => [esc(x.profile), `<b>${esc(payText(x))}</b>`, esc(x.expiration), esc(x.holder), chip(x.status, x.expired ? 'danger' : '')]))}
+      ${table('Azure credits', ['Type', 'Status', 'Left at last invoice', 'Original', 'Expires'], r.credits.map((x) => [esc(x.source), chip(x.status, x.status === 'Expired' ? 'danger' : ''), `<b>${esc(money(x.currency, x.left))}</b>`, esc(money(x.currency, x.original)), `${esc(fmtDay(x.expires))}${x.soon ? ` ${chip('Soon', 'warn')}` : ''}`]))}
+      ${table(`Invoices${r.invoices.length > 50 ? ` (latest 50 of ${r.invoices.length})` : ''}`, ['Invoice', 'Date', 'Amount', 'Due', 'Status', 'Paid by'], r.invoices.slice(0, 50).map((x) => [`<b>${esc(x.number)}</b>${sub(x.account)}`, esc(fmtDay(x.date)), esc(money(x.currency, x.amount)), esc(fmtDay(x.due)), chip(x.status, x.status === 'Overdue' ? 'danger' : ''), esc(x.paidBy)]))}
+      ${table('Not available', ['Area', 'For', 'Why'], r.gaps.map((x) => [`<b>${esc(x.area)}</b>`, esc(x.what), esc(x.reason)]))}
+      <div class="alert info" style="margin-top:12px">${icon(saved ? 'check' : 'info', 'sm')}<span>${saved ? savedLinks(saved) : 'Not saved; click Create report to try again.'}</span></div>`;
+  } catch (e) {
+    stop();
+    status.innerHTML = String(e) === 'Cancelled' ? `<div class="alert info">${icon('info', 'sm')}<span>Stopped.</span></div>` : `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`;
+  } finally {
+    btn.disabled = false;
+    delete m.dataset.running;
+  }
+}
+
 // ------------------------------------------------------------------ Reports view
 const REPORTS = [
   { group: 'People and access' },
@@ -4790,6 +4902,8 @@ const REPORTS = [
   { id: 'security', icon: 'shield', title: 'Security posture', text: 'MFA registration, admins without MFA, how MFA is enforced, legacy authentication, global admins, inactive guests and Secure Score, each marked Good, Review or At risk.', run: () => securityReportModal() },
   { id: 'defender', icon: 'alert', title: 'Defender vulnerabilities', text: 'Vulnerabilities Microsoft Defender for Business has found on devices: critical and high first, known exploits, new in the last 3 months, the fix for each, and recent fixes.', run: () => defenderReportModal() },
   { id: 'forwarding', icon: 'mail', title: 'External forwarding', text: 'Mailboxes and inbox rules that send email outside the organisation, rules that hide or delete mail, and whether the outbound policy blocks it. Turn them off from the report.', run: () => forwardingReportModal() },
+  { group: 'Billing' },
+  { id: 'billing', icon: 'list', title: 'Billing snapshot', text: 'Active Microsoft 365 and Azure subscriptions, ones with nothing assigned or nothing in them, renewals, who is billed, payment methods, Azure credits and the last 12 months of invoices.', run: () => billingReportModal() },
   { group: 'Mail and storage' },
   { id: 'storage', icon: 'inbox', title: 'Mailbox and OneDrive storage', text: 'Mailboxes and OneDrives that are nearly full or filling up, and big mailboxes without an online archive, which you can turn on from the report.', run: () => storageReportModal() },
   { group: 'Devices' },
@@ -7528,6 +7642,7 @@ async function init() {
   listen('progress', (e) => onProgress(e.payload));
   listen('exchange-auth', (e) => { if (e.payload?.pending) toast('Approve the Exchange Online sign-in in your browser', 'info'); });
   listen('sharepoint-auth', (e) => { if (e.payload?.pending) toast('Approve the SharePoint Online sign-in in your browser', 'info'); });
+  listen('azure-auth', (e) => { if (e.payload?.pending) toast('Approve the Azure sign-in in your browser', 'info'); });
   listen('exchange-queue', () => loadExchangeQueue());
   listen('exchange-followup', (e) => {
     const p = e.payload || {};
