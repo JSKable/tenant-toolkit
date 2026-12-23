@@ -4224,6 +4224,9 @@ async function runChecksReport(m) {
     const unchecked = r.rows.filter((d) => d.compliance === 'Compliant' && d.noPolicy);
     const names = r.rows.map((d) => d.deviceName);
     const label = (d) => (d.serialNumber && names.filter((n) => n === d.deviceName).length > 1 ? `${d.deviceName} (${d.serialNumber})` : d.deviceName);
+    const oldRecords = { name: 'Old records to clean up',
+      columns: ['Device', 'Serial number', 'User', 'Old record enrolled', 'Old record last check-in', 'Old record device ID', 'Current record', 'Current user', 'Current record enrolled', 'Current record last check-in', 'Current device ID (keep)'],
+      rows: (r.duplicates || []).map((d) => [d.deviceName, d.serialNumber, d.primaryUser || d.primaryUserUpn, reportDate(d.enrolled), reportDate(d.lastCheckIn), d.id, d.currentName, d.currentUser, reportDate(d.currentEnrolled), reportDate(d.currentLastCheckIn), d.currentId]) };
     const saved = await saveReport(simple ? {
       base: `${tenant}-${scopeFile}-not-compliant-${stamp()}`,
       title: `${scopePlural} that aren't compliant`,
@@ -4231,7 +4234,7 @@ async function runChecksReport(m) {
         ...(unchecked.length ? [['Compliant, but with no policy checking them', unchecked.length]] : []), ['Not compliant', failing.length]],
       notes,
       sheets: [{ name: 'Not compliant', columns: ['Device', 'User', "Why it isn't compliant"], rows: failing.map((d) => [label(d), d.primaryUser || d.primaryUserUpn, simpleReason(d)]) },
-        { name: 'No policy checking them', columns: ['Device', 'User', 'OS', 'Last check-in'], rows: unchecked.map((d) => [label(d), d.primaryUser || d.primaryUserUpn, d.os, reportDate(d.lastCheckIn)]) }],
+        { name: 'No policy checking them', columns: ['Device', 'User', 'OS', 'Last check-in'], rows: unchecked.map((d) => [label(d), d.primaryUser || d.primaryUserUpn, d.os, reportDate(d.lastCheckIn)]) }, oldRecords],
     } : {
       base: `${tenant}-${scopeFile}-compliance-checks-${stamp()}`,
       title: scopeTitle,
@@ -4241,6 +4244,7 @@ async function runChecksReport(m) {
       sheets: [
         { name: 'Devices', columns, rows: r.rows.map(asRow), status: toneCols },
         { name: 'Needs attention', columns, rows: failing.map(asRow), status: toneCols },
+        oldRecords,
       ],
     });
     const summary = checkNames.map(([k, label]) => {

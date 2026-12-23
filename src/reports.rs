@@ -1065,6 +1065,29 @@ pub(crate) async fn device_checks(st: &AppState, device: &Value, states: &[Value
     })
 }
 
+/// Old Intune records of devices that have since been enrolled again: (old index, current index).
+/// Matches on serial number and platform, and only when the old record's last check-in was before
+/// the current one was enrolled, so two records that are both in use are left alone.
+fn superseded(devices: &[Value]) -> Vec<(usize, usize)> {
+    let time = |d: &Value, k: &str| s(d, k).parse::<chrono::DateTime<Utc>>().ok();
+    let mut by_serial: HashMap<(String, &str), Vec<usize>> = HashMap::new();
+    for (i, d) in devices.iter().enumerate() {
+        let serial = s(d, "serialNumber").trim().to_uppercase();
+        let usable = serial.len() >= 5 && !serial.contains(' ') && serial.chars().any(|c| c != '0') && !matches!(serial.as_str(), "UNKNOWN" | "DEFAULTSTRING");
+        if usable {
+            by_serial.entry((serial, family(platform_of_device(d)))).or_default().push(i);
+        }
+    }
+    let mut out = Vec::new();
+    for group in by_serial.values().filter(|g| g.len() > 1) {
+        let Some(&current) = group.iter().max_by_key(|&&i| time(&devices[i], "lastSyncDateTime")) else { continue };
+        let Some(enrolled) = time(&devices[current], "enrolledDateTime") else { continue };
+        out.extend(group.iter().filter(|&&i| i != current && time(&devices[i], "lastSyncDateTime").is_some_and(|t| t < enrolled)).map(|&i| (i, current)));
+    }
+    out.sort();
+    out
+}
+
 /// Whether a phone or tablet is one the corporate scope asks for.
 fn mobile_in_scope(d: &Value, scope: &str) -> bool {
     let platform = platform_of_device(d);
@@ -1083,7 +1106,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     let st: &AppState = &state;
     let run = Run::new(&app, "checks");
     run.progress("Reading devices and compliance policies…");
-    let sel = "id,deviceName,userPrincipalName,userDisplayName,serialNumber,operatingSystem,osVersion,complianceState,isEncrypted,lastSyncDateTime,managedDeviceOwnerType,joinType,model,manufacturer,deviceEnrollmentType,jailBroken,androidSecurityPatchLevel";
+    let sel = "id,deviceName,userPrincipalName,userDisplayName,serialNumber,operatingSystem,osVersion,complianceState,isEncrypted,lastSyncDateTime,managedDeviceOwnerType,joinType,model,manufacturer,deviceEnrollmentType,jailBroken,androidSecurityPatchLevel,enrolledDateTime";
     let devices_path = format!("{BETA}{DEVICES}?$select={sel}&$top=1000");
     // Beta: v1.0 leaves out the Defender, antivirus and firewall settings of Windows policies.
     let policies_path = format!("{BETA}/deviceManagement/deviceCompliancePolicies?$top=999");
@@ -1103,19 +1126,39 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     };
     let total = devices.len();
     let personal = |d: &Value| s(d, "managedDeviceOwnerType") == "personal";
-    let mut chosen: Vec<&Value> = devices
+    let in_scope = |d: &Value| match scope.as_str() {
+        "personal" => personal(d),
+        "computers" => is_computer(d),
+        "corporate-mobile" | "corporate-android" | "corporate-ios" => s(d, "managedDeviceOwnerType") == "company" && mobile_in_scope(d, &scope),
+        _ => personal(d) && is_computer(d),
+    };
+    // Leave out old records of devices that were enrolled again: their failures aren't real.
+    let old_records = superseded(&devices);
+    let old_ids: HashSet<usize> = old_records.iter().map(|(old, _)| *old).collect();
+    let duplicates: Vec<Value> = old_records
         .iter()
-        .filter(|d| match scope.as_str() {
-            "personal" => personal(d),
-            "computers" => is_computer(d),
-            "corporate-mobile" | "corporate-android" | "corporate-ios" => s(d, "managedDeviceOwnerType") == "company" && mobile_in_scope(d, &scope),
-            _ => personal(d) && is_computer(d),
+        .filter(|(old, _)| in_scope(&devices[*old]))
+        .map(|&(old, current)| {
+            let (o, c) = (&devices[old], &devices[current]);
+            json!({
+                "deviceName": s(o, "deviceName"), "serialNumber": s(o, "serialNumber"), "primaryUser": s(o, "userDisplayName"), "primaryUserUpn": s(o, "userPrincipalName"),
+                "id": s(o, "id"), "enrolled": o["enrolledDateTime"], "lastCheckIn": o["lastSyncDateTime"],
+                "currentName": s(c, "deviceName"), "currentUser": s(c, "userDisplayName"), "currentId": s(c, "id"),
+                "currentEnrolled": c["enrolledDateTime"], "currentLastCheckIn": c["lastSyncDateTime"],
+            })
         })
         .collect();
+    if !duplicates.is_empty() {
+        notes.push(format!(
+            "{} left out: the same device (by serial number) was enrolled again later. See Old records to clean up, and check the device ID before deleting one, because the names can be identical.",
+            if duplicates.len() == 1 { "One old Intune record was".to_string() } else { format!("{} old Intune records were", duplicates.len()) }
+        ));
+    }
+    let mut chosen: Vec<&Value> = devices.iter().enumerate().filter(|(i, d)| !old_ids.contains(i) && in_scope(d)).map(|(_, d)| d).collect();
     chosen.sort_by_key(|d| s(d, "deviceName").to_lowercase());
 
     // Phones enrolled through Company Portal start out as personal, which would otherwise leave them out unnoticed.
-    let not_corporate = if scope.starts_with("corporate-") { devices.iter().filter(|d| s(d, "managedDeviceOwnerType") != "company" && mobile_in_scope(d, &scope)).count() } else { 0 };
+    let not_corporate = if scope.starts_with("corporate-") { devices.iter().enumerate().filter(|(i, d)| !old_ids.contains(i) && s(d, "managedDeviceOwnerType") != "company" && mobile_in_scope(d, &scope)).count() } else { 0 };
     if not_corporate > 0 {
         notes.push(format!(
             "{not_corporate} {} left out because Intune doesn't have {} as corporate. If {} company-owned, change the ownership in Intune (the device's Properties) and run the report again.",
@@ -1271,7 +1314,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     });
     let who = state.who().await;
     crate::audit::record(&app, &who, "Export compliance checks report", &who.tenant_name, true, &format!("{} of {total} devices ({scope})", rows.len()));
-    Ok(json!({ "rows": rows, "total": total, "notes": notes, "diagnostics": diagnostics }))
+    Ok(json!({ "rows": rows, "total": total, "notes": notes, "duplicates": duplicates, "diagnostics": diagnostics }))
 }
 
 #[cfg(test)]
@@ -1551,6 +1594,24 @@ mod tests {
         assert_eq!(evaluate(&now, &st, &pols, Some(&per)).1, ["Enrolled user no longer exists"]);
         // The Default policy isn't in the policy list, but is still asked about.
         assert_eq!(failing_policy_ids(&now, &st, &pols), ["p-def"]);
+    }
+
+    #[test]
+    fn old_records_of_reenrolled_devices() {
+        let d = |serial: &str, enrolled: &str, seen: &str| json!({ "operatingSystem": "Android", "serialNumber": serial, "enrolledDateTime": enrolled, "lastSyncDateTime": seen });
+        let list = [
+            d("RF8Y80ABCDE", "2026-10-29T23:37:17Z", "2026-10-29T23:38:02Z"),
+            d("rf8y80abcde", "2026-10-30T00:18:59Z", "2026-12-23T21:41:58Z"),
+            // Both still checking in after the second was enrolled: not a leftover.
+            d("BOTHLIVE1", "2026-01-01T00:00:00Z", "2026-12-20T00:00:00Z"),
+            d("BOTHLIVE1", "2026-06-01T00:00:00Z", "2026-12-21T00:00:00Z"),
+            // No usable serial.
+            d("", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"),
+            d("", "2026-06-01T00:00:00Z", "2026-12-21T00:00:00Z"),
+            d("000000", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"),
+            d("000000", "2026-06-01T00:00:00Z", "2026-12-21T00:00:00Z"),
+        ];
+        assert_eq!(superseded(&list), [(0, 1)]);
     }
 
     #[test]
