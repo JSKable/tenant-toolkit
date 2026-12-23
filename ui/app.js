@@ -2301,7 +2301,7 @@ function policyList(items, note, { onlyProblems = false } = {}) {
     }).join('')}</div>` : ''}
     ${onlyProblems && okCount ? `<div class="hint" style="margin-top:${shown.length ? 8 : 0}px">${okCount} ${okCount === 1 ? 'policy' : 'policies'} applied without problems.</div>` : ''}`;
 }
-/** The five checks on the device page: result chip per check, then why it isn't compliant. */
+/** The checks on the device page: result chip per check, then why it isn't compliant. */
 function deviceChecks(c) {
   if (!c) return '';
   if (c.note) return `<div class="hint" style="margin-bottom:8px">${esc(c.note)}</div>`;
@@ -4120,36 +4120,71 @@ async function trackReport(report, el, first) {
 /** Modal "Cancel" that also stops a report still running in it. */
 const cancelReport = { label: 'Cancel', value: (m) => { if (m.dataset.running) invoke('cancel_report'); return null; } };
 
-// ------------------------------------------------------------------ compliance checks (BYOD) report
+// ------------------------------------------------------------------ compliance checks report
 const CHECK_COLS = [
   ['deviceName', 'Device name'], ['primaryUser', 'Primary user'], ['primaryUserUpn', 'Primary user UPN'], ['serialNumber', 'Serial number'],
-  ['ownership', 'Ownership'], ['os', 'OS'], ['osVersion', 'OS version'], ['compliance', 'Overall compliance'],
+  ['model', 'Model'], ['ownership', 'Ownership'], ['os', 'OS'], ['osVersion', 'OS version'], ['patchLevel', 'Android security patch'], ['compliance', 'Overall compliance'],
   ['updates', 'OS updates'], ['encryption', 'Encryption (BitLocker / FileVault)'], ['protection', 'Endpoint protection'],
-  ['password', 'Password complexity'], ['screenlock', 'Screen lock after inactivity'], ['encryptedNow', 'Encrypted (reported by device)'],
+  ['password', 'Password complexity'], ['screenlock', 'Screen lock after inactivity'], ['integrity', 'Not jailbroken or rooted'],
+  ['encryptedNow', 'Encrypted (reported by device)'],
   ['issues', 'Why not compliant'], ['policies', 'Compliance policies applied (result)'], ['lastCheckIn', 'Last check-in', true],
 ];
-const CHECK_NAMES = { updates: 'OS updates', encryption: 'Encryption', protection: 'Endpoint protection', password: 'Password complexity', screenlock: 'Screen lock' };
+const CHECK_NAMES = { updates: 'OS updates', encryption: 'Encryption', protection: 'Endpoint protection', password: 'Password complexity', screenlock: 'Screen lock', integrity: 'Not jailbroken or rooted' };
+const CHECK_SCOPES = {
+  byod: ['byod', 'BYOD compliance checks', 'personal computers', 'BYOD computers'],
+  personal: ['personal', 'Personal device compliance checks', 'personal devices', 'Personal devices'],
+  computers: ['computers', 'Computer compliance checks', 'computers', 'Computers'],
+  'corporate-mobile': ['corporate-mobile', 'Corporate phone and tablet compliance checks', 'corporate phones or tablets', 'Corporate phones and tablets'],
+  'corporate-android': ['corporate-android', 'Corporate Android compliance checks', 'corporate Android devices', 'Corporate Android devices'],
+  'corporate-ios': ['corporate-ios', 'Corporate iPhone and iPad compliance checks', 'corporate iPhones or iPads', 'Corporate iPhones and iPads'],
+};
+/** The simple report's reason: why it isn't compliant, or what state it's in if Intune gave none. */
+function simpleReason(d) {
+  const why = d.issues || (d.compliance === 'Not evaluated' ? "Intune hasn't evaluated this device yet" : 'Intune gave no reason');
+  return ['Not compliant', 'Not evaluated'].includes(d.compliance) ? why : `${d.compliance}: ${why}`;
+}
 async function checksReportModal() {
   await openModal({
     page: 'checks',
     title: 'Compliance checks report',
     body: `<div class="stack">
-      <span class="hint">Which devices pass or fail each check: <b>OS updates</b>, <b>encryption</b> (BitLocker or FileVault), <b>endpoint protection</b> (Defender, antivirus, firewall), <b>password complexity</b> and <b>screen lock</b>. Results come from the settings in each device's Intune compliance policies.</span>
+      <span class="hint">Which devices pass or fail each check: <b>OS updates</b>, <b>encryption</b> (BitLocker or FileVault), <b>endpoint protection</b> (Defender, antivirus, firewall), <b>password complexity</b> and <b>screen lock</b>, plus <b>jailbroken or rooted</b> for phones and tablets. Results come from the settings in each device's Intune compliance policies.</span>
       <label class="radio-row"><input type="radio" name="crs" value="byod" checked /><div><b>BYOD computers</b><div class="hint">Personal Windows and Mac devices enrolled in Intune.</div></div></label>
       <label class="radio-row"><input type="radio" name="crs" value="personal" /><div><b>All personal devices</b><div class="hint">Including personal phones and tablets.</div></div></label>
       <label class="radio-row"><input type="radio" name="crs" value="computers" /><div><b>All computers</b><div class="hint">Corporate and personal Windows and Mac devices.</div></div></label>
-      <span class="hint">Each check reads <i>Compliant</i>, <i>Not compliant</i> with the reason, <i>Not evaluated yet</i>, or <i>Not checked by policy</i> when the compliance policy that applies to the device doesn't include that setting. OS updates are measured against the policy's minimum OS version. When Intune doesn't say which setting failed, the device's own OS version and encryption status are used, and anything still unclear reads <i>Unknown</i>.</span>
+      <label class="radio-row"><input type="radio" name="crs" value="corporate-mobile" /><div><b>Corporate phones and tablets</b><div class="hint">Company-owned Android, iPhone and iPad devices enrolled in Intune.</div>
+        <div class="seg sm" id="cr-os" style="margin-top:8px" hidden><button type="button" data-s="corporate-mobile" class="active">All</button><button type="button" data-s="corporate-android">Android</button><button type="button" data-s="corporate-ios">iPhone and iPad</button></div></div></label>
+      <span class="hint">Each check reads <i>Compliant</i>, <i>Not compliant</i> with the reason, <i>Not evaluated yet</i>, or <i>Not checked by policy</i> when the compliance policy that applies to the device doesn't include that setting. OS updates are measured against the policy's minimum OS version (and Android security patch). When Intune doesn't say which setting failed, the device's own OS version and encryption status are used, and anything still unclear reads <i>Unknown</i>.</span>
+      <div class="mt-row"><span class="hint">Report</span><div class="seg sm" id="cr-detail"><button data-v="full" class="active">Full</button><button data-v="simple">Simple</button></div>
+        <span class="hint" id="cr-detail-hint" hidden>Only the devices that aren't compliant: device, user and why.</span></div>
       ${formatChooser()}
       <div id="cr-status"></div>
     </div>`,
-    onMount: wireFormatChooser,
+    onMount: (m) => {
+      wireFormatChooser(m);
+      $('#cr-detail', m).addEventListener('click', (e) => {
+        const b = e.target.closest('[data-v]');
+        if (!b) return;
+        $$('#cr-detail button', m).forEach((x) => x.classList.toggle('active', x === b));
+        $('#cr-detail-hint', m).hidden = b.dataset.v !== 'simple';
+      });
+      const seg = $('#cr-os', m);
+      m.addEventListener('change', (e) => { if (e.target.name === 'crs') seg.hidden = e.target.value !== 'corporate-mobile'; });
+      seg.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-s]');
+        if (b) $$('button', seg).forEach((x) => x.classList.toggle('active', x === b));
+      });
+    },
     actions: [cancelReport, { label: 'Export', kind: 'primary', value: (m) => { runChecksReport(m); return undefined; } }],
   });
 }
 async function runChecksReport(m) {
   const status = $('#cr-status', m);
   const btn = $('.btn.primary', m);
-  const scope = $('input[name=crs]:checked', m)?.value || 'byod';
+  const picked = $('input[name=crs]:checked', m)?.value || 'byod';
+  const scope = picked === 'corporate-mobile' ? $('#cr-os .active', m)?.dataset.s || picked : picked;
+  const simple = $('#cr-detail .active', m)?.dataset.v === 'simple';
+  const [scopeFile, scopeTitle, scopeNoun, scopePlural] = CHECK_SCOPES[scope];
   btn.disabled = true;
   m.dataset.running = '1';
   const stop = await trackReport('checks', status, 'Reading devices…');
@@ -4157,39 +4192,62 @@ async function runChecksReport(m) {
     const r = await invoke('compliance_checks_report', { scope });
     stop();
     if (!r.rows.length) {
-      status.innerHTML = `<div class="alert warn">${icon('alert', 'sm')}<span>No ${scope === 'computers' ? 'computers' : 'personal devices'} are enrolled in Intune (${r.total} devices in total). BYOD devices that are only registered with Entra ID, without Intune enrolment, can't be reported on.</span></div>`;
+      status.innerHTML = `<div class="alert warn">${icon('alert', 'sm')}<span>No ${scopeNoun} are enrolled in Intune (${r.total} devices in total). Devices that are only registered with Entra ID, without Intune enrolment, can't be reported on.${scope.startsWith('corporate-') ? (r.notes || []).map((n) => ' ' + esc(n)).join('') : ''}</span></div>`;
       return;
     }
     const value = ([k, , date], d) => (date ? reportDate(d[k]) : d[k] ?? '');
     const tenant = slug(app.session?.tenantName || 'tenant');
-    const columns = CHECK_COLS.map((c) => c[1]);
-    const toneCols = ['compliance', 'updates', 'encryption', 'protection', 'password', 'screenlock', 'encryptedNow'].map((k) => CHECK_COLS.findIndex((c) => c[0] === k));
-    const asRow = (d) => CHECK_COLS.map((c) => value(c, d));
-    const passCount = (k) => {
-      const ok = r.rows.filter((d) => d[k] === 'Compliant').length;
-      const bad = r.rows.filter((d) => String(d[k]).startsWith('Not compliant')).length;
-      return `${ok} compliant · ${bad} not compliant · ${r.rows.length - ok - bad} other`;
+    // Phone-only columns are left out when there are no phones, and the other way round.
+    const phones = r.rows.filter((d) => d.mobile);
+    const onlyPhones = phones.length === r.rows.length;
+    const cols = CHECK_COLS.filter(([k]) => (k === 'integrity' ? phones.length : k === 'patchLevel' ? r.rows.some((d) => d.patchLevel) : true))
+      .map((c) => (c[0] === 'encryption' && onlyPhones ? ['encryption', 'Encryption'] : c));
+    const checkNames = Object.entries(CHECK_NAMES).filter(([k]) => k !== 'integrity' || phones.length);
+    const columns = cols.map((c) => c[1]);
+    const toneCols = ['compliance', 'updates', 'encryption', 'protection', 'password', 'screenlock', 'integrity', 'encryptedNow'].map((k) => cols.findIndex((c) => c[0] === k)).filter((i) => i >= 0);
+    const asRow = (d) => cols.map((c) => value(c, d));
+    const tally = (k) => {
+      const rows = k === 'integrity' ? phones : r.rows;
+      const count = (w) => rows.filter((d) => String(d[k]).startsWith(w)).length;
+      const [ok, bad, builtIn] = [count('Compliant'), count('Not compliant'), count('Built in')];
+      return { ok, bad, builtIn, other: rows.length - ok - bad - builtIn };
     };
-    const saved = await saveReport({
-      base: `${tenant}-${scope === 'byod' ? 'byod' : scope}-compliance-checks-${stamp()}`,
-      title: scope === 'byod' ? 'BYOD compliance checks' : scope === 'personal' ? 'Personal device compliance checks' : 'Computer compliance checks',
-      summary: [['Devices', r.rows.length], ['Compliant overall', `${r.rows.filter((d) => d.compliance === 'Compliant').length} of ${r.rows.length}`],
-        ...Object.entries(CHECK_NAMES).map(([k, label]) => [label, passCount(k)])],
-      notes: r.notes || [],
+    const passCount = (k) => {
+      const t = tally(k);
+      return `${t.ok} compliant · ${t.bad} not compliant${t.builtIn ? ` · ${t.builtIn} built in (iPhone and iPad)` : ''} · ${t.other} other`;
+    };
+    const failing = r.rows.filter((d) => d.compliance !== 'Compliant');
+    const compliant = r.rows.length - failing.length;
+    // Gaps in what the policies check are for the full report; the simple one is only about what failed.
+    const notes = (r.notes || []).filter((n) => !simple || !n.includes("isn't checked"));
+    const saved = await saveReport(simple ? {
+      base: `${tenant}-${scopeFile}-not-compliant-${stamp()}`,
+      title: `${scopePlural} that aren't compliant`,
+      summary: [['Devices checked', r.rows.length], ['Compliant', compliant], ['Not compliant', failing.length]],
+      notes,
+      sheets: [{ name: 'Not compliant', columns: ['Device', 'User', "Why it isn't compliant"], rows: failing.map((d) => [d.deviceName, d.primaryUser || d.primaryUserUpn, simpleReason(d)]) }],
+    } : {
+      base: `${tenant}-${scopeFile}-compliance-checks-${stamp()}`,
+      title: scopeTitle,
+      summary: [['Devices', r.rows.length], ['Compliant overall', `${compliant} of ${r.rows.length}`],
+        ...checkNames.map(([k, label]) => [label, passCount(k)])],
+      notes,
       sheets: [
         { name: 'Devices', columns, rows: r.rows.map(asRow), status: toneCols },
-        { name: 'Needs attention', columns, rows: r.rows.filter((d) => d.compliance !== 'Compliant').map(asRow), status: toneCols },
+        { name: 'Needs attention', columns, rows: failing.map(asRow), status: toneCols },
       ],
     });
-    const summary = Object.entries(CHECK_NAMES).map(([k, label]) => {
-      const ok = r.rows.filter((d) => d[k] === 'Compliant').length;
-      const bad = r.rows.filter((d) => String(d[k]).startsWith('Not compliant')).length;
-      return `<tr><td>${esc(label)}</td><td>${ok}</td><td>${bad ? `<b class="bad">${bad}</b>` : 0}</td><td>${r.rows.length - ok - bad}</td></tr>`;
+    const summary = checkNames.map(([k, label]) => {
+      const t = tally(k);
+      return `<tr><td>${esc(label)}</td><td>${t.ok}</td><td>${t.bad ? `<b class="bad">${t.bad}</b>` : 0}</td><td>${t.other + t.builtIn}${t.builtIn ? ` <span class="sub">(${t.builtIn} built in)</span>` : ''}</td></tr>`;
     }).join('');
-    status.innerHTML = `${(r.notes || []).map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
+    status.innerHTML = `${notes.map((n) => `<div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span>${esc(n)}</span></div>`).join('')}
       ${scoreRow([[r.rows.length, 'Devices'], [r.rows.filter((d) => d.compliance === 'Compliant').length, 'Compliant overall', 'success'],
         [r.rows.filter((d) => d.compliance !== 'Compliant').length, 'Need attention', r.rows.some((d) => d.compliance !== 'Compliant') ? 'danger' : '']])}
-      <table class="check-summary"><thead><tr><th>Check</th><th>Compliant</th><th>Not compliant</th><th>Other</th></tr></thead><tbody>${summary}</tbody></table>
+      ${simple ? (failing.length ? `<div class="table-wrap" style="max-height:460px;margin-bottom:12px"><table><thead><tr><th>Device</th><th>User</th><th>Why it isn't compliant</th></tr></thead><tbody>
+        ${failing.map((d) => `<tr><td><b>${esc(d.deviceName)}</b></td><td>${esc(d.primaryUser || d.primaryUserUpn)}</td><td>${esc(simpleReason(d))}</td></tr>`).join('')}</tbody></table></div>`
+        : `<div class="alert info" style="margin-bottom:12px">${icon('check', 'sm')}<span>Every device is compliant.</span></div>`)
+      : `<table class="check-summary"><thead><tr><th>Check</th><th>Compliant</th><th>Not compliant</th><th>Other</th></tr></thead><tbody>${summary}</tbody></table>`}
       <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${r.rows.filter((d) => d.compliance === 'Compliant').length} compliant overall. ${saved ? savedLinks(saved) : 'Not saved; click Export to try again.'}</span></div>`;
     if (r.diagnostics) {
       status.insertAdjacentHTML('beforeend', `<div class="mt-row" style="margin-top:8px"><span class="hint">A result looks wrong? Save the raw Intune data behind this report and send it to whoever supports Tenant Toolkit. It has no user names or serial numbers.</span>
@@ -4727,7 +4785,7 @@ const REPORTS = [
   { group: 'Devices' },
   { id: 'devices', icon: 'laptop', title: 'Device report', text: 'Laptops and desktops with primary user, serial, OS version, compliance, encryption, enrolment and check-in dates, and fully or partially managed.', run: () => deviceReportModal() },
   { id: 'lifecycle', icon: 'clock', title: 'Device lifecycle', text: 'Windows 10 and Windows 11 versions past or near end of support, Macs behind the latest macOS, Intel Macs that can\'t update further, and computers 4+ years old.', run: () => lifecycleReportModal() },
-  { id: 'checks', icon: 'shield', title: 'Compliance checks (BYOD)', text: 'Pass or fail per device for OS updates, encryption, endpoint protection, password complexity and screen lock.', run: () => checksReportModal() },
+  { id: 'checks', icon: 'shield', title: 'Compliance checks', text: 'Pass or fail per device for OS updates, encryption, endpoint protection, password complexity and screen lock. BYOD devices, computers, or corporate Android, iPhone and iPad.', run: () => checksReportModal() },
   { id: 'rawdevices', icon: 'download', title: 'All devices (raw)', text: 'Every Intune device with its raw Intune fields, for your own analysis.', run: () => exportAllDevicesRaw() },
   { group: 'Across tenants' },
   { id: 'msp', icon: 'list', title: 'All tenants', text: 'Health, licences, MFA and risky accounts for every saved tenant, side by side.', run: () => showView('msp') },
