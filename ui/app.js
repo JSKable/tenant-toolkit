@@ -4220,12 +4220,18 @@ async function runChecksReport(m) {
     const compliant = r.rows.length - failing.length;
     // Gaps in what the policies check are for the full report; the simple one is only about what failed.
     const notes = (r.notes || []).filter((n) => !simple || !n.includes("isn't checked"));
+    // Compliant only because nothing checks them: no policy for their platform has reported a result.
+    const unchecked = r.rows.filter((d) => d.compliance === 'Compliant' && d.noPolicy);
+    const names = r.rows.map((d) => d.deviceName);
+    const label = (d) => (d.serialNumber && names.filter((n) => n === d.deviceName).length > 1 ? `${d.deviceName} (${d.serialNumber})` : d.deviceName);
     const saved = await saveReport(simple ? {
       base: `${tenant}-${scopeFile}-not-compliant-${stamp()}`,
       title: `${scopePlural} that aren't compliant`,
-      summary: [['Devices checked', r.rows.length], ['Compliant', compliant], ['Not compliant', failing.length]],
+      summary: [['Devices checked', r.rows.length], ['Compliant', compliant],
+        ...(unchecked.length ? [['Compliant, but with no policy checking them', unchecked.length]] : []), ['Not compliant', failing.length]],
       notes,
-      sheets: [{ name: 'Not compliant', columns: ['Device', 'User', "Why it isn't compliant"], rows: failing.map((d) => [d.deviceName, d.primaryUser || d.primaryUserUpn, simpleReason(d)]) }],
+      sheets: [{ name: 'Not compliant', columns: ['Device', 'User', "Why it isn't compliant"], rows: failing.map((d) => [label(d), d.primaryUser || d.primaryUserUpn, simpleReason(d)]) },
+        { name: 'No policy checking them', columns: ['Device', 'User', 'OS', 'Last check-in'], rows: unchecked.map((d) => [label(d), d.primaryUser || d.primaryUserUpn, d.os, reportDate(d.lastCheckIn)]) }],
     } : {
       base: `${tenant}-${scopeFile}-compliance-checks-${stamp()}`,
       title: scopeTitle,
@@ -4245,7 +4251,7 @@ async function runChecksReport(m) {
       ${scoreRow([[r.rows.length, 'Devices'], [r.rows.filter((d) => d.compliance === 'Compliant').length, 'Compliant overall', 'success'],
         [r.rows.filter((d) => d.compliance !== 'Compliant').length, 'Need attention', r.rows.some((d) => d.compliance !== 'Compliant') ? 'danger' : '']])}
       ${simple ? (failing.length ? `<div class="table-wrap" style="max-height:460px;margin-bottom:12px"><table><thead><tr><th>Device</th><th>User</th><th>Why it isn't compliant</th></tr></thead><tbody>
-        ${failing.map((d) => `<tr><td><b>${esc(d.deviceName)}</b></td><td>${esc(d.primaryUser || d.primaryUserUpn)}</td><td>${esc(simpleReason(d))}</td></tr>`).join('')}</tbody></table></div>`
+        ${failing.map((d) => `<tr><td><b>${esc(label(d))}</b></td><td>${esc(d.primaryUser || d.primaryUserUpn)}</td><td>${esc(simpleReason(d))}</td></tr>`).join('')}</tbody></table></div>`
         : `<div class="alert info" style="margin-bottom:12px">${icon('check', 'sm')}<span>Every device is compliant.</span></div>`)
       : `<table class="check-summary"><thead><tr><th>Check</th><th>Compliant</th><th>Not compliant</th><th>Other</th></tr></thead><tbody>${summary}</tbody></table>`}
       <div class="alert info">${icon(saved ? 'check' : 'info', 'sm')}<span>${r.rows.length} of ${r.total} devices · ${r.rows.filter((d) => d.compliance === 'Compliant').length} compliant overall. ${saved ? savedLinks(saved) : 'Not saved; click Export to try again.'}</span></div>`;
