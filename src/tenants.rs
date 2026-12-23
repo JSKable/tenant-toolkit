@@ -49,7 +49,7 @@ pub async fn open(state: &AppState, p: &Profile) -> Result<AppState, String> {
         tenant_name: p.tenant_name.clone(),
         default_domain: String::new(),
     };
-    Ok(scratch(state, Session { cfg, tokens, info, remember: true, exo: None, spo: None, mde: None }))
+    Ok(scratch(state, Session { cfg, tokens, info, remember: true, exo: None, spo: None, mde: None, arm: None }))
 }
 
 /// Copies refreshed tokens from a private copy back to the open session, so the

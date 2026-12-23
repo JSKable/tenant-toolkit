@@ -52,8 +52,8 @@ fn tone(text: &str) -> Tone {
     if t.is_empty() {
         return Tone::Plain;
     }
-    let bad = ["critical", "needs action", "not compliant", "noncompliant", "fail", "error", "not encrypted", "no ", "blocked", "missing", "at risk", "high", "not supported", "replace", "nearly full", "external"];
-    let warn = ["no recent data", "out of date", "unknown", "not evaluated", "not checked", "not reported", "grace", "warning", "partial", "medium", "review", "couldn't", "ends soon", "update needed", "plan replacement", "filling up"];
+    let bad = ["critical", "needs action", "not compliant", "noncompliant", "fail", "error", "not encrypted", "no ", "blocked", "missing", "at risk", "high", "not supported", "replace", "nearly full", "external", "overdue", "past due", "expired", "suspended"];
+    let warn = ["no recent data", "out of date", "unknown", "not evaluated", "not checked", "not reported", "grace", "warning", "partial", "medium", "review", "couldn't", "ends soon", "update needed", "plan replacement", "filling up", "nothing "];
     let good = ["good", "supported", "compliant", "pass", "encrypted", "yes", "ok", "on", "enabled", "registered", "low", "none"];
     if bad.iter().any(|w| t.starts_with(w)) && t != "no recent data" {
         Tone::Bad
