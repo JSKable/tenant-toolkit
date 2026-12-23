@@ -47,6 +47,8 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
 /// The longest one call waits in total for throttling to clear.
 const MAX_WAIT: u64 = 150;
 const THROTTLED: &str = "Microsoft Graph is throttling requests";
+const BUSY: &str = "Microsoft Graph is too busy to answer";
+const LONG_WAIT: &str = "Microsoft asks to wait about";
 
 /// How long to wait before trying again, or None if Microsoft asks for longer than is left.
 /// Asking again before the time it gives only extends the throttling.
@@ -55,15 +57,24 @@ fn throttle_wait(retry_after: Option<u64>, attempt: u32, waited: u64) -> Option<
     (waited + wait <= MAX_WAIT).then_some(wait)
 }
 
-fn throttled_message(retry_after: Option<u64>) -> String {
+/// `status`: 429 is throttling; 503 and 504 mean the service behind Graph is busy or too slow.
+fn throttled_message(retry_after: Option<u64>, status: u16) -> String {
+    if status != 429 {
+        return format!("{BUSY} (error {status}). Wait a few minutes and try again.");
+    }
     match retry_after.filter(|s| *s > 60) {
-        Some(s) => format!("{THROTTLED}. Microsoft asks to wait about {} minutes before trying again.", s.div_ceil(60)),
+        Some(s) => format!("{THROTTLED}. {LONG_WAIT} {} minutes before trying again.", s.div_ceil(60)),
         None => format!("{THROTTLED}. Wait a few minutes and try again."),
     }
 }
 
 pub fn is_throttled(error: &str) -> bool {
-    error.contains(THROTTLED)
+    error.contains(THROTTLED) || error.contains(BUSY)
+}
+
+/// Whether Microsoft named a wait too long to sit through.
+pub fn is_long_wait(error: &str) -> bool {
+    error.contains(LONG_WAIT)
 }
 
 pub async fn request(state: &AppState, method: Method, path: &str, body: Option<&Value>, eventual: bool) -> Result<Value, String> {
@@ -82,7 +93,7 @@ pub async fn request_with(
     headers: &[(&str, &str)],
 ) -> Result<Value, String> {
     let url = if path.starts_with("https://") { path.to_string() } else { format!("{GRAPH}{path}") };
-    let (mut waited, mut asked) = (0, None);
+    let (mut waited, mut asked, mut last_status) = (0, None, 429);
     for attempt in 0..5u32 {
         let token = access_token(state).await?;
         let mut rb = state.http.request(method.clone(), &url).bearer_auth(&token);
@@ -99,6 +110,7 @@ pub async fn request_with(
         let status = resp.status().as_u16();
         if matches!(status, 429 | 503 | 504) {
             asked = retry_after(resp.headers());
+            last_status = status;
             let Some(wait) = throttle_wait(asked, attempt, waited).filter(|_| attempt < 4) else { break };
             waited += wait;
             tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -111,7 +123,7 @@ pub async fn request_with(
         }
         return Err(error_message(&parsed));
     }
-    Err(throttled_message(asked))
+    Err(throttled_message(asked, last_status))
 }
 
 pub async fn get(state: &AppState, path: &str) -> Result<Value, String> {
@@ -199,10 +211,15 @@ impl BatchResult {
 /// Individually throttled requests are retried. `progress` is called with the
 /// number of completed requests after each chunk.
 pub async fn batch<F: Fn(usize)>(state: &AppState, items: Vec<BatchItem>, progress: F) -> Vec<BatchResult> {
+    batch_sized(state, items, 20, progress).await
+}
+
+/// `batch` with fewer requests at once (20 is Graph's maximum), for services that throttle bursts.
+pub async fn batch_sized<F: Fn(usize)>(state: &AppState, items: Vec<BatchItem>, size: usize, progress: F) -> Vec<BatchResult> {
     let mut results: Vec<Option<BatchResult>> = vec![None; items.len()];
 
-    for chunk_start in (0..items.len()).step_by(20) {
-        let chunk_end = (chunk_start + 20).min(items.len());
+    for chunk_start in (0..items.len()).step_by(size) {
+        let chunk_end = (chunk_start + size).min(items.len());
         let mut pending: Vec<usize> = (chunk_start..chunk_end).collect();
 
         let mut waited = 0u64;
@@ -270,7 +287,7 @@ pub async fn batch<F: Fn(usize)>(state: &AppState, items: Vec<BatchItem>, progre
             }
         }
         for &i in &pending {
-            results[i] = Some(BatchResult { status: 429, body: json!({"error": {"message": throttled_message(None)}}) });
+            results[i] = Some(BatchResult { status: 429, body: json!({"error": {"message": throttled_message(None, 429)}}) });
         }
         progress(chunk_end);
     }
@@ -295,7 +312,10 @@ mod tests {
         assert_eq!(throttle_wait(None, 3, 10), Some(8));
         assert_eq!(throttle_wait(Some(100), 1, 75), None);
         assert_eq!(throttle_wait(Some(600), 0, 0), None);
-        assert!(throttled_message(Some(600)).contains("about 10 minutes"));
-        assert!(is_throttled(&throttled_message(None)));
+        let long = throttled_message(Some(600), 429);
+        assert!(long.contains("about 10 minutes") && is_long_wait(&long));
+        let short = throttled_message(None, 429);
+        assert!(is_throttled(&short) && !is_long_wait(&short));
+        assert!(is_throttled(&throttled_message(None, 503)) && !throttled_message(None, 503).contains("throttling"));
     }
 }

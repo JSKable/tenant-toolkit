@@ -1128,6 +1128,52 @@ fn superseded(devices: &[Value]) -> Vec<(usize, usize)> {
     out
 }
 
+/// How long to pause before each pass over devices that weren't answered for.
+const RETRY_PAUSES: [u64; 5] = [0, 20, 40, 60, 60];
+
+/// Fills the empty slots by asking for each one again, in passes with a pause between. A pass ends
+/// early after three failures in a row, to let the limit clear. Slots still empty at the end stay
+/// empty, and the last error is returned with them. `pause` returns an error to cancel.
+async fn fill_missing<T, F, FF, P, PF>(slots: &mut [Option<T>], fetch: F, pause: P) -> Result<String, String>
+where
+    F: Fn(usize) -> FF,
+    FF: std::future::Future<Output = Result<T, String>>,
+    P: Fn(u64, usize) -> PF,
+    PF: std::future::Future<Output = Result<(), String>>,
+{
+    let mut error = String::new();
+    for secs in RETRY_PAUSES {
+        let missing: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_none()).collect();
+        if missing.is_empty() {
+            break;
+        }
+        pause(secs, missing.len()).await?;
+        let (mut in_a_row, mut limited) = (0, false);
+        for i in missing {
+            match fetch(i).await {
+                Ok(v) => {
+                    slots[i] = Some(v);
+                    in_a_row = 0;
+                }
+                Err(e) => {
+                    limited |= graph::is_throttled(&e);
+                    error = e;
+                    in_a_row += 1;
+                    if in_a_row == 3 {
+                        break;
+                    }
+                }
+            }
+            pause(0, slots.iter().filter(|x| x.is_none()).count()).await?;
+        }
+        // Waiting only helps with throttling, and only when the wait is a short one.
+        if !limited || graph::is_long_wait(&error) {
+            break;
+        }
+    }
+    Ok(error)
+}
+
 /// Whether a phone or tablet is one the corporate scope asks for.
 fn mobile_in_scope(d: &Value, scope: &str) -> bool {
     let platform = platform_of_device(d);
@@ -1216,12 +1262,12 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     };
 
     let mut states: Vec<Option<Vec<Value>>> = Vec::with_capacity(chosen.len());
-    let mut read_error = String::new();
     for (i, chunk) in chosen.chunks(100).enumerate() {
         run.check()?;
-        run.progress(format!("Reading each device's policy results: {} of {} devices", (i * 100).min(chosen.len()), chosen.len()));
+        let read = |n: usize| run.progress(format!("Reading each device's policy results: {} of {} devices", (i * 100 + n).min(chosen.len()), chosen.len()));
+        read(0);
         let items: Vec<BatchItem> = chunk.iter().map(|d| BatchItem::get(format!("{DEVICES}/{}/deviceCompliancePolicyStates", seg(&s(d, "id"))))).collect();
-        for r in graph::batch(st, items, |_| {}).await {
+        for r in graph::batch_sized(st, items, 5, read).await {
             if r.ok() {
                 states.push(Some(r.body["value"].as_array().cloned().unwrap_or_default()));
             } else {
@@ -1229,22 +1275,28 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
             }
         }
     }
-    // Intune sometimes fails a few of these in a batch: ask again, one at a time.
-    let missed: Vec<usize> = (0..states.len()).filter(|&i| states[i].is_none()).collect();
-    for (n, &i) in missed.iter().enumerate() {
-        run.check()?;
-        run.progress(format!("Trying again for devices Intune didn't answer for: {} of {}", n + 1, missed.len()));
-        match graph::get(st, &format!("{DEVICES}/{}/deviceCompliancePolicyStates", seg(&s(chosen[i], "id")))).await {
-            Ok(v) => states[i] = Some(v["value"].as_array().cloned().unwrap_or_default()),
-            Err(e) => {
-                read_error = e;
-                // Every one failing means it isn't a passing fault, so don't keep a big tenant waiting.
-                if graph::is_throttled(&read_error) || n >= 9 && missed[..=n].iter().all(|&j| states[j].is_none()) {
-                    break;
+    // Intune often turns some of these away in a burst: ask again, one at a time.
+    let read_error = fill_missing(
+        &mut states,
+        |i| {
+            let path = format!("{DEVICES}/{}/deviceCompliancePolicyStates", seg(&s(chosen[i], "id")));
+            async move { graph::get(st, &path).await.map(|v| v["value"].as_array().cloned().unwrap_or_default()) }
+        },
+        |secs, left| {
+            let run = &run;
+            async move {
+                for n in (1..=secs).rev() {
+                    run.check()?;
+                    run.progress(format!("Microsoft is limiting requests: waiting {n} seconds, then trying the last {left} devices again"));
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
+                run.check()?;
+                run.progress(format!("Trying again for {left} devices Intune didn't answer for"));
+                Ok(())
             }
-        }
-    }
+        },
+    )
+    .await?;
     let unread: Vec<String> = chosen.iter().zip(states.iter()).filter(|(_, x)| x.is_none()).map(|(d, _)| s(d, "deviceName")).collect();
     run.check()?;
 
@@ -1258,12 +1310,14 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         .filter(|(_, ids)| !ids.is_empty())
         .collect();
     let mut any_answer = false;
-    let mut throttled = false;
+    let (mut throttled, mut in_a_row) = (false, 0);
     for (i, (did, ids)) in todo.iter().enumerate() {
         run.check()?;
         run.progress(format!("Reading which settings failed: {} of {} devices", i + 1, todo.len()));
         let (more, raw) = report_settings(st, did, ids).await;
-        throttled = raw.iter().any(|r| r["error"].as_str().is_some_and(graph::is_throttled));
+        let limited = raw.iter().any(|r| r["error"].as_str().is_some_and(graph::is_throttled));
+        throttled |= limited;
+        in_a_row = if limited { in_a_row + 1 } else { 0 };
         let gave_up = raw.iter().any(|r| r.get("error").is_some()) && more.is_empty();
         for (k, v) in more {
             per_setting.entry(did.clone()).or_default().entry(k).or_default().extend(v);
@@ -1271,12 +1325,12 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         report_raw.insert(did.clone(), raw);
         any_answer |= !gave_up;
         // If the API isn't available in this tenant, don't ask for every device.
-        if throttled || !any_answer && i >= 2 {
+        if in_a_row >= 3 || !any_answer && i >= 2 {
             break;
         }
     }
     if throttled {
-        notes.push("Microsoft limited the app's requests partway through, so some reasons are less specific than usual. Wait 15 minutes and run the report again.".into());
+        notes.push("Microsoft limited the app's requests, so some reasons are less specific than usual. Wait 15 minutes and run the report again.".into());
     }
 
     let mut not_checked: HashMap<&str, usize> = HashMap::new();
@@ -1287,7 +1341,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         .map(|(d, pol)| {
             let (checks, issues, applied) = match pol {
                 Some(p) => evaluate(d, p, &policies, per_setting.get(&s(d, "id"))),
-                None => (CHECKS.iter().map(|(id, _, _)| (*id, "Couldn't read".to_string())).collect(), if s(d, "complianceState") == "compliant" { vec![] } else { vec!["Intune wouldn't return this device's policy results".to_string()] }, vec![]),
+                None => (CHECKS.iter().map(|(id, _, _)| (*id, "Couldn't read".to_string())).collect(), if s(d, "complianceState") == "compliant" { vec![] } else { vec![inactive_since(d).map(|when| format!("Hasn't checked in with Intune since {when}")).unwrap_or_else(|| "Intune wouldn't return this device's policy results".to_string())] }, vec![]),
             };
             if checks.values().any(|v| v.starts_with(NO_OWN_POLICY)) {
                 not_evaluated += 1;
@@ -1622,6 +1676,49 @@ mod tests {
         let (c, _, _) = evaluate(&json!({ "operatingSystem": "iPadOS", "jailBroken": "True", "isEncrypted": false }), &st, &pols, None);
         assert!(c[INTEGRITY].starts_with("Review: "));
         assert!(c["encryption"].starts_with("Review: "));
+    }
+
+    #[test]
+    fn asks_again_for_devices_that_were_turned_away() {
+        use std::cell::{Cell, RefCell};
+        let busy = || Err::<u32, String>("Microsoft Graph is throttling requests. Wait a few minutes and try again.".into());
+        // Turned away for the first four requests, then answered: every device is read in the end.
+        let calls = Cell::new(0);
+        let waits = RefCell::new(vec![]);
+        let mut slots: Vec<Option<u32>> = (0..20).map(|i| (i < 7).then_some(i)).collect();
+        let r = tauri::async_runtime::block_on(fill_missing(
+            &mut slots,
+            |i| {
+                calls.set(calls.get() + 1);
+                let v = if calls.get() <= 4 { busy() } else { Ok(i as u32) };
+                async move { v }
+            },
+            |secs, _| {
+                if secs > 0 {
+                    waits.borrow_mut().push(secs);
+                }
+                async { Ok(()) }
+            },
+        ));
+        assert!(r.is_ok());
+        assert!(slots.iter().enumerate().all(|(i, x)| *x == Some(i as u32)));
+        // One pause after three refusals, and one for the device refused in the second pass.
+        assert_eq!(*waits.borrow(), [20, 40]);
+
+        // Never answered: gives up after three tries a pass, keeping the reason.
+        let calls = Cell::new(0);
+        let mut slots: Vec<Option<u32>> = vec![None; 13];
+        let count = |v: Result<u32, String>| {
+            calls.set(calls.get() + 1);
+            async move { v }
+        };
+        let r = tauri::async_runtime::block_on(fill_missing(&mut slots, |_| count(busy()), |_, _| async { Ok(()) }));
+        assert!(r.unwrap().contains("throttling"));
+        assert_eq!(calls.get(), 3 * RETRY_PAUSES.len());
+
+        // Stop works while waiting.
+        let r = tauri::async_runtime::block_on(fill_missing(&mut slots, |_| count(busy()), |secs, _| async move { if secs > 0 { Err("Cancelled".to_string()) } else { Ok(()) } }));
+        assert_eq!(r, Err("Cancelled".to_string()));
     }
 
     #[test]
