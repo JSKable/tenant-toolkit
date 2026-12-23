@@ -392,25 +392,56 @@ enrolledDateTime,lastSyncDateTime,managedDeviceOwnerType,deviceEnrollmentType,jo
 // (OS version against the policy's minimum, the encryption flag).
 
 /// The checks a client usually asks about, and the compliance policy settings behind each.
-const CHECKS: [(&str, &str, &[&str]); 5] = [
-    ("updates", "OS updates", &["osminimumversion", "osminimumbuildversion", "osmaximumversion", "osmaximumbuildversion", "validoperatingsystembuildranges"]),
+const CHECKS: [(&str, &str, &[&str]); 6] = [
+    ("updates", "OS updates", &[
+        "osminimumversion", "osminimumbuildversion", "osmaximumversion", "osmaximumbuildversion", "validoperatingsystembuildranges",
+        "minandroidsecuritypatchlevel", "requirenopendingsystemupdates",
+    ]),
     ("encryption", "Encryption (BitLocker / FileVault)", &["bitlockerenabled", "storagerequireencryption", "requireencryption"]),
     ("protection", "Endpoint protection", &[
         "defenderenabled", "antivirusrequired", "antispywarerequired", "rtpenabled", "signatureoutofdate", "defenderversion",
         "devicethreatprotectionenabled", "devicethreatprotectionrequiredsecuritylevel", "activefirewallrequired", "firewallenabled",
         "gatekeeperallowedappsource", "systemintegrityprotectionenabled", "devicecompliancepolicyscript",
+        "advancedthreatprotectionrequiredsecuritylevel", "securityrequireverifyapps", "securityrequiregoogleplayservices",
+        "securityrequireuptodatesecurityproviders", "securitypreventinstallappsfromunknownsources", "securitydisableusbdebugging", "restrictedapps",
     ]),
     ("password", "Password complexity", &[
         "passwordrequired", "passwordminimumlength", "passwordrequiredtype", "passwordminimumcharactersetcount", "passwordblocksimple",
         "passwordexpirationdays", "passwordpreviouspasswordblockcount",
+        // Android
+        "requiredpasswordcomplexity", "passwordpreviouspasswordcounttoblock", "passwordminimumlettercharacters", "passwordminimumlowercasecharacters",
+        "passwordminimumuppercasecharacters", "passwordminimumnonlettercharacters", "passwordminimumnumericcharacters", "passwordminimumsymbolcharacters",
+        "workprofilerequirepassword", "workprofilepasswordminimumlength", "workprofilepasswordrequiredtype", "workprofilerequiredpasswordcomplexity",
+        "workprofilepasswordexpirationindays", "workprofilepreviouspasswordblockcount",
+        // iOS and iPadOS
+        "passcoderequired", "passcodeminimumlength", "passcoderequiredtype", "passcodeminimumcharactersetcount", "passcodeblocksimple",
+        "passcodeexpirationdays", "passcodepreviouspasscodeblockcount",
     ]),
-    ("screenlock", "Screen lock after inactivity", &["passwordminutesofinactivitybeforelock", "passwordrequiredtounlockfromidle"]),
+    ("screenlock", "Screen lock after inactivity", &[
+        "passwordminutesofinactivitybeforelock", "passwordrequiredtounlockfromidle", "passcodeminutesofinactivitybeforelock",
+        "passcodeminutesofinactivitybeforescreentimeout", "workprofileinactivebeforescreenlockinminutes",
+    ]),
+    (INTEGRITY, "Not jailbroken or rooted", &[
+        "securityblockjailbrokendevices", "securityrequiresafetynetattestationbasicintegrity", "securityrequiresafetynetattestationcertifieddevice",
+        "securityrequirecompanyportalappintegrity", "securityrequireintuneappintegrity",
+    ]),
 ];
+
+/// The check that only applies to phones and tablets.
+const INTEGRITY: &str = "integrity";
+const NOT_APPLICABLE: &str = "Doesn't apply to computers";
+/// iOS and iPadOS policies have no encryption setting: storage is always encrypted, and a passcode protects it.
+const IOS_ENCRYPTION: &str = "Built in: iPhone and iPad storage is always encrypted";
 
 /// Settings of the built-in Default Device Compliance Policy, which fail a device for reasons outside the five checks.
 const DEFAULT_POLICY_KEYS: [&str; 4] = ["requireremaincontact", "hascompliancepolicy", "requiredeviceinventory", "requireuserexistence"];
 
-const NO_OWN_POLICY: &str = "Not evaluated: no Windows or macOS compliance policy reported for this device yet";
+/// Starts the result of every check when only the Default policy was reported for a device.
+const NO_OWN_POLICY: &str = "Not evaluated: no ";
+
+fn no_own_policy(platform: &str) -> String {
+    format!("{NO_OWN_POLICY}{} compliance policy reported for this device yet", platform_label(platform))
+}
 
 fn check_of(key: &str) -> Option<&'static str> {
     CHECKS.iter().find(|(_, _, keys)| keys.contains(&key)).map(|(id, _, _)| *id)
@@ -426,6 +457,30 @@ fn setting_key(v: &Value) -> String {
 fn setting_label(key: &str) -> String {
     match key {
         "osminimumversion" | "osminimumbuildversion" => "OS version below the minimum".into(),
+        "minandroidsecuritypatchlevel" => "Android security patch too old".into(),
+        "requirenopendingsystemupdates" => "System update waiting to be installed".into(),
+        "securityrequireverifyapps" => "Google Play Protect app scanning off".into(),
+        "securityrequiregoogleplayservices" => "Google Play services missing or off".into(),
+        "securityrequireuptodatesecurityproviders" => "Google security provider out of date".into(),
+        "securitypreventinstallappsfromunknownsources" => "Apps from unknown sources allowed".into(),
+        "securitydisableusbdebugging" => "USB debugging on".into(),
+        "restrictedapps" => "Restricted app installed".into(),
+        "securityblockjailbrokendevices" => "Jailbroken or rooted".into(),
+        "securityrequiresafetynetattestationbasicintegrity" | "securityrequiresafetynetattestationcertifieddevice" => "Failed Google's device integrity check".into(),
+        "securityrequirecompanyportalappintegrity" | "securityrequireintuneappintegrity" => "Intune app failed its integrity check".into(),
+        "workprofilerequirepassword" => "No work profile password required".into(),
+        "workprofilepasswordminimumlength" => "Work profile password too short".into(),
+        "workprofilepasswordrequiredtype" | "workprofilerequiredpasswordcomplexity" => "Work profile password not complex enough".into(),
+        "workprofilepasswordexpirationindays" => "Work profile password expiry not met".into(),
+        "workprofilepreviouspasswordblockcount" => "Work profile password reuse not blocked".into(),
+        "workprofileinactivebeforescreenlockinminutes" => "Work profile lock timeout too long".into(),
+        "passcoderequired" => "No passcode required".into(),
+        "passcodeminimumlength" => "Passcode too short".into(),
+        "passcoderequiredtype" | "passcodeminimumcharactersetcount" => "Passcode not complex enough".into(),
+        "passcodeblocksimple" => "Simple passcodes allowed".into(),
+        "passcodeexpirationdays" => "Passcode expiry not met".into(),
+        "passcodepreviouspasscodeblockcount" => "Passcode reuse not blocked".into(),
+        "passcodeminutesofinactivitybeforelock" | "passcodeminutesofinactivitybeforescreentimeout" => "Screen lock timeout too long".into(),
         "osmaximumversion" | "osmaximumbuildversion" => "OS version above the maximum".into(),
         "validoperatingsystembuildranges" => "OS build not in an allowed range".into(),
         "bitlockerenabled" => "BitLocker off".into(),
@@ -436,17 +491,18 @@ fn setting_label(key: &str) -> String {
         "rtpenabled" => "Real-time protection off".into(),
         "signatureoutofdate" => "Antivirus definitions out of date".into(),
         "defenderversion" => "Defender out of date".into(),
-        "devicethreatprotectionenabled" | "devicethreatprotectionrequiredsecuritylevel" => "Defender for Endpoint risk too high".into(),
+        "devicethreatprotectionenabled" | "devicethreatprotectionrequiredsecuritylevel" | "advancedthreatprotectionrequiredsecuritylevel" => "Defender for Endpoint risk too high".into(),
         "activefirewallrequired" | "firewallenabled" => "Firewall off".into(),
         "gatekeeperallowedappsource" => "Gatekeeper not set to the required app sources".into(),
         "devicecompliancepolicyscript" => "Custom compliance check failed (e.g. Defender health)".into(),
         "systemintegrityprotectionenabled" => "System Integrity Protection off".into(),
         "passwordrequired" => "No password required".into(),
         "passwordminimumlength" => "Password too short".into(),
-        "passwordrequiredtype" | "passwordminimumcharactersetcount" => "Password not complex enough".into(),
+        "passwordrequiredtype" | "passwordminimumcharactersetcount" | "requiredpasswordcomplexity" | "passwordminimumlettercharacters" | "passwordminimumlowercasecharacters"
+        | "passwordminimumuppercasecharacters" | "passwordminimumnonlettercharacters" | "passwordminimumnumericcharacters" | "passwordminimumsymbolcharacters" => "Password not complex enough".into(),
         "passwordblocksimple" => "Simple passwords allowed".into(),
         "passwordexpirationdays" => "Password expiry not met".into(),
-        "passwordpreviouspasswordblockcount" => "Password reuse not blocked".into(),
+        "passwordpreviouspasswordblockcount" | "passwordpreviouspasswordcounttoblock" => "Password reuse not blocked".into(),
         "passwordminutesofinactivitybeforelock" => "Screen lock timeout too long".into(),
         "passwordrequiredtounlockfromidle" => "No password after idle".into(),
         "requireremaincontact" => "Hasn't checked in with Intune for too long".into(),
@@ -464,9 +520,11 @@ fn bad_state(state: &str) -> bool {
 fn configured(key: &str, v: &Value) -> bool {
     match v {
         Value::Bool(b) => *b,
+        // 0 minutes on iOS means "immediately"; not configured is null.
+        Value::Number(_) if key == "passcodeminutesofinactivitybeforelock" => true,
         Value::Number(n) => n.as_f64().unwrap_or(0.0) > 0.0,
-        Value::String(x) => !x.is_empty() && !matches!(x.as_str(), "deviceDefault" | "notConfigured" | "unavailable" | "notSet"),
-        Value::Array(a) => key == "validoperatingsystembuildranges" && !a.is_empty(),
+        Value::String(x) => !x.is_empty() && !matches!(x.as_str(), "deviceDefault" | "notConfigured" | "unavailable" | "notSet" | "none"),
+        Value::Array(a) => matches!(key, "validoperatingsystembuildranges" | "restrictedapps") && !a.is_empty(),
         // Custom compliance (a script and rules), e.g. Defender health on macOS.
         Value::Object(_) => key == "devicecompliancepolicyscript",
         _ => false,
@@ -477,7 +535,7 @@ fn configured(key: &str, v: &Value) -> bool {
 #[derive(Default, Debug)]
 struct Policy {
     name: String,
-    /// "windows", "macos" or "" (other platforms).
+    /// "windows", "macos", "ios", "android-…" (one per kind of Android management) or "" (other platforms).
     platform: &'static str,
     settings: Vec<(String, Value)>,
 }
@@ -488,17 +546,63 @@ fn platform_of_policy(odata_type: &str) -> &'static str {
         "windows"
     } else if t.contains("macos") {
         "macos"
+    } else if t.contains("aosp") {
+        "android-aosp"
+    } else if t.contains("androiddeviceowner") {
+        "android-owner"
+    } else if t.contains("androidworkprofile") || t.contains("androidforwork") {
+        "android-work"
+    } else if t.contains("android") {
+        "android-admin"
+    } else if t.contains("ioscompliance") {
+        "ios"
     } else {
         ""
     }
 }
 
+/// "android-owner" -> "android".
+fn family(platform: &str) -> &str {
+    platform.split('-').next().unwrap_or("")
+}
+
+fn platform_label(platform: &str) -> &'static str {
+    match family(platform) {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "ios" => "iOS",
+        "android" => "Android",
+        _ => "matching",
+    }
+}
+
+fn is_mobile_platform(platform: &str) -> bool {
+    matches!(family(platform), "ios" | "android")
+}
+
+/// The platform family a compliance setting belongs to ("IosCompliancePolicy.PasscodeRequired" -> "ios"), or "" if it doesn't say.
+fn setting_family(v: &Value) -> &'static str {
+    let raw = s(v, "setting");
+    let raw = if raw.is_empty() { s(v, "settingName") } else { raw };
+    let prefix = raw.rsplit_once('.').map(|(p, _)| p.to_lowercase()).unwrap_or_default();
+    ["windows", "macos", "android", "ios"].into_iter().find(|f| prefix.contains(f)).unwrap_or(if prefix.contains("aosp") { "android" } else { "" })
+}
+
+/// "android" alone means Intune doesn't say how the Android device is managed.
 fn platform_of_device(d: &Value) -> &'static str {
     let os = s(d, "operatingSystem").to_lowercase();
     if os.contains("windows") {
         "windows"
     } else if os.contains("mac") {
         "macos"
+    } else if matches!(os.as_str(), "ios" | "ipados") {
+        "ios"
+    } else if os.contains("android") || os.contains("aosp") {
+        match s(d, "deviceEnrollmentType").as_str() {
+            "androidEnterpriseDedicatedDevice" | "androidEnterpriseFullyManaged" | "androidEnterpriseCorporateWorkProfile" => "android-owner",
+            e if e.starts_with("androidAOSP") => "android-aosp",
+            _ => "android",
+        }
     } else {
         ""
     }
@@ -524,11 +628,37 @@ fn version_parts(v: &str) -> Vec<u64> {
 }
 
 fn version_below(device: &str, minimum: &str) -> Option<bool> {
-    let (d, m) = (version_parts(device), version_parts(minimum));
+    let (mut d, mut m) = (version_parts(device), version_parts(minimum));
     if d.is_empty() || m.is_empty() {
         return None;
     }
+    // Android reports "14" where a policy may say "14.0".
+    let len = d.len().max(m.len());
+    d.resize(len, 0);
+    m.resize(len, 0);
     Some(d < m)
+}
+
+/// Whether a device is below one of its policy's OS minimums and how to say so, or None if it can't be told.
+fn below_minimum(device: &Value, key: &str, min: &str) -> Option<Option<String>> {
+    if key == "minandroidsecuritypatchlevel" {
+        let patch = s(device, "androidSecurityPatchLevel");
+        let date = |x: &str| chrono::NaiveDate::parse_from_str(x.trim(), "%Y-%m-%d").ok();
+        let (have, want) = (date(&patch)?, date(min)?);
+        return Some((have < want).then(|| format!("Android security patch {have} is older than the minimum {want}")));
+    }
+    let os = s(device, "osVersion");
+    let below = version_below(&os, min)?;
+    Some(below.then(|| format!("OS {} is below the minimum {min}", version_parts(&os).iter().map(|n| n.to_string()).collect::<Vec<_>>().join("."))))
+}
+
+/// Whether the device itself reports being jailbroken or rooted.
+fn jailbroken(device: &Value) -> Option<bool> {
+    match s(device, "jailBroken").to_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 fn policy_state_label(state: &str) -> &'static str {
@@ -582,6 +712,15 @@ fn evaluate(
     let mut issues: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut explained_policies: HashSet<String> = HashSet::new();
     for (id, _, keys) in CHECKS {
+        if id == INTEGRITY && !is_mobile_platform(platform) {
+            results.insert(id, NOT_APPLICABLE.to_string());
+            continue;
+        }
+        if id == "encryption" && platform == "ios" {
+            let r = if device["isEncrypted"].as_bool() == Some(false) { "Review: the device reports not encrypted, so check it has a passcode" } else { IOS_ENCRYPTION };
+            results.insert(id, r.to_string());
+            continue;
+        }
         // The settings for this check in the policies that apply, with the policy's result.
         let mine: Vec<(&String, &Value, String, String)> = applied
             .iter()
@@ -596,12 +735,12 @@ fn evaluate(
             })
             .collect();
         if mine.is_empty() {
-            let own = applied.iter().any(|(_, pol)| pol.is_some_and(|p| !platform.is_empty() && p.platform == platform));
+            let own = applied.iter().any(|(_, pol)| pol.is_some_and(|p| !platform.is_empty() && family(p.platform) == family(platform)));
             let mut r = if applied.is_empty() {
                 "No compliance policy applies".to_string()
             } else if !own && !platform.is_empty() {
-                // Only the Default policy: Intune hasn't evaluated the device against a Windows or macOS policy.
-                NO_OWN_POLICY.to_string()
+                // Only the Default policy: Intune hasn't evaluated the device against a policy for its platform.
+                no_own_policy(platform)
             } else {
                 "Not checked by policy".to_string()
             };
@@ -610,6 +749,13 @@ fn evaluate(
                 match device["isEncrypted"].as_bool() {
                     Some(true) => r.push_str(" (device reports encrypted)"),
                     Some(false) => r.push_str(" (device reports not encrypted)"),
+                    None => {}
+                }
+            }
+            if id == INTEGRITY {
+                match jailbroken(device) {
+                    Some(true) => r = format!("Review: the device reports it's jailbroken or rooted ({})", r.to_lowercase()),
+                    Some(false) => r.push_str(" (device reports not jailbroken or rooted)"),
                     None => {}
                 }
             }
@@ -656,23 +802,23 @@ fn evaluate(
         // 3. What the device reports, for the checks it can answer.
         let derived = match id {
             "updates" => {
-                let os = s(device, "osVersion");
-                let below: Vec<String> = mine
-                    .iter()
-                    .filter(|(k, _, _, _)| matches!(k.as_str(), "osminimumversion" | "osminimumbuildversion"))
-                    .filter_map(|(_, v, _, _)| v.as_str())
-                    .filter(|min| version_below(&os, min) == Some(true))
-                    .map(|min| format!("OS {} is below the minimum {min}", version_parts(&os).iter().map(|n| n.to_string()).collect::<Vec<_>>().join(".")))
-                    .collect();
-                let has_min = mine.iter().any(|(k, _, _, _)| matches!(k.as_str(), "osminimumversion" | "osminimumbuildversion"));
+                let is_min = |k: &str| matches!(k, "osminimumversion" | "osminimumbuildversion" | "minandroidsecuritypatchlevel");
+                let minimums: Vec<Option<Option<String>>> =
+                    mine.iter().filter(|(k, _, _, _)| is_min(k)).map(|(k, v, _, _)| v.as_str().and_then(|min| below_minimum(device, k, min))).collect();
+                let below: Vec<String> = minimums.iter().flatten().flatten().cloned().collect();
                 if !below.is_empty() {
                     Some(format!("Not compliant: {}", below.join("; ")))
-                } else if has_min && !version_parts(&os).is_empty() && mine.iter().all(|(k, _, _, _)| matches!(k.as_str(), "osminimumversion" | "osminimumbuildversion")) {
+                } else if minimums.len() == mine.len() && minimums.iter().all(|m| m.is_some()) {
                     Some("Compliant".to_string())
                 } else {
                     None
                 }
             }
+            INTEGRITY => match jailbroken(device) {
+                Some(true) => Some("Not compliant: Jailbroken or rooted".to_string()),
+                Some(false) if mine.iter().all(|(k, _, _, _)| k.as_str() == "securityblockjailbrokendevices") => Some("Compliant".to_string()),
+                _ => None,
+            },
             "encryption" => match device["isEncrypted"].as_bool() {
                 Some(true) => Some("Compliant".to_string()),
                 Some(false) => Some("Not compliant: not encrypted".to_string()),
@@ -724,26 +870,27 @@ fn evaluate(
         }
     }
     if !device_ok && s(device, "complianceState") == "noncompliant" && issues.is_empty() {
-        let own = applied.iter().any(|(_, pol)| pol.is_some_and(|p| !platform.is_empty() && p.platform == platform));
+        let own = applied.iter().any(|(_, pol)| pol.is_some_and(|p| !platform.is_empty() && family(p.platform) == family(platform)));
         issues.insert(if own || platform.is_empty() {
             "Intune hasn't reported which policy or setting failed".to_string()
         } else {
-            "Intune hasn't evaluated this device against its Windows or macOS compliance policy yet: sync it and check again".to_string()
+            format!("Intune hasn't reported a result from any {} compliance policy for this device yet: check one is assigned, sync it and check again", platform_label(platform))
         });
     }
     (results, issues.into_iter().collect(), policy_list)
 }
 
 /// Per-setting results Intune keeps tenant-wide: device id -> setting key -> states.
-/// Best effort: some tenants return nothing here.
-async fn setting_states_by_device(st: &AppState, run: &Run<'_>) -> Result<HashMap<String, HashMap<String, Vec<String>>>, String> {
+/// Best effort: some tenants return nothing here. Only settings for the platforms in `families` are read.
+async fn setting_states_by_device(st: &AppState, run: &Run<'_>, families: &HashSet<&str>) -> Result<HashMap<String, HashMap<String, Vec<String>>>, String> {
     let summaries = graph::get_all(st, "/deviceManagement/deviceCompliancePolicySettingStateSummaries?$top=999", false, 2000).await?;
     let mut out: HashMap<String, HashMap<String, Vec<String>>> = HashMap::new();
     let wanted: Vec<&Value> = summaries
         .iter()
         .filter(|x| {
             let k = setting_key(x);
-            check_of(&k).is_some() || DEFAULT_POLICY_KEYS.contains(&k.as_str())
+            let fam = setting_family(x);
+            (fam.is_empty() || families.contains(fam)) && (check_of(&k).is_some() || DEFAULT_POLICY_KEYS.contains(&k.as_str()))
         })
         .collect();
     for (i, sum) in wanted.iter().enumerate() {
@@ -830,12 +977,12 @@ fn failing_policy_ids(device: &Value, states: &[Value], policies: &HashMap<Strin
     states
         .iter()
         .filter(|st| bad_state(&s(st, "state")))
-        .filter(|st| policies.get(&s(st, "id")).is_some_and(|p| p.platform == platform))
+        .filter(|st| policies.get(&s(st, "id")).is_some_and(|p| family(p.platform) == family(platform)))
         .map(|st| s(st, "id"))
         .collect()
 }
 
-/// The five checks for one device, for its device page: the same logic as the report,
+/// The checks for one device, for its device page: the same logic as the report,
 /// with Intune's per-setting data read for just this device (best effort).
 pub(crate) async fn device_checks(st: &AppState, device: &Value, states: &[Value]) -> Value {
     let policies_path = format!("{BETA}/deviceManagement/deviceCompliancePolicies?$top=999");
@@ -848,9 +995,11 @@ pub(crate) async fn device_checks(st: &AppState, device: &Value, states: &[Value
         Err(e) => return json!({ "note": format!("Couldn't read the compliance policies: {e}") }),
     };
     let id = s(device, "id");
+    let platform = platform_of_device(device);
     let wanted: Vec<(String, String)> = summaries
         .unwrap_or_default()
         .iter()
+        .filter(|x| platform.is_empty() || matches!(setting_family(x), "") || setting_family(x) == family(platform))
         .map(|x| (setting_key(x), s(x, "id")))
         .filter(|(k, _)| check_of(k).is_some() || DEFAULT_POLICY_KEYS.contains(&k.as_str()))
         .collect();
@@ -876,19 +1025,33 @@ pub(crate) async fn device_checks(st: &AppState, device: &Value, states: &[Value
     }
     let (checks, issues, _) = evaluate(device, states, &policies, if per.is_empty() { None } else { Some(&per) });
     json!({
-        "checks": CHECKS.iter().map(|(cid, label, _)| json!({ "id": cid, "label": label, "result": checks[cid] })).collect::<Vec<_>>(),
+        "checks": CHECKS.iter().filter(|(cid, _, _)| checks[cid] != NOT_APPLICABLE).map(|(cid, label, _)| {
+            let label = if *cid == "encryption" && is_mobile_platform(platform) { "Encryption" } else { label };
+            json!({ "id": cid, "label": label, "result": checks[cid] })
+        }).collect::<Vec<_>>(),
         "issues": issues,
     })
 }
 
+/// Whether a phone or tablet is one the corporate scope asks for.
+fn mobile_in_scope(d: &Value, scope: &str) -> bool {
+    let platform = platform_of_device(d);
+    match scope {
+        "corporate-android" => family(platform) == "android",
+        "corporate-ios" => platform == "ios",
+        _ => is_mobile_platform(platform),
+    }
+}
+
 /// Compliance per check for each device in scope. `scope`: "byod" (personal Windows and
-/// Mac computers), "personal" (every personal device) or "computers" (every Windows and Mac computer).
+/// Mac computers), "personal" (every personal device) or "computers" (every Windows and Mac computer),
+/// or company-owned phones and tablets: "corporate-mobile", "corporate-android" or "corporate-ios".
 #[tauri::command]
 pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>, scope: String) -> Res<Value> {
     let st: &AppState = &state;
     let run = Run::new(&app, "checks");
     run.progress("Reading devices and compliance policies…");
-    let sel = "id,deviceName,userPrincipalName,userDisplayName,serialNumber,operatingSystem,osVersion,complianceState,isEncrypted,lastSyncDateTime,managedDeviceOwnerType,joinType,model,manufacturer";
+    let sel = "id,deviceName,userPrincipalName,userDisplayName,serialNumber,operatingSystem,osVersion,complianceState,isEncrypted,lastSyncDateTime,managedDeviceOwnerType,joinType,model,manufacturer,deviceEnrollmentType,jailBroken,androidSecurityPatchLevel";
     let devices_path = format!("{BETA}{DEVICES}?$select={sel}&$top=1000");
     // Beta: v1.0 leaves out the Defender, antivirus and firewall settings of Windows policies.
     let policies_path = format!("{BETA}/deviceManagement/deviceCompliancePolicies?$top=999");
@@ -913,12 +1076,25 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         .filter(|d| match scope.as_str() {
             "personal" => personal(d),
             "computers" => is_computer(d),
+            "corporate-mobile" | "corporate-android" | "corporate-ios" => s(d, "managedDeviceOwnerType") == "company" && mobile_in_scope(d, &scope),
             _ => personal(d) && is_computer(d),
         })
         .collect();
     chosen.sort_by_key(|d| s(d, "deviceName").to_lowercase());
 
-    let per_setting = match setting_states_by_device(st, &run).await {
+    // Phones enrolled through Company Portal start out as personal, which would otherwise leave them out unnoticed.
+    let not_corporate = if scope.starts_with("corporate-") { devices.iter().filter(|d| s(d, "managedDeviceOwnerType") != "company" && mobile_in_scope(d, &scope)).count() } else { 0 };
+    if not_corporate > 0 {
+        notes.push(format!(
+            "{not_corporate} {} left out because Intune doesn't have {} as corporate. If {} company-owned, change the ownership in Intune (the device's Properties) and run the report again.",
+            if not_corporate == 1 { "phone or tablet was" } else { "phones and tablets were" },
+            if not_corporate == 1 { "it" } else { "them" },
+            if not_corporate == 1 { "it's" } else { "they're" },
+        ));
+    }
+
+    let families: HashSet<&str> = chosen.iter().map(|d| family(platform_of_device(d))).collect();
+    let per_setting = match setting_states_by_device(st, &run, &families).await {
         Ok(m) => m,
         Err(e) if e == "Cancelled" => return Err(e),
         Err(_) => HashMap::new(),
@@ -989,7 +1165,9 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
                 "ownership": match s(d, "managedDeviceOwnerType").as_str() { "company" => "Corporate", "personal" => "Personal (BYOD)", _ => "Unknown" },
                 "compliance": compliance_label(&s(d, "complianceState")),
                 "updates": checks["updates"], "encryption": checks["encryption"], "protection": checks["protection"],
-                "password": checks["password"], "screenlock": checks["screenlock"],
+                "password": checks["password"], "screenlock": checks["screenlock"], "integrity": checks[INTEGRITY],
+                "mobile": is_mobile_platform(platform_of_device(d)), "model": format!("{} {}", s(d, "manufacturer"), s(d, "model")).trim().to_string(),
+                "patchLevel": s(d, "androidSecurityPatchLevel"),
                 "encryptedNow": match d["isEncrypted"].as_bool() { Some(true) => "Encrypted", Some(false) => "Not encrypted", None => "Unknown" },
                 "issues": issues.join("; "),
                 "policies": applied.join("; "),
@@ -1003,11 +1181,16 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     }
     if not_evaluated > 0 {
         notes.push(format!(
-            "{not_evaluated} {} been evaluated against a Windows or macOS compliance policy yet (Intune only lists the Default policy). Sync from Intune, wait for the check-in, and run the report again.",
+            "{not_evaluated} {} been evaluated against a compliance policy for its platform yet (Intune only lists the Default policy). Check that one is assigned, sync from Intune, wait for the check-in, and run the report again.",
             if not_evaluated == 1 { "device hasn't" } else { "devices haven't" }
         ));
     }
+    let rooted = chosen.iter().filter(|d| jailbroken(d) == Some(true)).count();
+    if rooted > 0 {
+        notes.push(format!("{rooted} {} being jailbroken or rooted. Look at {} first.", if rooted == 1 { "device reports" } else { "devices report" }, if rooted == 1 { "it" } else { "those" }));
+    }
     for (id, label, _) in CHECKS {
+        let label = if id == "encryption" && !chosen.iter().any(|d| is_computer(d)) { "Encryption" } else { label };
         let n = not_checked.get(id).copied().unwrap_or(0);
         if n > 0 && n == rows.len() {
             notes.push(format!("{label} isn't checked by any compliance policy that applies to these devices, so Intune can't report on it. Add it to the compliance policy to include it."));
@@ -1025,7 +1208,8 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         "readAs": policies.iter().map(|(id, p)| json!({ "id": id, "name": p.name, "platform": p.platform, "settings": p.settings.iter().map(|(k, v)| json!([k, v])).collect::<Vec<_>>() })).collect::<Vec<_>>(),
         "devices": chosen.iter().zip(states.iter()).map(|(d, pol)| json!({
             "id": s(d, "id"), "deviceName": s(d, "deviceName"), "operatingSystem": s(d, "operatingSystem"), "osVersion": s(d, "osVersion"),
-            "complianceState": s(d, "complianceState"), "isEncrypted": d["isEncrypted"], "lastSyncDateTime": d["lastSyncDateTime"],
+            "complianceState": s(d, "complianceState"), "isEncrypted": d["isEncrypted"], "deviceEnrollmentType": d["deviceEnrollmentType"], "jailBroken": d["jailBroken"],
+            "androidSecurityPatchLevel": d["androidSecurityPatchLevel"], "lastSyncDateTime": d["lastSyncDateTime"],
             "policyStates": pol, "perSetting": per_setting.get(&s(d, "id")), "settingsReport": report_raw.get(&s(d, "id")),
         })).collect::<Vec<_>>(),
         "perSettingDevices": per_setting.len(),
@@ -1163,7 +1347,8 @@ mod tests {
         // A Windows device never picks up the macOS policy.
         let win = json!({ "operatingSystem": "Windows", "osVersion": "10.0.26300.1", "complianceState": "compliant" });
         let (c, _, applied) = evaluate(&win, &s_na, &mac_policy(), None);
-        assert_eq!(c["password"], NO_OWN_POLICY);
+        assert_eq!(c["password"], "Not evaluated: no Windows compliance policy reported for this device yet");
+        assert_eq!(c[INTEGRITY], NOT_APPLICABLE);
         assert_eq!(applied, ["Default Device Compliance Policy (Compliant)"]);
     }
 
@@ -1200,6 +1385,7 @@ mod tests {
         assert_eq!(version_below("15.0", "15.0"), Some(false));
         assert_eq!(version_below("10.0.26100.2314", "10.0.22631.0"), Some(false));
         assert_eq!(version_below("", "15.0"), None);
+        assert_eq!(version_below("14", "14.0"), Some(false));
     }
 
     #[test]
@@ -1225,5 +1411,85 @@ mod tests {
         let (c, issues, _) = evaluate(&d, &states("error"), &mac_policy(), Some(&per));
         assert!(c["password"].starts_with("Not compliant: "), "{}", c["password"]);
         assert!(issues.iter().all(|i| !i.contains("reported an error evaluating this policy")), "{issues:?}");
+    }
+
+    fn android_policies() -> HashMap<String, Policy> {
+        let owner = json!({ "@odata.type": "#microsoft.graph.androidDeviceOwnerCompliancePolicy", "id": "p-do", "displayName": "CP-Corp-Android",
+            "osMinimumVersion": "14.0", "minAndroidSecurityPatchLevel": "2026-09-01", "passwordRequired": true, "passwordRequiredType": "numericComplex",
+            "passwordMinutesOfInactivityBeforeLock": 5, "storageRequireEncryption": true, "securityBlockJailbrokenDevices": true,
+            "deviceThreatProtectionRequiredSecurityLevel": "unavailable", "advancedThreatProtectionRequiredSecurityLevel": "notSet" });
+        let work = json!({ "@odata.type": "#microsoft.graph.androidWorkProfileCompliancePolicy", "id": "p-wp", "displayName": "CP-BYOD-Android",
+            "requiredPasswordComplexity": "none", "workProfileRequirePassword": true, "securityRequireVerifyApps": true });
+        HashMap::from([("p-do".to_string(), read_policy(&owner)), ("p-wp".to_string(), read_policy(&work))])
+    }
+    fn android(extra: Value) -> Value {
+        let mut d = json!({ "operatingSystem": "Android", "osVersion": "14", "deviceEnrollmentType": "androidEnterpriseFullyManaged", "complianceState": "noncompliant",
+            "isEncrypted": true, "jailBroken": "False", "androidSecurityPatchLevel": "2026-10-05" });
+        d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        d
+    }
+
+    #[test]
+    fn corporate_android_checks() {
+        let pols = android_policies();
+        assert!(pols["p-do"].settings.iter().all(|(k, _)| !k.contains("threat")));
+        assert_eq!(pols["p-wp"].settings.len(), 2);
+        // The personal work profile policy is listed as not applicable, and must not be picked up.
+        let st = vec![json!({ "id": "p-do", "displayName": "CP-Corp-Android", "state": "nonCompliant" }), json!({ "id": "p-wp", "displayName": "CP-BYOD-Android", "state": "notApplicable" })];
+        let (c, _, applied) = evaluate(&android(json!({})), &st, &pols, None);
+        assert_eq!(applied, ["CP-Corp-Android (Not compliant)"]);
+        assert_eq!(c["updates"], "Compliant");
+        assert_eq!(c["encryption"], "Compliant");
+        assert_eq!(c[INTEGRITY], "Compliant");
+        assert_eq!(c["protection"], "Not checked by policy");
+        assert!(c["password"].starts_with("Unknown: CP-Corp-Android is not compliant"));
+
+        let (c, issues, _) = evaluate(&android(json!({ "androidSecurityPatchLevel": "2026-03-01", "jailBroken": "True" })), &st, &pols, None);
+        assert_eq!(c["updates"], "Not compliant: Android security patch 2026-03-01 is older than the minimum 2026-09-01");
+        assert_eq!(c[INTEGRITY], "Not compliant: Jailbroken or rooted");
+        assert_eq!(issues.len(), 2);
+        // No patch level reported: can't say it passes.
+        let (c, _, _) = evaluate(&android(json!({ "androidSecurityPatchLevel": "" })), &st, &pols, None);
+        assert!(c["updates"].starts_with("Unknown"));
+
+        let per = HashMap::from([("passwordrequiredtype".to_string(), vec!["nonCompliant".to_string()])]);
+        let (c, _, _) = evaluate(&android(json!({})), &st, &pols, Some(&per));
+        assert_eq!(c["password"], "Not compliant: Password not complex enough");
+
+        let only_default = vec![json!({ "id": "p-def", "displayName": "Default Device Compliance Policy", "state": "compliant" })];
+        let (c, _, _) = evaluate(&android(json!({ "complianceState": "compliant" })), &only_default, &pols, None);
+        assert_eq!(c["password"], "Not evaluated: no Android compliance policy reported for this device yet");
+    }
+
+    #[test]
+    fn corporate_ios_checks() {
+        let p = json!({ "@odata.type": "#microsoft.graph.iosCompliancePolicy", "id": "p-ios", "displayName": "CP-Corp-iOS", "osMinimumVersion": "26.1",
+            "osMinimumBuildVersion": null, "passcodeRequired": true, "passcodeMinimumLength": 6, "passcodeMinutesOfInactivityBeforeLock": 0, "restrictedApps": [] });
+        let pols = HashMap::from([("p-ios".to_string(), read_policy(&p))]);
+        let st = vec![json!({ "id": "p-ios", "displayName": "CP-Corp-iOS", "state": "nonCompliant" })];
+        let d = json!({ "operatingSystem": "iOS", "osVersion": "18.6.2", "complianceState": "noncompliant", "isEncrypted": true, "jailBroken": "False" });
+        let per = HashMap::from([("passcoderequired".to_string(), vec!["compliant".to_string()])]);
+        let (c, issues, _) = evaluate(&d, &st, &pols, Some(&per));
+        assert_eq!(c["updates"], "Not compliant: OS 18.6.2 is below the minimum 26.1");
+        assert_eq!(c["password"], "Compliant");
+        assert_eq!(c["encryption"], IOS_ENCRYPTION);
+        assert!(c["screenlock"].starts_with("Unknown"));
+        assert_eq!(c[INTEGRITY], "Not checked by policy (device reports not jailbroken or rooted)");
+        assert_eq!(issues, ["OS 18.6.2 is below the minimum 26.1"]);
+        let (c, _, _) = evaluate(&json!({ "operatingSystem": "iPadOS", "jailBroken": "True", "isEncrypted": false }), &st, &pols, None);
+        assert!(c[INTEGRITY].starts_with("Review: "));
+        assert!(c["encryption"].starts_with("Review: "));
+    }
+
+    #[test]
+    fn corporate_scopes_and_platforms() {
+        let d = |os: &str| json!({ "operatingSystem": os });
+        assert!(mobile_in_scope(&d("Android"), "corporate-mobile") && mobile_in_scope(&d("iPadOS"), "corporate-mobile"));
+        assert!(!mobile_in_scope(&d("Windows"), "corporate-mobile") && !mobile_in_scope(&d("macOS"), "corporate-ios"));
+        assert!(mobile_in_scope(&d("AndroidEnterprise"), "corporate-android") && !mobile_in_scope(&d("iOS"), "corporate-android"));
+        assert_eq!(setting_family(&json!({ "setting": "IosCompliancePolicy.PasscodeRequired" })), "ios");
+        assert_eq!(setting_family(&json!({ "setting": "AndroidDeviceOwnerCompliancePolicy.PasswordRequired" })), "android");
+        assert_eq!(setting_family(&json!({ "setting": "DefaultDeviceCompliancePolicy.RequireRemainContact" })), "");
+        assert_eq!(platform_of_policy("#microsoft.graph.macOSCompliancePolicy"), "macos");
     }
 }

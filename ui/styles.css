@@ -302,6 +302,7 @@ kbd { font-family: var(--mono); font-size: 11px; padding: 2px 7px; border-radius
 .dropzone span { color: var(--muted); font-size: 12.5px; }
 
 .seg { display: inline-flex; padding: 3px; border-radius: 11px; background: var(--surface-2); border: 1px solid var(--border); gap: 2px; }
+.seg[hidden] { display: none; }
 .seg button { border: none; background: none; padding: 7px 16px; border-radius: 8px; cursor: pointer; color: var(--muted); font-weight: 600; font-size: 13px; display: inline-flex; gap: 6px; align-items: center; }
 .seg button.active { background: var(--surface); color: var(--text); box-shadow: 0 1px 3px rgba(0, 0, 0, .2); }
 .seg.sm button { padding: 4px 10px; font-size: 12px; }
