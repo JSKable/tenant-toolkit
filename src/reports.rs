@@ -434,6 +434,7 @@ const NOT_APPLICABLE: &str = "Doesn't apply to computers";
 const IOS_ENCRYPTION: &str = "Built in: iPhone and iPad storage is always encrypted";
 
 /// Settings of the built-in Default Device Compliance Policy, which fail a device for reasons outside the five checks.
+const DEFAULT_POLICY: &str = "Default Device Compliance Policy";
 const DEFAULT_POLICY_KEYS: [&str; 4] = ["requireremaincontact", "hascompliancepolicy", "requiredeviceinventory", "requireuserexistence"];
 
 /// Starts the result of every check when only the Default policy was reported for a device.
@@ -451,7 +452,32 @@ fn check_of(key: &str) -> Option<&'static str> {
 fn setting_key(v: &Value) -> String {
     let raw = s(v, "setting");
     let raw = if raw.is_empty() { s(v, "settingName") } else { raw };
-    raw.rsplit('.').next().unwrap_or("").to_lowercase()
+    let key = raw.rsplit('.').next().unwrap_or("").to_lowercase();
+    // The built-in policy's settings can come back under the names the Intune portal shows.
+    match key.replace(' ', "").as_str() {
+        "isactive" => "requireremaincontact".into(),
+        "hasacompliancepolicyassigned" => "hascompliancepolicy".into(),
+        "enrolleduserexists" => "requireuserexistence".into(),
+        _ => key,
+    }
+}
+
+/// Why the built-in Default policy failed a device, when Intune doesn't say. It only checks three
+/// things, so what the device record shows usually points to one of them.
+fn default_policy_reason(device: &Value, own_policy: bool) -> String {
+    if let Some(when) = inactive_since(device) {
+        return format!("Hasn't checked in with Intune since {when}");
+    }
+    if !own_policy {
+        return format!("Likely reason: no {} compliance policy is assigned (it failed Intune's built-in policy)", platform_label(platform_of_device(device)));
+    }
+    "Failed Intune's built-in policy: it's inactive, has no policy assigned or its enrolled user no longer exists, but Intune doesn't say which".into()
+}
+
+/// The last check-in date, if it's longer ago than Intune's default 30-day limit.
+fn inactive_since(device: &Value) -> Option<String> {
+    let last = s(device, "lastSyncDateTime").parse::<chrono::DateTime<Utc>>().ok()?;
+    ((Utc::now() - last).num_days() >= 30).then(|| last.format("%-d %b %Y").to_string())
 }
 
 fn setting_label(key: &str) -> String {
@@ -505,6 +531,9 @@ fn setting_label(key: &str) -> String {
         "passwordpreviouspasswordblockcount" | "passwordpreviouspasswordcounttoblock" => "Password reuse not blocked".into(),
         "passwordminutesofinactivitybeforelock" => "Screen lock timeout too long".into(),
         "passwordrequiredtounlockfromidle" => "No password after idle".into(),
+        "securebootenabled" => "Secure Boot off".into(),
+        "tpmrequired" => "No TPM found".into(),
+        "codeintegrityenabled" => "Code integrity off".into(),
         "requireremaincontact" => "Hasn't checked in with Intune for too long".into(),
         "hascompliancepolicy" | "requiredeviceinventory" => "No compliance policy assigned".into(),
         "requireuserexistence" => "Enrolled user no longer exists".into(),
@@ -698,7 +727,7 @@ fn evaluate(
         .collect();
     // A device compliant overall passes all its policies, whatever Intune's per-policy result says so far.
     let device_ok = s(device, "complianceState") == "compliant";
-    let policy_list: Vec<String> = applied
+    let mut policy_list: Vec<String> = applied
         .iter()
         .map(|(st, _)| {
             // An error or conflict is still shown: Intune hasn't actually evaluated that policy.
@@ -707,7 +736,18 @@ fn evaluate(
             format!("{} ({label})", s(st, "displayName"))
         })
         .collect();
+    // Intune lists a policy once per signed-in user.
+    let mut listed = HashSet::new();
+    policy_list.retain(|p| listed.insert(p.clone()));
 
+    // Windows measures BitLocker at startup, so an encrypted device can fail until it restarts.
+    let fail_label = |k: &str| {
+        if k == "bitlockerenabled" && device["isEncrypted"].as_bool() == Some(true) {
+            "BitLocker check failed but the device reports encrypted (restart it, then sync)".to_string()
+        } else {
+            setting_label(k)
+        }
+    };
     let mut results = HashMap::new();
     let mut issues: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut explained_policies: HashSet<String> = HashSet::new();
@@ -768,9 +808,9 @@ fn evaluate(
             .map(|m| mine.iter().filter_map(|(k, _, _, _)| m.get(*k).map(|v| v.iter().map(move |st| (*k, st)))).flatten().collect())
             .unwrap_or_default();
         let failing: std::collections::BTreeSet<String> =
-            per_setting.iter().filter(|(_, st)| matches!(st.as_str(), "nonCompliant" | "conflict")).map(|(k, _)| setting_label(k)).collect();
+            per_setting.iter().filter(|(_, st)| matches!(st.as_str(), "nonCompliant" | "conflict")).map(|(k, _)| fail_label(k)).collect();
         let errored: std::collections::BTreeSet<String> =
-            per_setting.iter().filter(|(_, st)| st.as_str() == "error").map(|(k, _)| setting_label(k)).filter(|l| !failing.contains(l)).collect();
+            per_setting.iter().filter(|(_, st)| st.as_str() == "error").map(|(k, _)| fail_label(k)).filter(|l| !failing.contains(l)).collect();
         if !failing.is_empty() || !errored.is_empty() {
             for (_, _, _, pname) in &mine {
                 explained_policies.insert(pname.clone());
@@ -853,16 +893,36 @@ fn evaluate(
     if let Some(m) = setting_states {
         for k in DEFAULT_POLICY_KEYS {
             if m.get(k).is_some_and(|v| v.iter().any(|st| bad_state(st))) {
-                issues.insert(setting_label(k));
-                explained_policies.insert("Default Device Compliance Policy".to_string());
+                issues.insert(match inactive_since(device) {
+                    Some(when) if k == "requireremaincontact" => format!("Hasn't checked in with Intune since {when}"),
+                    _ => setting_label(k),
+                });
+                explained_policies.insert(DEFAULT_POLICY.to_string());
             }
         }
     }
+    // Failing settings outside the checks, such as Secure Boot.
+    for (k, v) in setting_states.into_iter().flatten().filter(|(k, _)| !device_ok && check_of(k).is_none() && !DEFAULT_POLICY_KEYS.contains(&k.as_str())) {
+        if v.iter().any(|st| matches!(st.as_str(), "nonCompliant" | "conflict")) {
+            issues.insert(setting_label(k));
+        } else if v.iter().any(|st| st == "error") {
+            issues.insert(format!("{} (Intune reported an error checking this)", setting_label(k)));
+        }
+    }
     // Policies that fail for a reason none of the checks explains (none, if the device is compliant).
-    for (st, _) in &applied {
+    // The Default policy goes last, to see whether anything else explains the failure.
+    let (own_states, default_states): (Vec<_>, Vec<_>) = applied.iter().partition(|(st, _)| s(st, "displayName") != DEFAULT_POLICY);
+    for (st, _) in own_states.into_iter().chain(default_states) {
         let name = s(st, "displayName");
+        // Intune keeps a Default policy result per user who has signed in. On a device that's checking
+        // in and fails for another reason, an old one of those isn't worth reporting.
+        if name == DEFAULT_POLICY && !issues.is_empty() && (s(st, "state") != "nonCompliant" || inactive_since(device).is_none()) {
+            continue;
+        }
         if !device_ok && bad_state(&s(st, "state")) && !explained_policies.contains(&name) {
-            issues.insert(if s(st, "state") == "nonCompliant" {
+            issues.insert(if name == DEFAULT_POLICY && s(st, "state") == "nonCompliant" {
+                default_policy_reason(device, applied.iter().any(|(_, pol)| pol.is_some_and(|p| !platform.is_empty() && family(p.platform) == family(platform))))
+            } else if s(st, "state") == "nonCompliant" {
                 format!("{name}: not compliant")
             } else {
                 format!("{name}: Intune reported an error evaluating this policy")
@@ -968,17 +1028,21 @@ async fn report_settings(st: &AppState, device_id: &str, policy_ids: &[String]) 
     (per, raw)
 }
 
-/// The own-platform policies that didn't pass, worth asking the reporting API about.
+/// The policies that didn't pass, worth asking the reporting API about: the device's own platform's,
+/// then the built-in Default policy (which isn't in the policy list).
 fn failing_policy_ids(device: &Value, states: &[Value], policies: &HashMap<String, Policy>) -> Vec<String> {
     if s(device, "complianceState") == "compliant" {
         return vec![];
     }
     let platform = platform_of_device(device);
-    states
-        .iter()
-        .filter(|st| bad_state(&s(st, "state")))
+    // Intune lists a policy once per signed-in user; asking once is enough.
+    let mut asked = HashSet::new();
+    let failing = || states.iter().filter(|st| bad_state(&s(st, "state")));
+    failing()
         .filter(|st| policies.get(&s(st, "id")).is_some_and(|p| family(p.platform) == family(platform)))
+        .chain(failing().filter(|st| s(st, "displayName") == DEFAULT_POLICY))
         .map(|st| s(st, "id"))
+        .filter(|id| asked.insert(id.clone()))
         .collect()
 }
 
@@ -1033,6 +1097,29 @@ pub(crate) async fn device_checks(st: &AppState, device: &Value, states: &[Value
     })
 }
 
+/// Old Intune records of devices that have since been enrolled again: (old index, current index).
+/// Matches on serial number and platform, and only when the old record's last check-in was before
+/// the current one was enrolled, so two records that are both in use are left alone.
+fn superseded(devices: &[Value]) -> Vec<(usize, usize)> {
+    let time = |d: &Value, k: &str| s(d, k).parse::<chrono::DateTime<Utc>>().ok();
+    let mut by_serial: HashMap<(String, &str), Vec<usize>> = HashMap::new();
+    for (i, d) in devices.iter().enumerate() {
+        let serial = s(d, "serialNumber").trim().to_uppercase();
+        let usable = serial.len() >= 5 && !serial.contains(' ') && serial.chars().any(|c| c != '0') && !matches!(serial.as_str(), "UNKNOWN" | "DEFAULTSTRING");
+        if usable {
+            by_serial.entry((serial, family(platform_of_device(d)))).or_default().push(i);
+        }
+    }
+    let mut out = Vec::new();
+    for group in by_serial.values().filter(|g| g.len() > 1) {
+        let Some(&current) = group.iter().max_by_key(|&&i| time(&devices[i], "lastSyncDateTime")) else { continue };
+        let Some(enrolled) = time(&devices[current], "enrolledDateTime") else { continue };
+        out.extend(group.iter().filter(|&&i| i != current && time(&devices[i], "lastSyncDateTime").is_some_and(|t| t < enrolled)).map(|&i| (i, current)));
+    }
+    out.sort();
+    out
+}
+
 /// Whether a phone or tablet is one the corporate scope asks for.
 fn mobile_in_scope(d: &Value, scope: &str) -> bool {
     let platform = platform_of_device(d);
@@ -1051,7 +1138,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     let st: &AppState = &state;
     let run = Run::new(&app, "checks");
     run.progress("Reading devices and compliance policies…");
-    let sel = "id,deviceName,userPrincipalName,userDisplayName,serialNumber,operatingSystem,osVersion,complianceState,isEncrypted,lastSyncDateTime,managedDeviceOwnerType,joinType,model,manufacturer,deviceEnrollmentType,jailBroken,androidSecurityPatchLevel";
+    let sel = "id,deviceName,userPrincipalName,userDisplayName,serialNumber,operatingSystem,osVersion,complianceState,isEncrypted,lastSyncDateTime,managedDeviceOwnerType,joinType,model,manufacturer,deviceEnrollmentType,jailBroken,androidSecurityPatchLevel,enrolledDateTime";
     let devices_path = format!("{BETA}{DEVICES}?$select={sel}&$top=1000");
     // Beta: v1.0 leaves out the Defender, antivirus and firewall settings of Windows policies.
     let policies_path = format!("{BETA}/deviceManagement/deviceCompliancePolicies?$top=999");
@@ -1071,19 +1158,39 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     };
     let total = devices.len();
     let personal = |d: &Value| s(d, "managedDeviceOwnerType") == "personal";
-    let mut chosen: Vec<&Value> = devices
+    let in_scope = |d: &Value| match scope.as_str() {
+        "personal" => personal(d),
+        "computers" => is_computer(d),
+        "corporate-mobile" | "corporate-android" | "corporate-ios" => s(d, "managedDeviceOwnerType") == "company" && mobile_in_scope(d, &scope),
+        _ => personal(d) && is_computer(d),
+    };
+    // Leave out old records of devices that were enrolled again: their failures aren't real.
+    let old_records = superseded(&devices);
+    let old_ids: HashSet<usize> = old_records.iter().map(|(old, _)| *old).collect();
+    let duplicates: Vec<Value> = old_records
         .iter()
-        .filter(|d| match scope.as_str() {
-            "personal" => personal(d),
-            "computers" => is_computer(d),
-            "corporate-mobile" | "corporate-android" | "corporate-ios" => s(d, "managedDeviceOwnerType") == "company" && mobile_in_scope(d, &scope),
-            _ => personal(d) && is_computer(d),
+        .filter(|(old, _)| in_scope(&devices[*old]))
+        .map(|&(old, current)| {
+            let (o, c) = (&devices[old], &devices[current]);
+            json!({
+                "deviceName": s(o, "deviceName"), "serialNumber": s(o, "serialNumber"), "primaryUser": s(o, "userDisplayName"), "primaryUserUpn": s(o, "userPrincipalName"),
+                "id": s(o, "id"), "enrolled": o["enrolledDateTime"], "lastCheckIn": o["lastSyncDateTime"],
+                "currentName": s(c, "deviceName"), "currentUser": s(c, "userDisplayName"), "currentId": s(c, "id"),
+                "currentEnrolled": c["enrolledDateTime"], "currentLastCheckIn": c["lastSyncDateTime"],
+            })
         })
         .collect();
+    if !duplicates.is_empty() {
+        notes.push(format!(
+            "{} left out: the same device (by serial number) was enrolled again later. See Old records to clean up, and check the device ID before deleting one, because the names can be identical.",
+            if duplicates.len() == 1 { "One old Intune record was".to_string() } else { format!("{} old Intune records were", duplicates.len()) }
+        ));
+    }
+    let mut chosen: Vec<&Value> = devices.iter().enumerate().filter(|(i, d)| !old_ids.contains(i) && in_scope(d)).map(|(_, d)| d).collect();
     chosen.sort_by_key(|d| s(d, "deviceName").to_lowercase());
 
     // Phones enrolled through Company Portal start out as personal, which would otherwise leave them out unnoticed.
-    let not_corporate = if scope.starts_with("corporate-") { devices.iter().filter(|d| s(d, "managedDeviceOwnerType") != "company" && mobile_in_scope(d, &scope)).count() } else { 0 };
+    let not_corporate = if scope.starts_with("corporate-") { devices.iter().enumerate().filter(|(i, d)| !old_ids.contains(i) && s(d, "managedDeviceOwnerType") != "company" && mobile_in_scope(d, &scope)).count() } else { 0 };
     if not_corporate > 0 {
         notes.push(format!(
             "{not_corporate} {} left out because Intune doesn't have {} as corporate. If {} company-owned, change the ownership in Intune (the device's Properties) and run the report again.",
@@ -1101,7 +1208,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     };
 
     let mut states: Vec<Option<Vec<Value>>> = Vec::with_capacity(chosen.len());
-    let mut failed = 0;
+    let mut read_error = String::new();
     for (i, chunk) in chosen.chunks(100).enumerate() {
         run.check()?;
         run.progress(format!("Reading each device's policy results: {} of {} devices", (i * 100).min(chosen.len()), chosen.len()));
@@ -1110,11 +1217,27 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
             if r.ok() {
                 states.push(Some(r.body["value"].as_array().cloned().unwrap_or_default()));
             } else {
-                failed += 1;
                 states.push(None);
             }
         }
     }
+    // Intune sometimes fails a few of these in a batch: ask again, one at a time.
+    let missed: Vec<usize> = (0..states.len()).filter(|&i| states[i].is_none()).collect();
+    for (n, &i) in missed.iter().enumerate() {
+        run.check()?;
+        run.progress(format!("Trying again for devices Intune didn't answer for: {} of {}", n + 1, missed.len()));
+        match graph::get(st, &format!("{DEVICES}/{}/deviceCompliancePolicyStates", seg(&s(chosen[i], "id")))).await {
+            Ok(v) => states[i] = Some(v["value"].as_array().cloned().unwrap_or_default()),
+            Err(e) => {
+                read_error = e;
+                // Every one failing means it isn't a passing fault, so don't keep a big tenant waiting.
+                if n >= 9 && missed[..=n].iter().all(|&j| states[j].is_none()) {
+                    break;
+                }
+            }
+        }
+    }
+    let unread: Vec<String> = chosen.iter().zip(states.iter()).filter(|(_, x)| x.is_none()).map(|(d, _)| s(d, "deviceName")).collect();
     run.check()?;
 
     // Ask Intune's reporting API which settings failed, for devices whose policy didn't pass.
@@ -1126,6 +1249,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         .filter_map(|(d, pol)| pol.as_ref().map(|p| (s(d, "id"), failing_policy_ids(d, p, &policies))))
         .filter(|(_, ids)| !ids.is_empty())
         .collect();
+    let mut any_answer = false;
     for (i, (did, ids)) in todo.iter().enumerate() {
         run.check()?;
         run.progress(format!("Reading which settings failed: {} of {} devices", i + 1, todo.len()));
@@ -1135,8 +1259,9 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
             per_setting.entry(did.clone()).or_default().entry(k).or_default().extend(v);
         }
         report_raw.insert(did.clone(), raw);
+        any_answer |= !gave_up;
         // If the API isn't available in this tenant, don't ask for every device.
-        if gave_up && i == 0 {
+        if !any_answer && i >= 2 {
             break;
         }
     }
@@ -1149,7 +1274,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         .map(|(d, pol)| {
             let (checks, issues, applied) = match pol {
                 Some(p) => evaluate(d, p, &policies, per_setting.get(&s(d, "id"))),
-                None => (CHECKS.iter().map(|(id, _, _)| (*id, "Couldn't read".to_string())).collect(), vec![], vec![]),
+                None => (CHECKS.iter().map(|(id, _, _)| (*id, "Couldn't read".to_string())).collect(), if s(d, "complianceState") == "compliant" { vec![] } else { vec!["Intune wouldn't return this device's policy results".to_string()] }, vec![]),
             };
             if checks.values().any(|v| v.starts_with(NO_OWN_POLICY)) {
                 not_evaluated += 1;
@@ -1169,6 +1294,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
                 "mobile": is_mobile_platform(platform_of_device(d)), "model": format!("{} {}", s(d, "manufacturer"), s(d, "model")).trim().to_string(),
                 "patchLevel": s(d, "androidSecurityPatchLevel"),
                 "encryptedNow": match d["isEncrypted"].as_bool() { Some(true) => "Encrypted", Some(false) => "Not encrypted", None => "Unknown" },
+                "noPolicy": checks.values().any(|v| v.starts_with(NO_OWN_POLICY) || v.starts_with("No compliance policy applies")),
                 "issues": issues.join("; "),
                 "policies": applied.join("; "),
                 "lastCheckIn": d["lastSyncDateTime"],
@@ -1176,13 +1302,17 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         })
         .collect();
 
-    if failed > 0 {
-        notes.push(format!("Couldn't read the compliance results of {failed} devices."));
+    if !unread.is_empty() {
+        let shown = unread.iter().take(15).cloned().collect::<Vec<_>>().join(", ");
+        let more = if unread.len() > 15 { format!(" and {} more", unread.len() - 15) } else { String::new() };
+        notes.push(format!("Intune wouldn't return the policy results of {}: {shown}{more}. It said: {read_error}", if unread.len() == 1 { "one device".to_string() } else { format!("{} devices", unread.len()) }));
     }
     if not_evaluated > 0 {
         notes.push(format!(
-            "{not_evaluated} {} been evaluated against a compliance policy for its platform yet (Intune only lists the Default policy). Check that one is assigned, sync from Intune, wait for the check-in, and run the report again.",
-            if not_evaluated == 1 { "device hasn't" } else { "devices haven't" }
+            "{not_evaluated} {} no result from a compliance policy for {} platform, so passwords, encryption and updates aren't being checked there, even if Intune shows it as compliant. Check that a policy is assigned to {}, then sync and run the report again.",
+            if not_evaluated == 1 { "device has" } else { "devices have" },
+            if not_evaluated == 1 { "its" } else { "their" },
+            if not_evaluated == 1 { "it" } else { "them" }
         ));
     }
     let rooted = chosen.iter().filter(|d| jailbroken(d) == Some(true)).count();
@@ -1216,7 +1346,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
     });
     let who = state.who().await;
     crate::audit::record(&app, &who, "Export compliance checks report", &who.tenant_name, true, &format!("{} of {total} devices ({scope})", rows.len()));
-    Ok(json!({ "rows": rows, "total": total, "notes": notes, "diagnostics": diagnostics }))
+    Ok(json!({ "rows": rows, "total": total, "notes": notes, "duplicates": duplicates, "diagnostics": diagnostics }))
 }
 
 #[cfg(test)]
@@ -1371,7 +1501,7 @@ mod tests {
         let s = vec![json!({ "id": "p-def", "displayName": "Default Device Compliance Policy", "state": "nonCompliant" })];
         let (c, issues, _) = evaluate(&d, &s, &mac_policy(), None);
         assert_eq!(c["updates"], "Not checked by policy");
-        assert_eq!(issues, ["Default Device Compliance Policy: not compliant"]);
+        assert_eq!(issues, ["Likely reason: no matching compliance policy is assigned (it failed Intune's built-in policy)"]);
         let per = HashMap::from([("requireremaincontact".to_string(), vec!["nonCompliant".to_string()])]);
         let (_, issues, _) = evaluate(&d, &s, &mac_policy(), Some(&per));
         assert_eq!(issues, ["Hasn't checked in with Intune for too long"]);
@@ -1482,6 +1612,41 @@ mod tests {
     }
 
     #[test]
+    fn default_policy_failures_say_why() {
+        let pols = android_policies();
+        let st = vec![json!({ "id": "p-def", "displayName": DEFAULT_POLICY, "state": "nonCompliant" }), json!({ "id": "p-do", "displayName": "CP-Corp-Android", "state": "compliant" })];
+        let old = android(json!({ "lastSyncDateTime": "2025-11-03T02:00:00Z" }));
+        assert_eq!(evaluate(&old, &st, &pols, None).1, ["Hasn't checked in with Intune since 3 Nov 2025"]);
+        let now = android(json!({ "lastSyncDateTime": Utc::now().to_rfc3339() }));
+        assert!(evaluate(&now, &st, &pols, None).1[0].ends_with("Intune doesn't say which"));
+        assert_eq!(evaluate(&now, &st[..1], &pols, None).1, ["Likely reason: no Android compliance policy is assigned (it failed Intune's built-in policy)"]);
+        // Intune's own answer wins.
+        let key = setting_key(&json!({ "setting": "Enrolled user exists" }));
+        let per = HashMap::from([(key, vec!["nonCompliant".to_string()])]);
+        assert_eq!(evaluate(&now, &st, &pols, Some(&per)).1, ["Enrolled user no longer exists"]);
+        // The Default policy isn't in the policy list, but is still asked about.
+        assert_eq!(failing_policy_ids(&now, &st, &pols), ["p-def"]);
+    }
+
+    #[test]
+    fn old_records_of_reenrolled_devices() {
+        let d = |serial: &str, enrolled: &str, seen: &str| json!({ "operatingSystem": "Android", "serialNumber": serial, "enrolledDateTime": enrolled, "lastSyncDateTime": seen });
+        let list = [
+            d("RF8Y80ABCDE", "2026-10-29T23:37:17Z", "2026-10-29T23:38:02Z"),
+            d("rf8y80abcde", "2026-10-30T00:18:59Z", "2026-12-23T21:41:58Z"),
+            // Both still checking in after the second was enrolled: not a leftover.
+            d("BOTHLIVE1", "2026-01-01T00:00:00Z", "2026-12-20T00:00:00Z"),
+            d("BOTHLIVE1", "2026-06-01T00:00:00Z", "2026-12-21T00:00:00Z"),
+            // No usable serial.
+            d("", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"),
+            d("", "2026-06-01T00:00:00Z", "2026-12-21T00:00:00Z"),
+            d("000000", "2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"),
+            d("000000", "2026-06-01T00:00:00Z", "2026-12-21T00:00:00Z"),
+        ];
+        assert_eq!(superseded(&list), [(0, 1)]);
+    }
+
+    #[test]
     fn corporate_scopes_and_platforms() {
         let d = |os: &str| json!({ "operatingSystem": os });
         assert!(mobile_in_scope(&d("Android"), "corporate-mobile") && mobile_in_scope(&d("iPadOS"), "corporate-mobile"));
@@ -1491,5 +1656,26 @@ mod tests {
         assert_eq!(setting_family(&json!({ "setting": "AndroidDeviceOwnerCompliancePolicy.PasswordRequired" })), "android");
         assert_eq!(setting_family(&json!({ "setting": "DefaultDeviceCompliancePolicy.RequireRemainContact" })), "");
         assert_eq!(platform_of_policy("#microsoft.graph.macOSCompliancePolicy"), "macos");
+    }
+
+    #[test]
+    fn shared_computer_with_several_user_results() {
+        let p = json!({ "@odata.type": "#microsoft.graph.windows10CompliancePolicy", "id": "p-win", "displayName": "CP-Win", "bitLockerEnabled": true, "secureBootEnabled": true });
+        let pols = HashMap::from([("p-win".to_string(), read_policy(&p))]);
+        let st = |id: &str, name: &str, state: &str| json!({ "id": id, "displayName": name, "state": state });
+        let states = [st("p-def", DEFAULT_POLICY, "error"), st("p-def", DEFAULT_POLICY, "nonCompliant"), st("p-win", "CP-Win", "nonCompliant"), st("p-win", "CP-Win", "nonCompliant")];
+        let d = |seen: String| json!({ "operatingSystem": "Windows", "osVersion": "10.0.26100.1", "complianceState": "noncompliant", "isEncrypted": false, "lastSyncDateTime": seen });
+        let per = HashMap::from([("bitlockerenabled".to_string(), vec!["nonCompliant".to_string(); 2]), ("securebootenabled".to_string(), vec!["nonCompliant".to_string()])]);
+        let active = d(Utc::now().to_rfc3339());
+        let (_, issues, applied) = evaluate(&active, &states, &pols, Some(&per));
+        assert_eq!(issues, ["BitLocker off", "Secure Boot off"]);
+        assert_eq!(applied.len(), 3);
+        assert_eq!(failing_policy_ids(&active, &states, &pols), ["p-win", "p-def"]);
+        let (_, issues, _) = evaluate(&d("2025-08-26T00:00:00Z".into()), &states, &pols, Some(&per));
+        assert_eq!(issues, ["BitLocker off", "Hasn't checked in with Intune since 26 Aug 2025", "Secure Boot off"]);
+        let mut encrypted = active.clone();
+        encrypted["isEncrypted"] = json!(true);
+        let (c, _, _) = evaluate(&encrypted, &states, &pols, Some(&per));
+        assert!(c["encryption"].contains("the device reports encrypted"));
     }
 }
