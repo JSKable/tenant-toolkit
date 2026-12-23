@@ -950,7 +950,10 @@ async fn setting_states_by_device(st: &AppState, run: &Run<'_>, families: &HashS
         .filter(|x| {
             let k = setting_key(x);
             let fam = setting_family(x);
-            (fam.is_empty() || families.contains(fam)) && (check_of(&k).is_some() || DEFAULT_POLICY_KEYS.contains(&k.as_str()))
+            // Nothing to read when Intune counts no devices for a setting (many tenants keep no data here).
+            let counts = ["compliantDeviceCount", "remediatedDeviceCount", "nonCompliantDeviceCount", "errorDeviceCount", "conflictDeviceCount"];
+            let empty = counts.iter().all(|c| x[*c].as_u64() == Some(0));
+            !empty && (fam.is_empty() || families.contains(fam)) && (check_of(&k).is_some() || DEFAULT_POLICY_KEYS.contains(&k.as_str()))
         })
         .collect();
     for (i, sum) in wanted.iter().enumerate() {
@@ -1029,7 +1032,9 @@ async fn report_settings(st: &AppState, device_id: &str, policy_ids: &[String]) 
 }
 
 /// The policies that didn't pass, worth asking the reporting API about: the device's own platform's,
-/// then the built-in Default policy (which isn't in the policy list).
+/// or, if none of those failed, the built-in Default policy (which isn't in the policy list).
+/// A device that has stopped checking in explains a Default policy failure by itself.
+/// Each one is a separate request to an API with a low limit, so only what's needed is asked.
 fn failing_policy_ids(device: &Value, states: &[Value], policies: &HashMap<String, Policy>) -> Vec<String> {
     if s(device, "complianceState") == "compliant" {
         return vec![];
@@ -1038,12 +1043,15 @@ fn failing_policy_ids(device: &Value, states: &[Value], policies: &HashMap<Strin
     // Intune lists a policy once per signed-in user; asking once is enough.
     let mut asked = HashSet::new();
     let failing = || states.iter().filter(|st| bad_state(&s(st, "state")));
-    failing()
+    let own: Vec<String> = failing()
         .filter(|st| policies.get(&s(st, "id")).is_some_and(|p| family(p.platform) == family(platform)))
-        .chain(failing().filter(|st| s(st, "displayName") == DEFAULT_POLICY))
         .map(|st| s(st, "id"))
         .filter(|id| asked.insert(id.clone()))
-        .collect()
+        .collect();
+    if !own.is_empty() || inactive_since(device).is_some() {
+        return own;
+    }
+    failing().filter(|st| s(st, "displayName") == DEFAULT_POLICY && s(st, "state") == "nonCompliant").map(|st| s(st, "id")).take(1).collect()
 }
 
 /// The checks for one device, for its device page: the same logic as the report,
@@ -1231,7 +1239,7 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
             Err(e) => {
                 read_error = e;
                 // Every one failing means it isn't a passing fault, so don't keep a big tenant waiting.
-                if n >= 9 && missed[..=n].iter().all(|&j| states[j].is_none()) {
+                if graph::is_throttled(&read_error) || n >= 9 && missed[..=n].iter().all(|&j| states[j].is_none()) {
                     break;
                 }
             }
@@ -1250,10 +1258,12 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         .filter(|(_, ids)| !ids.is_empty())
         .collect();
     let mut any_answer = false;
+    let mut throttled = false;
     for (i, (did, ids)) in todo.iter().enumerate() {
         run.check()?;
         run.progress(format!("Reading which settings failed: {} of {} devices", i + 1, todo.len()));
         let (more, raw) = report_settings(st, did, ids).await;
+        throttled = raw.iter().any(|r| r["error"].as_str().is_some_and(graph::is_throttled));
         let gave_up = raw.iter().any(|r| r.get("error").is_some()) && more.is_empty();
         for (k, v) in more {
             per_setting.entry(did.clone()).or_default().entry(k).or_default().extend(v);
@@ -1261,9 +1271,12 @@ pub async fn compliance_checks_report(app: AppHandle, state: State<'_, AppState>
         report_raw.insert(did.clone(), raw);
         any_answer |= !gave_up;
         // If the API isn't available in this tenant, don't ask for every device.
-        if !any_answer && i >= 2 {
+        if throttled || !any_answer && i >= 2 {
             break;
         }
+    }
+    if throttled {
+        notes.push("Microsoft limited the app's requests partway through, so some reasons are less specific than usual. Wait 15 minutes and run the report again.".into());
     }
 
     let mut not_checked: HashMap<&str, usize> = HashMap::new();
@@ -1626,6 +1639,7 @@ mod tests {
         assert_eq!(evaluate(&now, &st, &pols, Some(&per)).1, ["Enrolled user no longer exists"]);
         // The Default policy isn't in the policy list, but is still asked about.
         assert_eq!(failing_policy_ids(&now, &st, &pols), ["p-def"]);
+        assert!(failing_policy_ids(&old, &st, &pols).is_empty());
     }
 
     #[test]
@@ -1670,7 +1684,7 @@ mod tests {
         let (_, issues, applied) = evaluate(&active, &states, &pols, Some(&per));
         assert_eq!(issues, ["BitLocker off", "Secure Boot off"]);
         assert_eq!(applied.len(), 3);
-        assert_eq!(failing_policy_ids(&active, &states, &pols), ["p-win", "p-def"]);
+        assert_eq!(failing_policy_ids(&active, &states, &pols), ["p-win"]);
         let (_, issues, _) = evaluate(&d("2025-08-26T00:00:00Z".into()), &states, &pols, Some(&per));
         assert_eq!(issues, ["BitLocker off", "Hasn't checked in with Intune since 26 Aug 2025", "Secure Boot off"]);
         let mut encrypted = active.clone();

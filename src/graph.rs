@@ -44,6 +44,28 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     headers.get("Retry-After")?.to_str().ok()?.trim().parse().ok()
 }
 
+/// The longest one call waits in total for throttling to clear.
+const MAX_WAIT: u64 = 150;
+const THROTTLED: &str = "Microsoft Graph is throttling requests";
+
+/// How long to wait before trying again, or None if Microsoft asks for longer than is left.
+/// Asking again before the time it gives only extends the throttling.
+fn throttle_wait(retry_after: Option<u64>, attempt: u32, waited: u64) -> Option<u64> {
+    let wait = retry_after.unwrap_or(0).max(2u64.pow(attempt));
+    (waited + wait <= MAX_WAIT).then_some(wait)
+}
+
+fn throttled_message(retry_after: Option<u64>) -> String {
+    match retry_after.filter(|s| *s > 60) {
+        Some(s) => format!("{THROTTLED}. Microsoft asks to wait about {} minutes before trying again.", s.div_ceil(60)),
+        None => format!("{THROTTLED}. Wait a few minutes and try again."),
+    }
+}
+
+pub fn is_throttled(error: &str) -> bool {
+    error.contains(THROTTLED)
+}
+
 pub async fn request(state: &AppState, method: Method, path: &str, body: Option<&Value>, eventual: bool) -> Result<Value, String> {
     request_with(state, method, path, body, eventual, &[]).await
 }
@@ -60,6 +82,7 @@ pub async fn request_with(
     headers: &[(&str, &str)],
 ) -> Result<Value, String> {
     let url = if path.starts_with("https://") { path.to_string() } else { format!("{GRAPH}{path}") };
+    let (mut waited, mut asked) = (0, None);
     for attempt in 0..5u32 {
         let token = access_token(state).await?;
         let mut rb = state.http.request(method.clone(), &url).bearer_auth(&token);
@@ -75,7 +98,9 @@ pub async fn request_with(
         let resp = rb.send().await.map_err(|e| format!("Network error: {e}"))?;
         let status = resp.status().as_u16();
         if matches!(status, 429 | 503 | 504) {
-            let wait = retry_after(resp.headers()).unwrap_or(2u64.pow(attempt)).min(30);
+            asked = retry_after(resp.headers());
+            let Some(wait) = throttle_wait(asked, attempt, waited).filter(|_| attempt < 4) else { break };
+            waited += wait;
             tokio::time::sleep(Duration::from_secs(wait)).await;
             continue;
         }
@@ -86,7 +111,7 @@ pub async fn request_with(
         }
         return Err(error_message(&parsed));
     }
-    Err("Microsoft Graph is throttling requests. Try again shortly.".into())
+    Err(throttled_message(asked))
 }
 
 pub async fn get(state: &AppState, path: &str) -> Result<Value, String> {
@@ -180,6 +205,7 @@ pub async fn batch<F: Fn(usize)>(state: &AppState, items: Vec<BatchItem>, progre
         let chunk_end = (chunk_start + 20).min(items.len());
         let mut pending: Vec<usize> = (chunk_start..chunk_end).collect();
 
+        let mut waited = 0u64;
         for round in 0..5u32 {
             if pending.is_empty() {
                 break;
@@ -236,11 +262,15 @@ pub async fn batch<F: Fn(usize)>(state: &AppState, items: Vec<BatchItem>, progre
             }
             pending = retry;
             if !pending.is_empty() {
-                tokio::time::sleep(Duration::from_secs(wait.min(30))).await;
+                if waited + wait > MAX_WAIT {
+                    break;
+                }
+                waited += wait;
+                tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         }
         for &i in &pending {
-            results[i] = Some(BatchResult { status: 429, body: json!({"error": {"message": "Throttled by Microsoft Graph"}}) });
+            results[i] = Some(BatchResult { status: 429, body: json!({"error": {"message": throttled_message(None)}}) });
         }
         progress(chunk_end);
     }
@@ -253,4 +283,19 @@ pub async fn batch<F: Fn(usize)>(state: &AppState, items: Vec<BatchItem>, progre
 /// Encodes a path segment (UPN, object id).
 pub fn seg(v: &str) -> String {
     urlencoding::encode(v).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_as_long_as_graph_asks() {
+        assert_eq!(throttle_wait(Some(75), 0, 0), Some(75));
+        assert_eq!(throttle_wait(None, 3, 10), Some(8));
+        assert_eq!(throttle_wait(Some(100), 1, 75), None);
+        assert_eq!(throttle_wait(Some(600), 0, 0), None);
+        assert!(throttled_message(Some(600)).contains("about 10 minutes"));
+        assert!(is_throttled(&throttled_message(None)));
+    }
 }
