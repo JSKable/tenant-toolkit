@@ -39,8 +39,9 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 keyring = { version = "3", features = ["apple-native"] }
 
 [profile.release]
-codegen-units = 1
-lto = true
+# Thin LTO and parallel codegen: much quicker release builds for a slightly bigger app.
+codegen-units = 16
+lto = "thin"
 opt-level = "s"
 panic = "abort"
 strip = true
