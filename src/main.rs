@@ -4,7 +4,10 @@
 mod audit;
 mod auth;
 mod commands;
+mod arm;
 mod billing;
+mod breach;
+mod breach_collect;
 mod defender;
 mod devices;
 mod distlists;
@@ -69,6 +72,10 @@ fn main() {
             insights::storage_report,
             defender::defender_vulnerability_report,
             billing::billing_snapshot,
+            breach_collect::breach_ready,
+            breach_collect::breach_report,
+            breach_collect::breach_save_evidence,
+            breach_collect::breach_report_many,
             intune_apps::all_intune_apps,
             intune_apps::managed_play_status,
             intune_apps::managed_play_add,
@@ -83,6 +90,8 @@ fn main() {
             security::security_report,
             session::grant_graph_permission,
             xlsx::save_xlsx,
+            xlsx::pick_folder,
+            xlsx::save_xlsx_to,
             commands::search_users,
             commands::get_user_details,
             commands::search_groups,

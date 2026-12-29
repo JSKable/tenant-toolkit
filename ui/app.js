@@ -413,17 +413,22 @@ function wireFormatChooser(m) {
   });
 }
 const todayLong = () => { const d = new Date(); return `${d.getDate()} ${MONTHS_LONG[d.getMonth()]} ${d.getFullYear()}`; };
+/** A report as a workbook. `internal`: not for the client, so it isn't "Prepared for" them. `keepEmpty`: keep sheets with no rows. */
+function reportBook({ title, summary = [], notes = [], sheets, tenant = app.session?.tenantName || app.session?.tenantId || '', internal = false, keepEmpty = false }) {
+  return { title, subtitle: `${internal ? 'Internal: do not send to client · ' : ''}${tenant} · ${todayLong()}`, preparedFor: internal ? '' : tenant, date: todayLong(), summary, notes, sheets: sheets.filter((s) => keepEmpty || s.rows.length || s === sheets[0]) };
+}
 /**
  * Saves a report table as Excel (with a summary sheet) or CSV, per the chosen format.
  * `rows` hold plain values; `status` lists the columns coloured by result in Excel.
+ * `xlsxOnly`: the report needs all its sheets, so CSV isn't offered.
  */
-function saveReport({ base, title, summary = [], notes = [], sheets }) {
-  if (reportFormat() === 'csv') {
+function saveReport({ base, xlsxOnly = false, ...report }) {
+  const { sheets } = report;
+  if (!xlsxOnly && reportFormat() === 'csv') {
     const s = sheets[0];
     return saveCsv(`${base}.csv`, s.columns, s.rows.map((r) => r.map((c) => csvCell(c))));
   }
-  const tenant = app.session?.tenantName || app.session?.tenantId || '';
-  return saveXlsx(`${base}.xlsx`, { title, subtitle: `${tenant} · ${todayLong()}`, preparedFor: tenant, date: todayLong(), summary, notes, sheets: sheets.filter((s) => s.rows.length || s === sheets[0]) });
+  return saveXlsx(`${base}.xlsx`, reportBook(report));
 }
 function pickFile() {
   return new Promise((resolve) => {
@@ -4281,7 +4286,7 @@ async function runChecksReport(m) {
 
 // ------------------------------------------------------------------ security posture
 const PERMISSION_WHY = {
-  'Policy.Read.All': 'read security defaults and Conditional Access policies',
+  'Policy.Read.All': 'read security defaults, Conditional Access policies and partner settings',
   'Directory.AccessAsUser.All': 'disable and delete Entra device records as you (your admin role still decides what you can change)',
   'Reports.Read.All': 'read Microsoft 365 usage reports (mailbox and OneDrive sizes)',
   'DeviceManagementApps.ReadWrite.All': 'assign Intune apps to groups (your Intune role still decides what you can change)',
@@ -4894,6 +4899,239 @@ async function runBillingReport(m) {
 }
 
 // ------------------------------------------------------------------ Reports view
+// ------------------------------------------------------------------ supplier breach check
+const breach = { r: null, saved: '' };
+const breachTone = (st) => ({ Suspicious: 'danger', 'Not blocked by a policy': 'danger', Urgent: 'danger', 'To do': 'warn', Review: 'warn', High: 'warn', "Couldn't check": 'warn', 'Partly checked': 'warn', 'Not checked': 'warn', Done: 'success', Checked: 'success' }[st] || '');
+/** A workbook cell with its own colour, for wording that would be coloured wrongly. */
+const breachCell = (text, st = text) => ({ text: String(text || ''), tone: { danger: 'bad', warn: 'warn', success: 'good' }[breachTone(st)] || 'plain' });
+/** Tenants to run for: one entry each, however many accounts are saved for it. */
+const breachTenants = () => [...new Map((app.profiles || []).map((p) => [p.tenantId.toLowerCase(), p])).values()].sort((a, b) => a.tenantName.localeCompare(b.tenantName));
+
+async function breachReportModal() {
+  try { app.profiles = await invoke('list_profiles'); } catch { /* the list from sign-in will do */ }
+  await openModal({
+    page: 'breach',
+    title: 'Supplier breach check',
+    body: `<div class="stack">
+      <div class="alert warn">${icon('alert', 'sm')}<span><b>Internal: do not send to client.</b> For the December 2026 Synnex Australia incident.</span></div>
+      <span class="hint">Shows what access Synnex Australia has to <b>${esc(app.session?.tenantName || 'this tenant')}</b>, any sign of misuse, what has changed since 27 December 2026, and what to do. It only reads, and never changes anything. A large tenant can take several minutes, because it reads the whole sign-in log.</span>
+      <label class="switch"><input type="checkbox" id="br-azure" checked /><span class="track"></span>Include Azure (opens a separate browser sign-in the first time)</label>
+      <details class="card card-pad"><summary><b>Run for several tenants</b></summary><div class="stack" style="margin-top:10px">
+        <span class="hint">Saves a separate workbook for each tenant in one folder. Azure needs its own sign-in, so it's marked "Couldn't check" here: open the tenant and run it on its own for that.</span>
+        <div class="stack" style="gap:6px;max-height:260px;overflow:auto">${breachTenants().map((p) => `<label class="check-row"><input type="checkbox" data-br-tenant="${esc(p.tenantId)}" /> ${esc(p.tenantName || p.tenantId)}</label>`).join('')}</div>
+        <label class="switch"><input type="checkbox" id="br-many-evidence" checked /><span class="track"></span>Also save the evidence for each tenant</label>
+        <div class="mt-row"><button class="btn sm" data-br-all>Tick all</button><button class="btn sm" data-br-many>Choose folder and run</button></div>
+      </div></details>
+      <div id="br-status"></div>
+    </div>`,
+    onMount: (m) => m.addEventListener('click', (e) => {
+      if (e.target.closest('[data-br-all]')) $$('[data-br-tenant]', m).forEach((x) => { x.checked = true; });
+      if (e.target.closest('[data-br-many]')) runBreachMany(m);
+      if (e.target.closest('[data-br-save]')) saveBreachReport(m);
+      if (e.target.closest('[data-br-evidence]')) saveBreachEvidence(m);
+      if (e.target.closest('[data-br-grant]')) approvePermission('Policy.Read.All').then((ok) => ok && runBreachReport(m));
+    }),
+    actions: [{ label: 'Run check', kind: 'primary', value: (m) => { runBreachReport(m); return undefined; } }],
+  });
+}
+const breachError = (e) => (String(e) === 'Cancelled' ? `<div class="alert info">${icon('info', 'sm')}<span>Stopped.</span></div>` : `<div class="alert error">${icon('alert', 'sm')}<div>${esc(e)}</div></div>`);
+/** Turns the page's buttons off while it runs. */
+function breachBusy(m, on) {
+  [$('.btn.primary', m), ...$$('[data-br-many],[data-br-all]', m)].filter(Boolean).forEach((b) => { b.disabled = on; });
+  if (on) m.dataset.running = '1'; else delete m.dataset.running;
+}
+
+async function runBreachReport(m) {
+  if (m.dataset.running) return;
+  const status = $('#br-status', m);
+  const skipAzure = !$('#br-azure', m).checked;
+  breachBusy(m, true);
+  let stop = () => {};
+  try {
+    // Ask before the first run. Saying no still runs the rest.
+    if (!m.dataset.asked && !(await invoke('breach_ready')).policy) {
+      m.dataset.asked = '1';
+      await approvePermission('Policy.Read.All');
+    }
+    stop = await trackReport('breach', status, 'Starting…');
+    breach.r = await invoke('breach_report', { skipAzure });
+    breach.saved = '';
+    drawBreach(m);
+  } catch (e) {
+    status.innerHTML = breachError(e);
+  } finally {
+    stop();
+    breachBusy(m, false);
+  }
+}
+
+/** What an empty section says: nothing found, or not (fully) checked. */
+function breachEmpty(status, nothing, how = 'See the Coverage sheet for why and how to check by hand.') {
+  if (status === 'Checked') return nothing;
+  return status === 'Partly checked' ? `Partly checked: ${nothing.charAt(0).toLowerCase()}${nothing.slice(1)} in what could be read. ${how}` : `Couldn't check. ${how}`;
+}
+const breachArea = (r, re) => {
+  const c = r.checks.filter((x) => re.test(x.name));
+  if (!c.length || c.every((x) => x.status === "Couldn't check")) return "Couldn't check";
+  return c.every((x) => x.status === 'Checked') ? 'Checked' : 'Partly checked';
+};
+
+/** The workbook for one tenant. */
+function breachBook(r) {
+  const { short: who, zone } = r;
+  const n = (p) => r.actions.filter((a) => a.priority === p).length;
+  const label = (x) => breachCell(x);
+  // Every sheet is kept: an empty one says whether nothing was found or it couldn't be checked.
+  const sheet = (name, columns, rows, status, nothing) => ({ name, columns, status: [0, 1], rows: rows.length ? rows : [columns.map((_, i) => (i === 0 ? breachCell(status === 'Checked' ? 'Nothing found' : status, status === 'Checked' ? '' : status) : i === 1 ? { text: breachEmpty(status, nothing), tone: 'plain' } : ''))] });
+  const state = [
+    ...r.accounts.map((u) => [label('Review'), `New ${u.kind.toLowerCase()}`, u.name, u.account, u.admin ? 'Holds an admin role' : '', u.local, 'Created since the incident.']),
+    ...r.apps.map((a) => [label(a.label), a.kind, a.name, a.appId, '', a.local, a.why]),
+    ...r.admins.map((a) => [label(a.label), `Admin (${a.kind.toLowerCase()})`, a.name, a.account || a.id, `${a.role}: ${a.how}${a.scope ? `, only for ${a.scope}` : ''}`, '', a.why]),
+    ...r.policies.map((p) => ['', 'Conditional Access policy', p.name, '', `${p.state}: ${p.summary}`, '', '']),
+  ];
+  return {
+    base: `${slug(r.tenant || r.tenantId)}-supplier-breach-check-${stamp()}`,
+    title: 'Supplier breach check',
+    tenant: r.tenant || r.tenantId,
+    internal: true,
+    keepEmpty: true,
+    xlsxOnly: true,
+    summary: [
+      ['Who this is for', { text: 'Internal: do not send to client', tone: 'bad' }],
+      ['Tenant', { text: `${r.tenant} (${r.tenantId})`, tone: 'plain' }], ['Supplier', { text: `${r.supplier} (${r.supplierTenant})`, tone: 'plain' }],
+      ['Collected', { text: `${r.collectedLocal} ${zone} (${r.collectedUtc} UTC)`, tone: 'plain' }], ['Licence', { text: r.tier, tone: 'plain' }],
+      ['Evidence of access', breachCell(r.evidence)], ['What that means', { text: r.evidenceWhy, tone: 'plain' }],
+      [`Is ${who} blocked?`, r.blocked], ['Actions', { text: `${n('Urgent')} urgent, ${n('High')} high, ${n('Normal')} normal`, tone: 'plain' }],
+      ["Checks that couldn't be done", { text: `${r.uncheckedCount}, and ${r.partlyCount} only partly`, tone: r.uncheckedCount + r.partlyCount ? 'warn' : 'plain' }],
+      ...r.steps.map((s, i) => [`${i + 1}. ${s.name}`, breachCell(`${s.status}: ${s.why}`, s.status)]),
+      ...r.posture.map((p) => [p.area, { text: `${p.status}: ${p.detail}`, tone: { Good: 'good', 'At risk': 'bad' }[p.status] || 'warn' }]),
+    ],
+    notes: [...r.notes, `Confirming that access happened is a person's decision: this report never does it.`, `Incident details: ${r.source}`],
+    sheets: [
+      { name: 'What needs doing', columns: ['Priority', 'Step', 'What to do', 'Why', 'Where'], rows: r.actions.map((a) => [breachCell(a.priority), a.step, a.what, a.why, a.where]), status: [0] },
+      sheet(`${who} sign-ins`, ['Label', 'Why', `Time (${zone})`, 'Time (UTC)', 'Type', 'User', 'App', 'App ID', 'Resource', 'IP address', 'Location', 'User agent', 'Result', 'Error code', 'Error'],
+        r.signins.map((x) => [label(x.label), { text: x.why, tone: 'plain' }, x.local, x.utc, x.kind, x.user, x.app, x.appId, x.resource, x.ip, x.location, x.agent, x.result, x.code || '', x.error]), r.signinsStatus, `No sign-ins by ${who} or from the attack's addresses were found`),
+      sheet('Partner access', ['Partner', 'Found in', 'Tenant ID', 'Detail', 'Note'],
+        [...r.partners.map((p) => [p.supplier ? { text: p.partner, tone: 'warn' } : { text: p.partner, tone: 'plain' }, { text: p.source, tone: 'plain' }, p.tenantId, p.detail, p.why]),
+          ...r.nearPolicies.map((p) => [{ text: p.name, tone: 'plain' }, { text: 'Conditional Access policy that isn\'t a block', tone: 'warn' }, '', p.why, '']),
+          [breachCell("Couldn't check"), { text: 'GDAP partners, roles and expiry dates', tone: 'plain' }, '', "Microsoft has no way for an app to read this from the customer's side.", 'Check Microsoft 365 admin center > Settings > Partner relationships.']], 'Checked', ''),
+      sheet('Changes', ['Label', 'Kind', `Time (${zone})`, 'Time (UTC)', 'What happened', 'Who', 'IP address', 'Target', 'Result', 'Why'],
+        r.changes.map((x) => [label(x.label), { text: x.kind, tone: 'plain' }, x.local, x.utc, x.activity, x.by, x.ip, x.target, x.result, x.why]), r.changesStatus, 'No changes of these kinds were found'),
+      sheet('Admins and apps', ['Label', 'Kind', 'Name', 'Account or app ID', 'Role or detail', `Created (${zone})`, 'Why'], state.map((x) => [x[0], { text: x[1], tone: 'plain' }, ...x.slice(2)]), breachArea(r, /admin|accounts|apps|app reg/i), 'Nothing was found'),
+      sheet('Azure', ['Label', 'Kind', 'Subscription', `Time (${zone})`, 'Time (UTC)', 'What', 'Detail', 'Who', 'IP address', 'Target', 'Result', 'Why'],
+        r.azure.map((x) => [label(x.label), { text: x.section, tone: 'plain' }, x.subscription, x.local, x.utc, x.what, x.detail, x.who, x.ip, x.target, x.result, x.why]), breachArea(r, /^Azure|^Key Vault/), 'Nothing was found'),
+      { name: 'Coverage', columns: ['Check', 'Status', 'Reason', 'Records', 'Oldest record (UTC)', 'Newest record (UTC)', 'How to check by hand'], rows: r.checks.map((c) => [c.name, breachCell(c.status), c.reason, c.records, c.oldest, c.newest, c.manual]), status: [1] },
+    ],
+  };
+}
+async function saveBreachReport(m) {
+  const path = await saveReport(breachBook(breach.r));
+  if (path) { breach.saved = path; drawBreach(m); }
+}
+async function saveBreachEvidence(m) {
+  const b = $('[data-br-evidence]', m);
+  b.disabled = true;
+  try {
+    const folder = await invoke('pick_folder');
+    if (!folder) return;
+    const v = await invoke('breach_save_evidence', { runId: breach.r.runId, folder });
+    breach.r = v.report;
+    breach.evidence = v.path;
+    toast(`Saved ${v.files} files and a manifest`, 'success');
+    drawBreach(m);
+  } catch (e) {
+    toast(String(e), 'error');
+  } finally {
+    b.disabled = false;
+  }
+}
+
+function drawBreach(m) {
+  const r = breach.r;
+  const chip = (t, tone = breachTone(t)) => (t ? `<span class="chip ${tone}">${esc(t)}</span>` : '');
+  const sub = (t) => (t ? `<div class="sub">${esc(t)}</div>` : '');
+  const LIMIT = 200;
+  const table = (heads, rows, empty, h = 380) => (rows.length ? `<div class="table-wrap" style="max-height:${h}px"><table><thead><tr>${heads.map((x) => `<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${rows.slice(0, LIMIT).map((c) => `<tr>${c.map((x) => `<td>${x}</td>`).join('')}</tr>`).join('')}</tbody></table></div>${rows.length > LIMIT ? `<div class="sub">The first ${LIMIT} of ${rows.length}. All of them are in the saved report.</div>` : ''}` : `<p class="hint">${esc(empty)}</p>`);
+  const head = (t) => `<h4 class="sec-title">${esc(t)}</h4>`;
+  const how = 'Coverage below says why, and how to check by hand.';
+  const flaggedFirst = [...r.accounts.map((u) => [chip('Review'), esc(`New ${u.kind.toLowerCase()}`), `<b>${esc(u.name)}</b>${sub(u.account)}`, esc(u.admin ? 'Holds an admin role' : ''), 'Created since the incident.']),
+    ...r.apps.map((a) => [chip(a.label), esc(a.kind), `<b>${esc(a.name)}</b>${sub(a.appId)}`, esc(a.local), esc(a.why)]),
+    ...r.admins.map((a) => [chip(a.label), esc(`Admin (${a.kind.toLowerCase()})`), `<b>${esc(a.name)}</b>${sub(a.account)}`, `${esc(a.role)}${sub(a.how)}`, esc(a.why)])];
+  $('#br-status', m).innerHTML = `
+    <div class="alert warn" style="margin:0 0 8px">${icon('alert', 'sm')}<span><b>Internal: do not send to client.</b> ${esc(r.tenant)}, collected ${esc(r.collectedLocal)} ${esc(r.zone)}.</span></div>
+    ${r.needs.length ? `<div class="alert warn" style="margin:0 0 8px">${icon('shield', 'sm')}<span>Conditional Access, security defaults and partner entries need the <b>${esc(r.needs[0])}</b> permission.</span><button class="btn sm" data-br-grant>Approve and run again</button></div>` : ''}
+    ${scoreRow([[r.evidence, 'Evidence of access', breachTone(r.evidence)], [r.blocked.tone === 'good' ? 'Yes' : r.blocked.tone === 'bad' ? 'No' : "Couldn't check", `${r.short} blocked`, { good: 'success', bad: 'danger', warn: 'warn' }[r.blocked.tone]],
+      [r.actions.length, `Actions (${r.actions.filter((a) => a.priority === 'Urgent').length} urgent)`, 'warn'], [r.uncheckedCount, "Checks that couldn't be done", r.uncheckedCount ? 'warn' : '']])}
+    <p class="hint">${esc(r.evidenceWhy)}</p>
+    <div class="mt-row"><button class="btn sm primary" data-br-save>Save report</button><button class="btn sm" data-br-evidence>Save evidence</button></div>
+    ${breach.saved ? `<div class="alert info">${icon('check', 'sm')}<span>${savedLinks(breach.saved)}</span></div>` : ''}
+    ${r.saved && breach.evidence ? `<div class="alert info">${icon('check', 'sm')}<span>${savedLinks(breach.evidence)}</span></div>` : ''}
+    ${head('What needs to be done')}
+    ${table(['Step', 'Status', 'Why'], r.steps.map((s, i) => [`<b>${i + 1}. ${esc(s.name)}</b>`, chip(s.status), esc(s.why)]), '', 600)}
+    ${table(['Priority', 'What to do', 'Why', 'Where', 'Step'], r.actions.map((a) => [chip(a.priority), esc(a.what), esc(a.why), esc(a.where), esc(a.step)]), '', 700)}
+    ${head("What's there")}
+    ${head(`${r.short} sign-ins`)}${table([`Time (${r.zone})`, 'Label', 'User', 'App and resource', 'From', 'Result'], r.signins.map((x) => [`${esc(x.local)}${sub(`${x.utc} UTC`)}`, `${chip(x.label)}${sub(x.why)}`, `${esc(x.user)}${sub(x.kind)}`, `${esc(x.app || x.appId)}${sub(x.resource)}`, `${esc(x.ip)}${sub(x.location)}${sub(x.agent)}`, `${esc(x.result)}${sub(x.code ? `${x.code} ${x.error}` : '')}`]), breachEmpty(r.signinsStatus, `No sign-ins by ${r.short} or from the attack's addresses were found`, how))}
+    ${head('Partner access')}<p class="hint">Couldn't check: which partners have GDAP access, with their roles and expiry dates. Look in Microsoft 365 admin center > Settings > Partner relationships.</p>
+    ${table(['Partner', 'Found in', 'Detail'], [...r.partners.map((p) => [`<b>${esc(p.partner)}</b>${sub(p.tenantId)}`, esc(p.source), `${esc(p.detail)}${sub(p.why)}`]), ...r.nearPolicies.map((p) => [`<b>${esc(p.name)}</b>`, "Conditional Access policy that isn't a block", esc(p.why)])], breachEmpty(breachArea(r, /partner entries|through a partner/i), 'No partner entries were found. That is not proof of no access', how))}
+    ${head('Changes since the incident')}${table([`Time (${r.zone})`, 'Label', 'Kind', 'What happened', 'Who', 'Target'], r.changes.map((x) => [`${esc(x.local)}${sub(`${x.utc} UTC`)}`, chip(x.label), esc(x.kind), `${esc(x.activity)}${sub(x.result === 'Success' ? '' : x.result)}`, `${esc(x.by)}${sub(x.ip)}`, esc(x.target)]), breachEmpty(r.changesStatus, 'No changes of these kinds were found', how))}
+    ${head('Admins and apps')}${table(['Label', 'Kind', 'Name', 'Detail', 'Why'], flaggedFirst, breachEmpty(breachArea(r, /admin|accounts|apps|app reg/i), 'Nothing was found', how))}
+    ${head('MFA and policies')}${table(['Area', 'Result', 'Detail'], r.posture.map((p) => [`<b>${esc(p.area)}</b>`, chip(p.status, toneClass(p.status) || 'warn'), esc(p.detail)]), '')}
+    ${head('Azure')}${table(['Label', 'Kind', 'What', 'Who', 'Where', 'Why'], r.azure.map((x) => [chip(x.label), esc(x.section), `${esc(x.what)}${sub(x.detail)}${sub(x.result)}`, `${esc(x.who)}${sub(x.ip)}`, `${esc(x.subscription)}${sub(x.target)}${sub(x.local)}`, esc(x.why)]), breachEmpty(breachArea(r, /^Azure|^Key Vault/), 'Nothing was found', how))}
+    ${head('Coverage')}${table(['Check', 'Status', 'Records', 'Oldest and newest (UTC)', 'Reason and how to check by hand'], r.checks.map((c) => [`<b>${esc(c.name)}</b>`, chip(c.status), esc(c.records), `${esc(c.oldest)}${sub(c.newest)}`, `${esc(c.reason)}${sub(c.manual)}`]), '', 600)}
+    ${r.notes.map((n) => `<p class="hint">${esc(n)}</p>`).join('')}`;
+}
+
+/** Runs for the ticked tenants, saving each workbook as it finishes. */
+async function runBreachMany(m) {
+  if (m.dataset.running) return;
+  const tenantIds = $$('[data-br-tenant]', m).filter((x) => x.checked).map((x) => x.dataset.brTenant);
+  if (!tenantIds.length) { toast('Tick at least one tenant', 'info'); return; }
+  let folder;
+  try { folder = await invoke('pick_folder'); } catch (e) { toast(String(e), 'error'); }
+  if (!folder || m.dataset.running) return;
+  const status = $('#br-status', m);
+  breachBusy(m, true);
+  const rows = new Map();
+  const saves = [];
+  const chip = (t) => `<span class="chip ${breachTone(t)}">${esc(t)}</span>`;
+  const draw = (done, error) => {
+    const list = [...rows.values()].sort((a, b) => a.r.tenant.localeCompare(b.r.tenant));
+    const first = list.find((x) => x.r.ok)?.r;
+    $('.br-many', status).innerHTML = `${error ? breachError(error) : ''}<p class="hint">${done ? `${list.filter((x) => x.path).length} of ${tenantIds.length} saved in ${esc(folder)}. Azure wasn't checked: open each tenant and run it on its own.` : `${list.length} of ${tenantIds.length} finished…`}</p>
+      ${list.length ? `<div class="table-wrap"><table><thead><tr><th>Tenant</th><th>Evidence of access</th><th>${esc(first ? `${first.short} blocked` : 'Blocked')}</th><th>Actions</th>${(first?.steps || []).map((s) => `<th>${esc(s.name)}</th>`).join('')}<th>Report</th></tr></thead><tbody>
+      ${list.map(({ r, path, error: e }) => (r.ok ? `<tr><td><b>${esc(r.tenant)}</b>${r.needs.length ? `<div class="sub">Needs ${esc(r.needs[0])}: open this tenant to approve it</div>` : ''}</td><td>${chip(r.evidence)}</td><td><span class="chip ${{ good: 'success', bad: 'danger', warn: 'warn' }[r.blocked.tone]}">${r.blocked.tone === 'good' ? 'Yes' : r.blocked.tone === 'bad' ? 'No' : "Couldn't check"}</span></td><td>${r.actions.length}</td>${r.steps.map((s) => `<td title="${esc(s.why)}">${chip(s.status)}</td>`).join('')}<td>${path ? savedLinks(path) : esc(e || 'Saving…')}${r.evidenceError ? `<div class="sub">${esc(r.evidenceError)}</div>` : ''}</td></tr>`
+    : `<tr><td><b>${esc(r.tenant)}</b></td><td colspan="${(first?.steps.length || 0) + 4}">${chip("Couldn't check")} ${esc(r.error)}</td></tr>`)).join('')}</tbody></table></div>` : ''}`;
+  };
+  const take = (r) => {
+    const key = r.tenantId || r.tenant;
+    if (rows.has(key)) return;
+    const row = { r };
+    rows.set(key, row);
+    draw(false);
+    if (!r.ok) return;
+    const { base, ...book } = breachBook(r);
+    saves.push(invoke('save_xlsx_to', { folder, fileName: `${base}.xlsx`, book: reportBook(book) }).then((p) => { row.path = p; }, (e) => { row.error = String(e); }).then(() => draw(false)));
+  };
+  let stop = () => {};
+  let unlisten = () => {};
+  let failed = null;
+  try {
+    stop = await trackReport('breach', status, 'Opening the tenants…');
+    status.insertAdjacentHTML('beforeend', '<div class="br-many"></div>');
+    unlisten = await listen('breach-tenant', (e) => take(e.payload));
+    (await invoke('breach_report_many', { tenantIds, evidenceFolder: $('#br-many-evidence', m).checked ? folder : null })).forEach(take);
+  } catch (e) {
+    failed = e;
+  } finally {
+    await Promise.all(saves);
+    stop();
+    unlisten();
+    status.innerHTML = '<div class="br-many"></div>';
+    draw(true, failed);
+    breachBusy(m, false);
+  }
+}
+
 const REPORTS = [
   { group: 'People and access' },
   { id: 'users', icon: 'users', title: 'Users report', text: 'Every account with its status (active, blocked or deleted), last sign-in, licence and mailbox type. Can include offboarded users still in the recycle bin.', run: () => exportUsersModal() },
@@ -4902,6 +5140,7 @@ const REPORTS = [
   { id: 'security', icon: 'shield', title: 'Security posture', text: 'MFA registration, admins without MFA, how MFA is enforced, legacy authentication, global admins, inactive guests and Secure Score, each marked Good, Review or At risk.', run: () => securityReportModal() },
   { id: 'defender', icon: 'alert', title: 'Defender vulnerabilities', text: 'Vulnerabilities Microsoft Defender for Business has found on devices: critical and high first, known exploits, new in the last 3 months, the fix for each, and recent fixes.', run: () => defenderReportModal() },
   { id: 'forwarding', icon: 'mail', title: 'External forwarding', text: 'Mailboxes and inbox rules that send email outside the organisation, rules that hide or delete mail, and whether the outbound policy blocks it. Turn them off from the report.', run: () => forwardingReportModal() },
+  { id: 'breach', icon: 'alert', title: 'Supplier breach check', text: 'Synnex Australia\'s access to a tenant, any sign of misuse, what has changed since December 2026, and what to do about it. Internal: not for clients. Can run for several tenants.', run: () => breachReportModal() },
   { group: 'Billing' },
   { id: 'billing', icon: 'list', title: 'Billing snapshot', text: 'Active Microsoft 365 and Azure subscriptions, ones with nothing assigned or nothing in them, renewals, who is billed, payment methods, Azure credits and the last 12 months of invoices.', run: () => billingReportModal() },
   { group: 'Mail and storage' },

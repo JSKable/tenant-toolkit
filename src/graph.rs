@@ -92,6 +92,19 @@ pub async fn request_with(
     eventual: bool,
     headers: &[(&str, &str)],
 ) -> Result<Value, String> {
+    let text = request_raw(state, method, path, body, eventual, headers).await?;
+    Ok(if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::Null) })
+}
+
+/// The body of a successful answer exactly as Graph sent it.
+pub async fn request_raw(
+    state: &AppState,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+    eventual: bool,
+    headers: &[(&str, &str)],
+) -> Result<String, String> {
     let url = if path.starts_with("https://") { path.to_string() } else { format!("{GRAPH}{path}") };
     let (mut waited, mut asked, mut last_status) = (0, None, 429);
     for attempt in 0..5u32 {
@@ -117,11 +130,10 @@ pub async fn request_with(
             continue;
         }
         let text = resp.text().await.map_err(|e| e.to_string())?;
-        let parsed: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::Null) };
         if (200..300).contains(&status) {
-            return Ok(parsed);
+            return Ok(text);
         }
-        return Err(error_message(&parsed));
+        return Err(error_message(&serde_json::from_str(&text).unwrap_or(Value::Null)));
     }
     Err(throttled_message(asked, last_status))
 }

@@ -7,3 +7,6 @@ scripts/publish-folder.txt
 # Never commit update-signing keys
 *.key
 *.key.pub
+# Saved reports and evidence hold customer data
+*.xlsx
+*-evidence-*/

@@ -52,8 +52,8 @@ fn tone(text: &str) -> Tone {
     if t.is_empty() {
         return Tone::Plain;
     }
-    let bad = ["critical", "needs action", "not compliant", "noncompliant", "fail", "error", "not encrypted", "no ", "blocked", "missing", "at risk", "high", "not supported", "replace", "nearly full", "external", "overdue", "past due", "expired", "suspended"];
-    let warn = ["no recent data", "out of date", "unknown", "not evaluated", "not checked", "not reported", "grace", "warning", "partial", "medium", "review", "couldn't", "ends soon", "update needed", "plan replacement", "filling up", "nothing "];
+    let bad = ["critical", "needs action", "not compliant", "noncompliant", "fail", "error", "not encrypted", "no ", "blocked", "missing", "at risk", "high", "not supported", "replace", "nearly full", "external", "overdue", "past due", "expired", "suspended", "suspicious", "urgent"];
+    let warn = ["no recent data", "out of date", "unknown", "not evaluated", "not checked", "not reported", "grace", "warning", "partial", "medium", "review", "couldn't", "ends soon", "update needed", "plan replacement", "filling up", "nothing ", "to do", "partly"];
     let good = ["good", "supported", "compliant", "pass", "encrypted", "yes", "ok", "on", "enabled", "registered", "low", "none"];
     if bad.iter().any(|w| t.starts_with(w)) && t != "no recent data" {
         Tone::Bad
@@ -63,6 +63,23 @@ fn tone(text: &str) -> Tone {
         Tone::Good
     } else {
         Tone::Plain
+    }
+}
+
+/// A cell's colour and value. Normally the colour comes from the wording, but a cell can be
+/// `{ "text": ..., "tone": "good" | "warn" | "bad" | "plain" }` when the wording would mislead.
+fn toned_cell(v: &Value) -> (Tone, Value) {
+    match (v["text"].as_str(), v["tone"].as_str()) {
+        (Some(text), Some(t)) => (
+            match t {
+                "good" => Tone::Good,
+                "warn" => Tone::Warn,
+                "bad" => Tone::Bad,
+                _ => Tone::Plain,
+            },
+            Value::String(text.to_string()),
+        ),
+        _ => (v.as_str().map(tone).unwrap_or(Tone::Plain), v.clone()),
     }
 }
 
@@ -173,16 +190,15 @@ pub fn build(book: &Book, brand: &Brand) -> Result<Vec<u8>, String> {
     let mut r = r + 3;
     for (k, v) in &book.summary {
         ws.write_string_with_format(r, 0, k, &label).map_err(e)?;
-        let text = match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        let f = match tone(&text) {
+        let explicit = v.is_object();
+        let (t, v) = toned_cell(v);
+        let f = match t {
             Tone::Bad => &bad,
             Tone::Warn => &warn,
+            Tone::Good if explicit => &good,
             _ => &cell,
         };
-        write_cell(ws, r, 1, v, if matches!(v, Value::String(_)) { f } else { &cell }).map_err(e)?;
+        write_cell(ws, r, 1, &v, f).map_err(e)?;
         r += 1;
     }
     if !book.notes.is_empty() {
@@ -206,22 +222,16 @@ pub fn build(book: &Book, brand: &Brand) -> Result<Vec<u8>, String> {
         let mut widths: Vec<usize> = sheet.columns.iter().map(|c| c.chars().count().clamp(10, 30)).collect();
         for (i, row) in sheet.rows.iter().enumerate() {
             for (c, v) in row.iter().enumerate().take(sheet.columns.len()) {
-                let text = match v {
-                    Value::String(s) => s.clone(),
-                    _ => String::new(),
+                let (t, v) = toned_cell(v);
+                let f = match t {
+                    _ if !sheet.status.contains(&c) => &cell,
+                    Tone::Good => &good,
+                    Tone::Warn => &warn,
+                    Tone::Bad => &bad,
+                    Tone::Plain => &cell,
                 };
-                let f = if sheet.status.contains(&c) {
-                    match tone(&text) {
-                        Tone::Good => &good,
-                        Tone::Warn => &warn,
-                        Tone::Bad => &bad,
-                        Tone::Plain => &cell,
-                    }
-                } else {
-                    &cell
-                };
-                write_cell(ws, i as u32 + 1, c as u16, v, f).map_err(e)?;
-                let len = match v {
+                write_cell(ws, i as u32 + 1, c as u16, &v, f).map_err(e)?;
+                let len = match &v {
                     Value::String(s) => s.chars().count(),
                     Value::Null => 0,
                     other => other.to_string().len(),
@@ -242,6 +252,50 @@ pub fn build(book: &Book, brand: &Brand) -> Result<Vec<u8>, String> {
         }
     }
     wb.save_to_buffer().map_err(e)
+}
+
+/// Folders chosen this session: only these can be written to without a save dialog.
+static FOLDERS: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Asks for a folder to put several files in. Returns the path, or None if cancelled.
+#[tauri::command]
+pub async fn pick_folder(app: AppHandle) -> Res<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let Some(fp) = app.dialog().file().blocking_pick_folder() else { return Ok(None) };
+    let path = fp.into_path().map_err(|e| e.to_string())?;
+    if let Ok(mut v) = FOLDERS.lock() {
+        v.push(path.clone());
+    }
+    Ok(Some(path.display().to_string()))
+}
+
+/// A folder the user chose with `pick_folder` this session.
+pub(crate) fn chosen_folder(path: &str) -> Res<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(path);
+    let known = FOLDERS.lock().map(|v| v.contains(&p)).unwrap_or(false);
+    known.then_some(p).ok_or_else(|| "Choose the folder again".into())
+}
+
+/// A name in `dir` that isn't taken, so nothing is overwritten: "a.xlsx", "a (2).xlsx".
+pub(crate) fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let name: String = name.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '-' } else { c }).collect();
+    let (stem, ext) = name.rsplit_once('.').map(|(a, b)| (a.to_string(), format!(".{b}"))).unwrap_or((name.clone(), String::new()));
+    (1..)
+        .map(|n| dir.join(if n == 1 { format!("{stem}{ext}") } else { format!("{stem} ({n}){ext}") }))
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(&name))
+}
+
+/// Saves a workbook into a folder chosen with `pick_folder`. Returns the path.
+#[tauri::command]
+pub async fn save_xlsx_to(app: AppHandle, folder: String, file_name: String, book: Book) -> Res<String> {
+    let dir = chosen_folder(&folder)?;
+    let st = crate::state::load_settings(crate::commands::config_dir(&app));
+    let brand = Brand { name: st.brand_name, logo: crate::commands::report_logo(&app) };
+    let path = free_path(&dir, &file_name);
+    std::fs::write(&path, build(&book, &brand)?).map_err(|e| format!("Could not save file: {e}"))?;
+    crate::commands::remember_saved(&path);
+    Ok(path.display().to_string())
 }
 
 /// Saves a workbook where the user chooses. Returns the path, or None if cancelled.
@@ -283,6 +337,14 @@ mod tests {
         assert_eq!(tone("No recent data"), Tone::Warn);
         assert_eq!(tone("Out of date"), Tone::Warn);
         assert_eq!(tone("None found"), Tone::Good);
+        assert_eq!(tone("Suspicious"), Tone::Bad);
+        assert_eq!(tone("To do"), Tone::Warn);
+        assert_eq!(tone("Partly checked"), Tone::Warn);
+        assert_eq!(tone("Couldn't check"), Tone::Warn);
+        // Being blocked is good when it's a supplier: the cell says so.
+        assert_eq!(toned_cell(&json!({ "text": "Blocked by policy", "tone": "good" })), (Tone::Good, json!("Blocked by policy")));
+        assert_eq!(toned_cell(&json!("Blocked")).0, Tone::Bad);
+        assert_eq!(toned_cell(&json!(3)), (Tone::Plain, json!(3)));
     }
 
     #[test]
