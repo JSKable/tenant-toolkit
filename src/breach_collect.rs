@@ -11,7 +11,7 @@ use crate::commands::{config_dir, remember_saved, s, Res};
 use crate::graph;
 use crate::reports::Run;
 use crate::security;
-use crate::session::{has_scope, missing_permission};
+use crate::session::{grant_for, missing_permission, quiet_permission};
 use crate::state::{load_settings, AppState, Profile};
 use crate::{billing, tenants, xlsx};
 use chrono::{DateTime, Duration as CDuration, SecondsFormat, Utc};
@@ -567,7 +567,7 @@ async fn collect(r: &Reader<'_>, brand: &str, azure: Result<(), String>) -> Res<
     let now = Utc::now();
     let start = breach::time(inc.start).ok_or("The incident's start date can't be read")?;
     let who = r.st.who().await;
-    let policy_scope = has_scope(r.st, POLICY_READ).await;
+    let policy_scope = quiet_permission(r.st, POLICY_READ).await;
     let policy_needs = format!("the {POLICY_READ} permission and a role such as Security Reader or Global Reader");
     let directory = "Directory.Read.All and a role such as Global Reader";
     let every_event = |v: &Value| Some(breach::event(v));
@@ -834,7 +834,7 @@ fn write_evidence(parent: &Path, facts: &Facts, pages: &[Page]) -> Res<std::path
 /// Whether the extra permission is already there, so the page can ask before the first run.
 #[tauri::command]
 pub async fn breach_ready(state: State<'_, AppState>) -> Res<Value> {
-    Ok(json!({ "policy": has_scope(&state, POLICY_READ).await, "permission": POLICY_READ, "supplier": INCIDENT.supplier, "source": INCIDENT.source }))
+    Ok(json!({ "policy": quiet_permission(&state, POLICY_READ).await, "permission": POLICY_READ, "supplier": INCIDENT.supplier, "source": INCIDENT.source }))
 }
 
 #[tauri::command]
@@ -883,37 +883,82 @@ pub async fn breach_save_evidence(run_id: String, folder: String) -> Res<Value> 
     Ok(json!({ "path": path.display().to_string(), "files": kept.pages.len(), "report": v }))
 }
 
+/// The saved accounts for a tenant: the one in use first, then the most recently used.
+async fn accounts_for(app: &AppHandle, state: &AppState, tenant_id: &str) -> Vec<Profile> {
+    let current = state.who().await.profile_id;
+    let mut list: Vec<Profile> = load_settings(config_dir(app)).profiles.into_iter().filter(|p| p.tenant_id.eq_ignore_ascii_case(tenant_id)).collect();
+    list.sort_by_key(|p| (p.id != current, std::cmp::Reverse(p.last_used.clone())));
+    list
+}
+
+/// Opens a tenant with the first saved account that works, and says which it was.
+async fn open_any(state: &AppState, accounts: &[Profile]) -> Result<(AppState, Profile), String> {
+    let mut last = "No saved account for this tenant".to_string();
+    for p in accounts {
+        match tenants::open(state, p).await {
+            Ok(c) => return Ok((c, p.clone())),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Which of these tenants need the browser before they can be checked in full: to sign in
+/// again, or to approve the policy permission. Ones approved before are sorted out silently.
+#[tauri::command]
+pub async fn breach_needs_browser(app: AppHandle, state: State<'_, AppState>, tenant_ids: Vec<String>) -> Res<Vec<Value>> {
+    let st: &AppState = &state;
+    let app = &app;
+    let found: Vec<Option<Value>> = stream::iter(tenant_ids.into_iter().map(|id| async move {
+        let accounts = accounts_for(app, st, &id).await;
+        let first = accounts.first()?.clone();
+        let (p, why) = match open_any(st, &accounts).await {
+            Ok((copy, p)) => {
+                let ok = quiet_permission(&copy, POLICY_READ).await;
+                tenants::give_back(st, copy).await;
+                if ok {
+                    return None;
+                }
+                (p, "permission")
+            }
+            Err(_) => (first, "sign-in"),
+        };
+        Some(json!({ "profileId": p.id, "tenantId": p.tenant_id, "tenant": p.tenant_name, "account": p.account, "why": why }))
+    }))
+    .buffered(4)
+    .collect()
+    .await;
+    Ok(found.into_iter().flatten().collect())
+}
+
+/// Opens the browser to sign in to one saved account and approve the policy permission.
+#[tauri::command]
+pub async fn breach_approve(app: AppHandle, state: State<'_, AppState>, profile_id: String) -> Res<()> {
+    let p = load_settings(config_dir(&app)).profiles.into_iter().find(|p| p.id == profile_id).ok_or("This account is no longer saved")?;
+    grant_for(&app, &state, &p, POLICY_READ).await
+}
+
 /// Runs the check for the chosen tenants, emitting `breach-tenant` as each finishes. Azure
 /// needs its own browser sign-in, so it's left for a run on that tenant.
 #[tauri::command]
 pub async fn breach_report_many(app: AppHandle, state: State<'_, AppState>, tenant_ids: Vec<String>, evidence_folder: Option<String>) -> Res<Vec<Value>> {
     let evidence = evidence_folder.as_deref().map(xlsx::chosen_folder).transpose()?;
     let settings = load_settings(config_dir(&app));
-    let current = state.who().await.profile_id;
-    let mut profiles = settings.profiles;
-    profiles.sort_by_key(|p| (p.id != current, std::cmp::Reverse(p.last_used.clone())));
     let gen = Run::new(&app, "breach");
     let mut out = Vec::new();
     let mut jobs: JoinSet<(Option<AppState>, Value)> = JoinSet::new();
     let lanes = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
     let mut wanted = HashSet::new();
     for id in tenant_ids.iter().filter(|t| wanted.insert(t.to_lowercase())) {
-        let mine: Vec<&Profile> = profiles.iter().filter(|p| p.tenant_id.eq_ignore_ascii_case(id)).collect();
+        let mine = accounts_for(&app, &state, id).await;
         gen.check()?;
         let Some(first) = mine.first() else {
             out.push(json!({ "ok": false, "tenant": id, "tenantId": id, "error": "This tenant is no longer in your saved tenants." }));
             continue;
         };
-        let mut opened = Err(String::new());
-        for p in &mine {
-            opened = tenants::open(&state, p).await;
-            if opened.is_ok() {
-                break;
-            }
-        }
         let failed = |p: &Profile, e: &str| json!({ "ok": false, "tenant": p.tenant_name, "tenantId": p.tenant_id, "error": e });
-        let copy = match opened {
-            Ok(c) => c,
+        let (copy, profile) = match open_any(&state, &mine).await {
+            Ok(x) => x,
             Err(e) => {
                 let v = failed(first, &format!("Sign in to include this tenant ({e})"));
                 let _ = app.emit("breach-tenant", &v);
@@ -921,7 +966,7 @@ pub async fn breach_report_many(app: AppHandle, state: State<'_, AppState>, tena
                 continue;
             }
         };
-        let (app, lanes, brand, evidence, profile) = (app.clone(), lanes.clone(), settings.brand_name.clone(), evidence.clone(), (*first).clone());
+        let (app, lanes, brand, evidence) = (app.clone(), lanes.clone(), settings.brand_name.clone(), evidence.clone());
         jobs.spawn(async move {
             // Before waiting for a turn, so Stop also stops the tenants still queued.
             let run = Run::new(&app, "breach");

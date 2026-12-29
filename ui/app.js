@@ -5081,6 +5081,39 @@ function drawBreach(m) {
     ${r.notes.map((n) => `<p class="hint">${esc(n)}</p>`).join('')}`;
 }
 
+/**
+ * Signs in to, and approves the policy permission for, the ticked tenants that need it: one
+ * browser sign-in each. False if the user cancelled the run.
+ */
+async function breachApprovals(m, tenantIds) {
+  const status = $('#br-status', m);
+  status.innerHTML = '<div class="picker-msg"><span class="spinner sm"></span>Checking which tenants need a sign-in or approval…</div>';
+  let need;
+  try { need = await invoke('breach_needs_browser', { tenantIds }); } catch (e) { toast(String(e), 'error'); return true; }
+  if (!need.length) return true;
+  const one = need.length === 1;
+  const choice = await openModal({
+    title: `${need.length} tenant${one ? ' needs' : 's need'} your approval first`,
+    body: `<p>To check whether Synnex is blocked, Tenant Toolkit needs the <b>Policy.Read.All</b> permission (it only reads). Your browser opens once for ${one ? 'this tenant' : 'each tenant, one after another'}. Sign in with the account shown.</p>
+      <ul>${need.map((x) => `<li><b>${esc(x.tenant)}</b> <span class="sub">${esc(x.account)}${x.why === 'sign-in' ? ' · sign-in has expired' : ''}</span></li>`).join('')}</ul>`,
+    actions: [{ label: 'Cancel', value: false }, { label: 'Run without', value: 'skip' }, { label: 'Open browser', value: 'go', kind: 'primary' }],
+  });
+  if (!choice) return false;
+  if (choice === 'skip') return true;
+  let stopped = false;
+  const failed = [];
+  for (const [i, x] of need.entries()) {
+    status.innerHTML = `<div class="picker-msg"><span class="spinner sm"></span><span>${i + 1} of ${need.length}: approve in your browser for <b>${esc(x.tenant)}</b> as ${esc(x.account)}</span>
+      <button class="btn sm ghost" data-skip style="margin-left:auto">Skip this one</button><button class="btn sm ghost" data-stop-all>Run now without the rest</button></div>`;
+    $('[data-skip]', status).addEventListener('click', () => invoke('cancel_login'));
+    $('[data-stop-all]', status).addEventListener('click', () => { stopped = true; invoke('cancel_login'); });
+    try { await invoke('breach_approve', { profileId: x.profileId }); } catch (e) { if (!/cancelled/i.test(String(e))) failed.push(`${x.tenant}: ${e}`); }
+    if (stopped) break;
+  }
+  if (failed.length) toast(`Not approved. ${failed.join('. ')}`, 'error');
+  return true;
+}
+
 /** Runs for the ticked tenants, saving each workbook as it finishes. */
 async function runBreachMany(m) {
   if (m.dataset.running) return;
@@ -5091,6 +5124,8 @@ async function runBreachMany(m) {
   if (!folder || m.dataset.running) return;
   const status = $('#br-status', m);
   breachBusy(m, true);
+  const ready = await breachApprovals(m, tenantIds);
+  if (!ready) { status.innerHTML = ''; breachBusy(m, false); return; }
   const rows = new Map();
   const saves = [];
   const chip = (t) => `<span class="chip ${breachTone(t)}">${esc(t)}</span>`;
@@ -5099,7 +5134,7 @@ async function runBreachMany(m) {
     const first = list.find((x) => x.r.ok)?.r;
     $('.br-many', status).innerHTML = `${error ? breachError(error) : ''}<p class="hint">${done ? `${list.filter((x) => x.path).length} of ${tenantIds.length} saved in ${esc(folder)}. Azure wasn't checked: open each tenant and run it on its own.` : `${list.length} of ${tenantIds.length} finished…`}</p>
       ${list.length ? `<div class="table-wrap"><table><thead><tr><th>Tenant</th><th>Evidence of access</th><th>${esc(first ? `${first.short} blocked` : 'Blocked')}</th><th>Actions</th>${(first?.steps || []).map((s) => `<th>${esc(s.name)}</th>`).join('')}<th>Report</th></tr></thead><tbody>
-      ${list.map(({ r, path, error: e }) => (r.ok ? `<tr><td><b>${esc(r.tenant)}</b>${r.needs.length ? `<div class="sub">Needs ${esc(r.needs[0])}: open this tenant to approve it</div>` : ''}</td><td>${chip(r.evidence)}</td><td><span class="chip ${{ good: 'success', bad: 'danger', warn: 'warn' }[r.blocked.tone]}">${r.blocked.tone === 'good' ? 'Yes' : r.blocked.tone === 'bad' ? 'No' : "Couldn't check"}</span></td><td>${r.actions.length}</td>${r.steps.map((s) => `<td title="${esc(s.why)}">${chip(s.status)}</td>`).join('')}<td>${path ? savedLinks(path) : esc(e || 'Saving…')}${r.evidenceError ? `<div class="sub">${esc(r.evidenceError)}</div>` : ''}</td></tr>`
+      ${list.map(({ r, path, error: e }) => (r.ok ? `<tr><td><b>${esc(r.tenant)}</b>${r.needs.length ? `<div class="sub">${esc(r.needs[0])} not approved: run it again to approve</div>` : ''}</td><td>${chip(r.evidence)}</td><td><span class="chip ${{ good: 'success', bad: 'danger', warn: 'warn' }[r.blocked.tone]}">${r.blocked.tone === 'good' ? 'Yes' : r.blocked.tone === 'bad' ? 'No' : "Couldn't check"}</span></td><td>${r.actions.length}</td>${r.steps.map((s) => `<td title="${esc(s.why)}">${chip(s.status)}</td>`).join('')}<td>${path ? savedLinks(path) : esc(e || 'Saving…')}${r.evidenceError ? `<div class="sub">${esc(r.evidenceError)}</div>` : ''}</td></tr>`
     : `<tr><td><b>${esc(r.tenant)}</b></td><td colspan="${(first?.steps.length || 0) + 4}">${chip("Couldn't check")} ${esc(r.error)}</td></tr>`)).join('')}</tbody></table></div>` : ''}`;
   };
   const take = (r) => {
