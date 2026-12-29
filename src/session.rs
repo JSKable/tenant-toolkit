@@ -38,19 +38,92 @@ const EXTRA_PERMISSIONS: [&str; 5] = [
     "DeviceManagementConfiguration.ReadWrite.All",
 ];
 
-/// Whether the current Graph access token carries a permission (its `scp` claim).
-pub(crate) async fn has_scope(state: &AppState, scope: &str) -> bool {
+fn claims(token: &str) -> Value {
     use base64::Engine;
-    let token = match state.session.lock().await.as_ref() {
-        Some(s) => s.tokens.access_token.clone(),
-        None => return false,
-    };
-    let claims = token
+    token
         .split('.')
         .nth(1)
         .and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok())
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    claims.map(|c| s(&c, "scp").split(' ').any(|x| x.eq_ignore_ascii_case(scope))).unwrap_or(false)
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn token_has(token: &str, scope: &str) -> bool {
+    s(&claims(token), "scp").split(' ').any(|x| x.eq_ignore_ascii_case(scope))
+}
+
+/// Whether the current Graph access token carries a permission (its `scp` claim).
+pub(crate) async fn has_scope(state: &AppState, scope: &str) -> bool {
+    state.session.lock().await.as_ref().is_some_and(|x| token_has(&x.tokens.access_token, scope))
+}
+
+fn with_permission(mut cfg: AuthConfig, permission: &str) -> AuthConfig {
+    cfg.scopes = format!("{} https://graph.microsoft.com/{permission}", cfg.scopes);
+    cfg
+}
+
+/// Gets a token that carries a permission without opening a browser. Works when it was
+/// approved for the tenant before; otherwise nothing changes and it returns false.
+pub(crate) async fn quiet_permission(state: &AppState, permission: &str) -> bool {
+    if has_scope(state, permission).await {
+        return true;
+    }
+    let mut g = state.session.lock().await;
+    let Some(x) = g.as_mut() else { return false };
+    let Some(rt) = x.tokens.refresh_token.clone() else { return false };
+    let Ok(t) = auth::refresh(&state.http, &with_permission(x.cfg.clone(), permission), &rt).await else { return false };
+    if x.remember {
+        if let Some(rt) = &t.refresh_token {
+            let _ = vault::save(&vault::graph_key(&x.info.profile_id), rt);
+        }
+    }
+    let ok = token_has(&t.access_token, permission);
+    x.tokens = t;
+    ok
+}
+
+/// Whether a token is for the account and tenant it was asked for: the browser lets
+/// people choose another account.
+fn token_matches(c: &Value, p: &Profile) -> bool {
+    let name = [s(c, "upn"), s(c, "unique_name"), s(c, "preferred_username")].into_iter().find(|x| !x.is_empty()).unwrap_or_default();
+    s(c, "tid").eq_ignore_ascii_case(&p.tenant_id) && (name.is_empty() || name.eq_ignore_ascii_case(&p.account))
+}
+
+/// Signs in to a saved tenant through the browser, asking for one more permission, without
+/// changing the tenant on screen. The session is kept open beside the current one.
+pub(crate) async fn grant_for(app: &AppHandle, state: &AppState, p: &Profile, permission: &str) -> Res<()> {
+    let cfg = graph_cfg(&p.tenant_id, &p.client_id);
+    let tokens = interactive(state, &with_permission(cfg.clone(), permission), &p.account).await?;
+    if !token_matches(&claims(&tokens.access_token), p) {
+        return Err(format!("You signed in with a different account. Use {}", p.account));
+    }
+    let ok = token_has(&tokens.access_token, permission);
+    if p.remember {
+        if let Some(rt) = &tokens.refresh_token {
+            let _ = vault::save(&vault::graph_key(&p.id), rt);
+        }
+    }
+    let info = SessionInfo {
+        profile_id: p.id.clone(),
+        display_name: p.display_name.clone(),
+        user_principal_name: p.account.clone(),
+        tenant_id: p.tenant_id.clone(),
+        tenant_name: p.tenant_name.clone(),
+        default_domain: String::new(),
+    };
+    {
+        let mut cur = state.session.lock().await;
+        let mut parked = state.parked.lock().await;
+        if let Some(x) = cur.as_mut().filter(|x| x.info.profile_id == p.id) {
+            x.tokens = tokens;
+        } else if let Some(x) = parked.get_mut(&p.id) {
+            x.tokens = tokens;
+        } else {
+            parked.insert(p.id.clone(), Session { cfg, tokens, info: info.clone(), remember: p.remember, exo: None, spo: None, mde: None, arm: None });
+        }
+    }
+    audit::record(app, &info, "Grant Graph permission", &info.tenant_name, ok, permission);
+    if ok { Ok(()) } else { Err(format!("Signed in, but {permission} wasn't approved")) }
 }
 
 /// Signs in again through the browser asking for one more Graph permission (the admin
@@ -60,12 +133,11 @@ pub async fn grant_graph_permission(app: AppHandle, state: State<'_, AppState>, 
     if !EXTRA_PERMISSIONS.contains(&permission.as_str()) {
         return Err(format!("Unknown permission '{permission}'"));
     }
-    let (mut cfg, hint) = {
+    let (cfg, hint) = {
         let g = state.session.lock().await;
         let s = g.as_ref().ok_or("Not signed in")?;
-        (s.cfg.clone(), s.info.user_principal_name.clone())
+        (with_permission(s.cfg.clone(), &permission), s.info.user_principal_name.clone())
     };
-    cfg.scopes = format!("{} https://graph.microsoft.com/{permission}", cfg.scopes);
     let tokens = interactive(&state, &cfg, &hint).await?;
     let who = state.who().await;
     {
@@ -340,4 +412,18 @@ pub fn open_audit_folder(app: AppHandle) -> Res<()> {
     let dir = p.parent().ok_or("No data directory")?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     open::that_detached(dir).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_token_for_another_account_or_tenant_is_refused() {
+        let p = Profile { account: "Admin@contoso.com".into(), tenant_id: "t1".into(), ..Default::default() };
+        assert!(token_matches(&json!({ "tid": "T1", "upn": "admin@contoso.com" }), &p));
+        assert!(!token_matches(&json!({ "tid": "t2", "upn": "admin@contoso.com" }), &p));
+        assert!(!token_matches(&json!({ "tid": "t1", "upn": "other@contoso.com" }), &p));
+        assert!(!token_matches(&Value::Null, &p));
+    }
 }

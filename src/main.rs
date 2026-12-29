@@ -73,6 +73,8 @@ fn main() {
             defender::defender_vulnerability_report,
             billing::billing_snapshot,
             breach_collect::breach_ready,
+            breach_collect::breach_needs_browser,
+            breach_collect::breach_approve,
             breach_collect::breach_report,
             breach_collect::breach_save_evidence,
             breach_collect::breach_report_many,
