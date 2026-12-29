@@ -9,128 +9,21 @@
 //! available for a Microsoft Customer Agreement, and a client that buys through a partner
 //! has no billing account of its own. Anything missing is listed with the reason.
 
-use crate::auth::{self, AuthConfig, Tokens};
+use crate::arm::{arm_get, arm_list, can_read_all, token, ArmError, ARM};
 use crate::commands::{s, Res};
 use crate::graph;
 use crate::state::AppState;
 use chrono::{DateTime, Duration as CDuration, Utc};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, State};
-use tokio::sync::oneshot;
+use tauri::{AppHandle, State};
 
-const ARM: &str = "https://management.azure.com";
 const BILLING: &str = "api-version=2024-04-01";
 /// Renewals and expiries this close are called out.
 const SOON_DAYS: i64 = 60;
 
 const MCA: &str = "MicrosoftCustomerAgreement";
 const MPA: &str = "MicrosoftPartnerAgreement";
-
-/// An access token for Azure Resource Manager, signing in through the browser on first use.
-async fn token(app: &AppHandle, state: &AppState) -> Res<String> {
-    let (cfg, hint) = {
-        let mut guard = state.session.lock().await;
-        let sess = guard.as_mut().ok_or("Not signed in")?;
-        // The built-in client is the Azure CLI, which is pre-authorised for Azure.
-        let own = sess.cfg.client_id != auth::DEFAULT_CLIENT_ID;
-        let cfg = AuthConfig {
-            tenant: sess.cfg.tenant.clone(),
-            client_id: if own { sess.cfg.client_id.clone() } else { crate::spo::SPO_CLIENT_ID.to_string() },
-            scopes: format!("offline_access {ARM}/{}", if own { "user_impersonation" } else { ".default" }),
-        };
-        if let Some(t) = &sess.arm {
-            if t.expires_at > Instant::now() + Duration::from_secs(120) {
-                return Ok(t.access_token.clone());
-            }
-            if let Some(rt) = t.refresh_token.clone() {
-                if let Ok(t) = auth::refresh(&state.http, &cfg, &rt).await {
-                    let at = t.access_token.clone();
-                    sess.arm = Some(t);
-                    return Ok(at);
-                }
-            }
-        }
-        (cfg, sess.info.user_principal_name.clone())
-    };
-    if state.quiet {
-        return Err("Azure needs you to sign in".into());
-    }
-    let _ = app.emit("azure-auth", json!({ "pending": true }));
-    let (tx, rx) = oneshot::channel();
-    if let Some(old) = state.cancel_login.lock().unwrap().replace(tx) {
-        let _ = old.send(());
-    }
-    let result = auth::interactive_login(&state.http, &cfg, &hint, rx).await;
-    state.cancel_login.lock().unwrap().take();
-    let _ = app.emit("azure-auth", json!({ "pending": false }));
-    let t: Tokens = result?;
-    let at = t.access_token.clone();
-    if let Some(sess) = state.session.lock().await.as_mut() {
-        sess.arm = Some(t);
-    }
-    Ok(at)
-}
-
-/// A failed Azure request: the HTTP status (0 if there was no answer) and Azure's message.
-#[derive(Debug, Clone)]
-struct ArmError(u16, String);
-
-impl ArmError {
-    /// Why something is missing, for the report.
-    fn reason(&self, needs: &str) -> String {
-        match self.0 {
-            401 | 403 => format!("Your account isn't allowed to see this. It needs {needs}."),
-            429 => "Azure limited the app's requests. Run the report again in a few minutes.".into(),
-            _ if self.1.is_empty() => format!("Azure returned error {}.", self.0),
-            _ => format!("Azure said: {}", self.1),
-        }
-    }
-}
-
-/// Follow-up links are only followed on Azure's own host, as the token goes with them.
-fn is_arm_url(url: &str) -> bool {
-    url.starts_with("https://management.azure.com/")
-}
-
-async fn arm_get(app: &AppHandle, state: &AppState, url: &str) -> Result<Value, ArmError> {
-    let mut attempt = 0u32;
-    loop {
-        let token = token(app, state).await.map_err(|e| ArmError(0, e))?;
-        let resp = state.http.get(url).bearer_auth(token).send().await.map_err(|e| ArmError(0, format!("Could not reach Azure: {e}")))?;
-        let status = resp.status().as_u16();
-        if matches!(status, 429 | 502 | 503 | 504) && attempt < 3 {
-            attempt += 1;
-            let asked = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok());
-            tokio::time::sleep(Duration::from_secs(asked.unwrap_or(3 * 2u64.pow(attempt)).clamp(1, 60))).await;
-            continue;
-        }
-        let body: Value = serde_json::from_str(&resp.text().await.unwrap_or_default()).unwrap_or(Value::Null);
-        if !(200..300).contains(&status) {
-            let message = body["error"]["message"].as_str().or(body["message"].as_str()).unwrap_or("");
-            return Err(ArmError(status, message.trim().chars().take(300).collect()));
-        }
-        return Ok(body);
-    }
-}
-
-/// Rows of a paged Azure list, up to `max`, and whether there were more.
-async fn arm_list(app: &AppHandle, state: &AppState, path: &str, max: usize) -> Result<(Vec<Value>, bool), ArmError> {
-    let mut out = Vec::new();
-    let mut next = Some(format!("{ARM}{path}"));
-    // Azure can answer with an empty page and a link to the next one.
-    for _ in 0..200 {
-        let Some(url) = next.take() else { break };
-        let page = arm_get(app, state, &url).await?;
-        out.extend(page["value"].as_array().cloned().unwrap_or_default());
-        next = page["nextLink"].as_str().filter(|u| is_arm_url(u)).map(String::from);
-        if out.len() >= max {
-            break;
-        }
-    }
-    Ok((out, next.is_some()))
-}
 
 /// The first value that isn't blank.
 fn first<const N: usize>(values: [String; N]) -> String {
@@ -250,15 +143,6 @@ fn azure_offer(quota: &str) -> String {
         ("aad", "Entra ID only (no Azure resources)"),
     ];
     known.iter().find(|(k, _)| q.starts_with(k)).map(|(_, v)| v.to_string()).unwrap_or_else(|| quota.to_string())
-}
-
-/// Whether effective permissions let someone read everything at that scope, so that
-/// "no resources" really means none.
-fn can_read_all(permissions: &[Value]) -> bool {
-    permissions.iter().any(|p| {
-        let has = |key: &str| p[key].as_array().into_iter().flatten().filter_map(Value::as_str).any(|a| a == "*" || a.eq_ignore_ascii_case("*/read"));
-        has("actions") && !has("notActions")
-    })
 }
 
 /// What's in an Azure subscription, from its resource list and the caller's permissions.
@@ -495,6 +379,25 @@ fn azure_id(b: &Value) -> Option<String> {
     uri.strip_prefix("/subscriptions/").map(|r| r.split('/').next().unwrap_or("").to_string()).filter(|x| !x.is_empty())
 }
 
+/// The partners a tenant's subscriptions were bought through: lowercase tenant ID and name.
+pub(crate) async fn partner_names(st: &AppState, subs: &[Value], tenant: &str) -> HashMap<String, String> {
+    let mut partners = HashMap::new();
+    for x in subs {
+        let owner = s(x, "ownerTenantId").to_lowercase();
+        if !owner.eq_ignore_ascii_case(tenant) && !partners.contains_key(&owner) && crate::commands::is_guid(&owner) {
+            let name = tenant_name(st, &owner).await.unwrap_or_else(|| format!("tenant {owner}"));
+            partners.insert(owner, name);
+        }
+    }
+    partners
+}
+
+/// Another tenant's name from its ID. Only nicer than showing the ID, so failing is fine.
+pub(crate) async fn tenant_name(st: &AppState, id: &str) -> Option<String> {
+    let found = graph::get(st, &format!("/tenantRelationships/findTenantInformationByTenantId(tenantId='{}')", graph::seg(id))).await.ok()?;
+    Some(s(&found, "displayName")).filter(|n| !n.is_empty())
+}
+
 #[tauri::command]
 pub async fn billing_snapshot(app: AppHandle, state: State<'_, AppState>) -> Res<Value> {
     let st: &AppState = &state;
@@ -513,17 +416,7 @@ pub async fn billing_snapshot(app: AppHandle, state: State<'_, AppState>) -> Res
         out.gaps.push(gap("Licence use", "This tenant", e));
         vec![]
     });
-    let mut partners = HashMap::new();
-    for x in &subs {
-        let owner = s(x, "ownerTenantId").to_lowercase();
-        let is_guid = owner.len() == 36 && owner.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
-        if is_guid && !owner.eq_ignore_ascii_case(&tenant) && !partners.contains_key(&owner) {
-            // Only a nicer name than the tenant ID, so failing is fine.
-            let found = graph::get(st, &format!("/tenantRelationships/findTenantInformationByTenantId(tenantId='{owner}')")).await.ok();
-            let name = found.map(|v| s(&v, "displayName")).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("tenant {owner}"));
-            partners.insert(owner, name);
-        }
-    }
+    let partners = partner_names(st, &subs, &tenant).await;
     run.check()?;
 
     run.progress("Signing in to Azure…");
@@ -716,9 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn tokens_only_go_to_azure() {
-        assert!(is_arm_url("https://management.azure.com/subscriptions?x=1"));
-        assert!(!is_arm_url("https://management.azure.com.evil.example/"));
+    fn billing_urls_are_only_built_from_billing_ids() {
         assert!(billing_id(&json!({ "id": "/providers/Microsoft.Billing/billingAccounts/a:b_2019-05-31" })).is_some());
         assert!(billing_id(&json!({ "id": "/subscriptions/x" })).is_none());
     }

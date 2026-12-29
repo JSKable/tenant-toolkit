@@ -11,6 +11,54 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use tauri::{AppHandle, State};
 
+/// People who haven't registered MFA, out of enabled, licensed members, and the finding for it.
+pub(crate) fn registration_finding(members: &[&Value], reg_by_id: &HashMap<String, &Value>) -> (Value, Vec<Value>) {
+    let licensed: Vec<&&Value> = members.iter().filter(|u| u["assignedLicenses"].as_array().is_some_and(|a| !a.is_empty())).collect();
+    let not_registered: Vec<Value> = licensed
+        .iter()
+        .filter(|u| reg_by_id.get(&s(u, "id")).is_some_and(|r| r["isMfaRegistered"] != true))
+        .map(|u| {
+            json!({ "displayName": s(u, "displayName"), "userPrincipalName": s(u, "userPrincipalName"),
+                "methods": reg_by_id.get(&s(u, "id")).map(|r| r["methodsRegistered"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+                "lastSignIn": u["signInActivity"]["lastSignInDateTime"] })
+        })
+        .collect();
+    let ok = licensed.len() - not_registered.len();
+    let p = pct(ok, licensed.len());
+    let f = finding(
+        "MFA registration",
+        if p >= 95.0 { "Good" } else if p >= 80.0 { "Review" } else { "At risk" },
+        format!("{ok} of {} enabled, licensed users ({p:.0}%) have registered MFA", licensed.len()),
+    );
+    (f, not_registered)
+}
+
+/// How MFA is enforced, from security defaults and Conditional Access. `None` = couldn't be read.
+pub(crate) fn enforcement_finding(defaults_on: Option<bool>, ca: Option<&[Value]>) -> Value {
+    let mfa_ca = ca.into_iter().flatten().filter(|p| requires_mfa_for_all(p)).map(|p| s(p, "displayName")).collect::<Vec<_>>();
+    if defaults_on.is_none() && ca.is_none() {
+        finding("MFA enforcement", "Couldn't check", "Needs the Policy.Read.All permission")
+    } else if !mfa_ca.is_empty() {
+        finding("MFA enforcement", "Good", format!("Conditional Access requires MFA for all users: {}", mfa_ca.join(", ")))
+    } else if defaults_on == Some(true) {
+        finding("MFA enforcement", "Good", "Security defaults are on (MFA for everyone, legacy authentication blocked)")
+    } else if ca.is_some_and(|c| c.iter().any(|p| s(p, "state") == "enabled")) {
+        finding("MFA enforcement", "Review", "Conditional Access is on, but no policy requires MFA for all users and all apps. Check the policies cover everyone")
+    } else {
+        finding("MFA enforcement", "At risk", "Neither security defaults nor a Conditional Access policy requires MFA")
+    }
+}
+
+/// Conditional Access policies with their state and what they do, in words.
+pub(crate) fn ca_rows(policies: &[Value]) -> Vec<Value> {
+    policies
+        .iter()
+        .map(|p| json!({ "name": s(p, "displayName"), "state": match s(p, "state").as_str() {
+            "enabled" => "On", "disabled" => "Off", "enabledForReportingButNotEnforced" => "Report-only", x => x }.to_string(),
+            "summary": ca_summary(p), "requiresMfaForAll": requires_mfa_for_all(p), "blocksLegacy": blocks_legacy(p) }))
+        .collect()
+}
+
 const GLOBAL_ADMIN: &str = "62e90394-69f5-4237-9190-012177145e10";
 
 /// Client apps that use legacy (basic) authentication, as sign-in logs name them.
@@ -103,21 +151,9 @@ pub async fn security_report(app: AppHandle, state: State<'_, AppState>) -> Res<
     let registered = |id: &str| reg_by_id.get(id).map(|r| r["isMfaRegistered"] == true);
     let mut not_registered: Vec<Value> = Vec::new();
     if reg.is_some() {
-        let licensed: Vec<&&Value> = members.iter().filter(|u| u["assignedLicenses"].as_array().is_some_and(|a| !a.is_empty())).collect();
-        for u in &licensed {
-            if registered(&s(u, "id")) == Some(false) {
-                not_registered.push(json!({ "displayName": s(u, "displayName"), "userPrincipalName": s(u, "userPrincipalName"),
-                    "methods": reg_by_id.get(&s(u, "id")).map(|r| r["methodsRegistered"].as_array().into_iter().flatten().filter_map(|m| m.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
-                    "lastSignIn": u["signInActivity"]["lastSignInDateTime"] }));
-            }
-        }
-        let ok = licensed.len() - not_registered.len();
-        let p = pct(ok, licensed.len());
-        findings.push(finding(
-            "MFA registration",
-            if p >= 95.0 { "Good" } else if p >= 80.0 { "Review" } else { "At risk" },
-            format!("{ok} of {} enabled, licensed users ({p:.0}%) have registered MFA", licensed.len()),
-        ));
+        let (f, list) = registration_finding(&members, &reg_by_id);
+        not_registered = list;
+        findings.push(f);
     }
 
     // Admins
@@ -193,27 +229,9 @@ pub async fn security_report(app: AppHandle, state: State<'_, AppState>) -> Res<
             None
         }
     };
-    let ca_rows: Vec<Value> = ca
-        .iter()
-        .flatten()
-        .map(|p| json!({ "name": s(p, "displayName"), "state": match s(p, "state").as_str() {
-            "enabled" => "On", "disabled" => "Off", "enabledForReportingButNotEnforced" => "Report-only", x => x }.to_string(),
-            "summary": ca_summary(p), "requiresMfaForAll": requires_mfa_for_all(p), "blocksLegacy": blocks_legacy(p) }))
-        .collect();
-    let mfa_ca = ca.iter().flatten().filter(|p| requires_mfa_for_all(p)).map(|p| s(p, "displayName")).collect::<Vec<_>>();
+    let ca_rows = ca_rows(ca.as_deref().unwrap_or_default());
     let legacy_ca = ca.iter().flatten().filter(|p| blocks_legacy(p)).map(|p| s(p, "displayName")).collect::<Vec<_>>();
-    match (defaults_on, &ca) {
-        (None, None) => findings.push(finding("MFA enforcement", "Couldn't check", "Needs the Policy.Read.All permission")),
-        _ => findings.push(if !mfa_ca.is_empty() {
-            finding("MFA enforcement", "Good", format!("Conditional Access requires MFA for all users: {}", mfa_ca.join(", ")))
-        } else if defaults_on == Some(true) {
-            finding("MFA enforcement", "Good", "Security defaults are on (MFA for everyone, legacy authentication blocked)")
-        } else if ca.as_ref().is_some_and(|c| c.iter().any(|p| s(p, "state") == "enabled")) {
-            finding("MFA enforcement", "Review", "Conditional Access is on, but no policy requires MFA for all users and all apps. Check the policies cover everyone")
-        } else {
-            finding("MFA enforcement", "At risk", "Neither security defaults nor a Conditional Access policy requires MFA")
-        }),
-    }
+    findings.push(enforcement_finding(defaults_on, ca.as_deref()));
 
     // Legacy authentication
     let mut legacy: HashMap<(String, String), (usize, usize, String)> = HashMap::new();

@@ -60,6 +60,11 @@ pub async fn give_back(state: &AppState, copy: AppState) {
         if done.tokens.expires_at > live.tokens.expires_at {
             live.tokens = done.tokens.clone();
         }
+        if let Some(t) = &done.arm {
+            if live.arm.as_ref().map(|l| t.expires_at > l.expires_at).unwrap_or(true) {
+                live.arm = Some(t.clone());
+            }
+        }
         if let Some(t) = &done.exo {
             if live.exo.as_ref().map(|l| t.expires_at > l.expires_at).unwrap_or(true) {
                 live.exo = Some(t.clone());

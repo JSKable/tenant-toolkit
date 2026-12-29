@@ -4732,10 +4732,11 @@ dependencies = [
 
 [[package]]
 name = "tenant-toolkit"
-version = "0.4.11"
+version = "0.4.12"
 dependencies = [
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "futures-util",
  "keyring",
  "open",
