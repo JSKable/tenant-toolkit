@@ -37,10 +37,11 @@ const LOG_LANES: usize = 4;
 const SKIPPED: &str = "Azure was skipped.";
 const MULTI_AZURE: &str = "Open this tenant and run it on its own.";
 
-const HOW_SUBS: &str = "A Global Administrator can check for every subscription: Entra admin center > Entra ID > Properties > Access management for Azure resources > Yes, then sign out and back in, and run this again. Set it back to No afterwards, with the same account.";
+const HOW_SUBS: &str = "A Global Administrator can check for every subscription. Turn on temporary access on the Synnex response page, or by hand: Entra admin center > Entra ID > Properties > Access management for Azure resources > Yes, then sign out and back in, and run this again. Set it back to No afterwards, with the same account.";
 const HOW_ROLES: &str = "In each subscription, open Access control (IAM) > Role assignments and look for \"Foreign Principal\", the supplier's name and anything you don't recognise. Then open Service providers for Azure Lighthouse.";
 const HOW_ACTIVITY: &str = "In each subscription, open Monitor > Activity log and look for role assignments, provider registrations, new VMs, Run Command, storage keys, Key Vault changes, deployments, automation accounts and runbooks.";
 const HOW_VAULT: &str = "Open Key vaults, check Diagnostic settings on each vault, and look in its logs for SecretList and SecretGet.";
+const HOW_RESOURCES: &str = "Open All resources in the Azure portal, and look for storage accounts, VMs, databases, web apps, automation accounts and anything else with keys or passwords.";
 const HOW_POLICIES: &str = "Open Entra ID > Conditional Access > Policies and look for a policy that is On, for Service provider users, all resources, Block access.";
 
 /// One raw response, compressed: a big tenant's sign-in log is hundreds of megabytes.
@@ -377,6 +378,7 @@ fn azure_skipped(why: &str) -> Azure {
         (Area::AzureRoles, "Azure role assignments and Lighthouse", HOW_ROLES),
         (Area::AzureActivity, "Azure activity log", HOW_ACTIVITY),
         (Area::KeyVault, "Key Vaults", HOW_VAULT),
+        (Area::AzureResources, "Azure resources with keys", HOW_RESOURCES),
     ];
     Azure { groups: HashSet::new(), rows: vec![], checks: checks.map(|(a, n, how)| check(a, n, Status::Couldnt, why, how)).to_vec() }
 }
@@ -391,6 +393,7 @@ struct Sub {
     activity: Got<Value>,
     vaults: Vec<Value>,
     vault_check: Check,
+    keyed: Got<Value>,
 }
 
 async fn subscription(r: &Reader<'_>, sub: Value, inc: &Incident, now: DateTime<Utc>) -> Sub {
@@ -404,9 +407,11 @@ async fn subscription(r: &Reader<'_>, sub: Value, inc: &Incident, now: DateTime<
     let (p_roles, p_defs) = (format!("{base}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01"), format!("{base}/providers/Microsoft.Authorization/roleDefinitions?api-version=2022-04-01"));
     let (p_activity, p_vaults) = (format!("{base}/providers/Microsoft.Insights/eventtypes/management/values?api-version=2015-04-01&$filter={}", urlencoding::encode(&range)), format!("{base}/providers/Microsoft.KeyVault/vaults?api-version=2024-11-01"));
     let p_groups = format!("{base}/resourcegroups?api-version=2021-04-01");
+    let p_resources = format!("{base}/resources?api-version=2021-04-01");
     let n = |what: &str| format!("Azure {name} {what}");
+    let n_resources = n("resources");
     let (n_roles, n_defs, n_activity, n_vaults, n_groups) = (n("role assignments"), n("role definitions"), n("activity log"), n("key vaults"), n("resource groups"));
-    let (roles, defs, activity, vaults, groups) = tokio::join!(
+    let (roles, defs, activity, vaults, groups, keyed) = tokio::join!(
         r.list(Api::Azure, &n_roles, &p_roles, "", needs, every),
         r.list(Api::Azure, &n_defs, &p_defs, "", needs, every),
         r.list(Api::Azure, &n_activity, &p_activity, "eventTimestamp", needs, |v| {
@@ -420,6 +425,7 @@ async fn subscription(r: &Reader<'_>, sub: Value, inc: &Incident, now: DateTime<
         }),
         r.list(Api::Azure, &n_vaults, &p_vaults, "", needs, every),
         r.list(Api::Azure, &n_groups, &p_groups, "", needs, every),
+        r.list(Api::Azure, &n_resources, &p_resources, "", needs, |v| breach::key_row(v, &name)),
     );
     let role_names = defs.rows.iter().map(|d| (last_part(&s(d, "id")), s(&d["properties"], "roleName"))).collect();
 
@@ -474,7 +480,7 @@ async fn subscription(r: &Reader<'_>, sub: Value, inc: &Incident, now: DateTime<
         vault_rows.push(json!({ "section": "Key Vault", "subscription": name, "at": "", "local": "", "utc": "", "what": s(&v, "name"), "detail": s(&v, "location"), "who": "", "target": s(&v, "id"), "ip": "", "result": result, "label": breach::REVIEW, "why": why }));
     }
     drop(logs);
-    Sub { name, roles, role_names, lighthouse, lighthouse_check, activity, vaults: vault_rows, vault_check }
+    Sub { name, roles, role_names, lighthouse, lighthouse_check, activity, vaults: vault_rows, vault_check, keyed }
 }
 
 fn last_part(id: &str) -> String {
@@ -506,16 +512,33 @@ struct AzureRead {
     managed: Vec<Value>,
 }
 
+/// Since when this account has had a role at the root of Azure, or None if it has none.
+async fn root_access(r: &Reader<'_>, me: &str, tenant: &str) -> Option<DateTime<Utc>> {
+    let path = format!("/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter={}", urlencoding::encode(&format!("principalId eq '{me}'")));
+    let g = r.list(Api::Azure, "Azure roles at the root", &path, "", "a role at the root of Azure", |v| Some(v.clone())).await;
+    g.rows.iter().filter(|a| breach::sees_all_azure(std::slice::from_ref(a), me, tenant)).filter_map(|a| breach::time(&s(&a["properties"], "createdOn"))).min()
+}
+
 async fn azure_read(r: &Reader<'_>, me: &str, tenant: &str, inc: &Incident, now: DateTime<Utc>) -> Result<AzureRead, String> {
     let g = r.list(Api::Azure, "Azure subscriptions", "/subscriptions?api-version=2022-12-01", "", "a role on the subscriptions", |v| Some(v.clone())).await;
     let mut list = joined(Area::AzureList, "Azure subscriptions", HOW_SUBS, &[&g]);
-    if g.rows.is_empty() {
-        return Err(g.error.unwrap_or_else(|| "None visible to this account. That doesn't mean the tenant has no Azure.".into()));
-    }
+    let seen = g.rows.len();
     // Subscriptions of other tenants that this one manages aren't this customer's.
     let rows: Vec<Value> = g.rows.into_iter().filter(|x| s(x, "tenantId").is_empty() || s(x, "tenantId").eq_ignore_ascii_case(tenant)).collect();
     if rows.is_empty() {
-        return Err("Only subscriptions belonging to other tenants are visible to this account. That doesn't mean the tenant has no Azure.".into());
+        if let Some(e) = g.error {
+            return Err(e);
+        }
+        // An empty list only means there's no Azure when the account can see all of it.
+        return match root_access(r, me, tenant).await {
+            Some(since) if since < now - CDuration::minutes(10) => {
+                list.reason = "This account can see all of Azure in this tenant, and there are no subscriptions.".into();
+                Ok(AzureRead { list, subs: vec![], known: Ok(BTreeMap::new()), managed: vec![] })
+            }
+            Some(_) => Err("No subscriptions are visible yet, but access to all of Azure was only just turned on. Run this again in 10 minutes.".into()),
+            None if seen > 0 => Err("Only subscriptions belonging to other tenants are visible to this account. That doesn't mean the tenant has no Azure.".into()),
+            None => Err("None visible to this account. That doesn't mean the tenant has no Azure.".into()),
+        };
     }
     let mut running = stream::iter(rows.clone().into_iter().map(|x| subscription(r, x, inc, now))).buffer_unordered(3);
     let mut subs = Vec::new();
@@ -542,6 +565,12 @@ async fn azure_read(r: &Reader<'_>, me: &str, tenant: &str, inc: &Incident, now:
 /// Turns what was read from Azure into rows, now that the supplier's accounts are known.
 fn azure_rows(a: AzureRead, ids: &HashSet<String>, known_groups: &HashSet<String>, inc: &Incident) -> Azure {
     let mut out = Azure { rows: vec![], checks: vec![a.list], groups: HashSet::new() };
+    if a.subs.is_empty() {
+        // Only reached when the account can see all of Azure and there's nothing in it.
+        for (area, name) in [(Area::AzureRoles, "Azure role assignments and Lighthouse"), (Area::AzureActivity, "Azure activity log"), (Area::KeyVault, "Key Vaults"), (Area::AzureResources, "Azure resources with keys")] {
+            out.checks.push(check(area, name, Status::Checked, "There are no Azure subscriptions.", ""));
+        }
+    }
     let mut seen = HashSet::new();
     let mut made = HashSet::new();
     for x in &a.subs {
@@ -554,7 +583,7 @@ fn azure_rows(a: AzureRead, ids: &HashSet<String>, known_groups: &HashSet<String
         if let Err(e) = &a.known {
             weaken(&mut c, &format!("The accounts holding the roles couldn't be looked up: {e}"));
         }
-        out.checks.extend([c, x.lighthouse_check, joined(Area::AzureActivity, &format!("Azure activity log: {}", x.name), HOW_ACTIVITY, &[&x.activity]), x.vault_check]);
+        out.checks.extend([c, x.lighthouse_check, joined(Area::AzureActivity, &format!("Azure activity log: {}", x.name), HOW_ACTIVITY, &[&x.activity]), x.vault_check, joined(Area::AzureResources, &format!("Azure resources with keys: {}", x.name), HOW_RESOURCES, &[&x.keyed])]);
         for r in &x.roles.rows {
             // Inherited roles come back with every subscription: one row is enough.
             if seen.insert(s(r, "id").to_lowercase()) {
@@ -571,6 +600,7 @@ fn azure_rows(a: AzureRead, ids: &HashSet<String>, known_groups: &HashSet<String
         out.rows.extend(theirs);
         out.rows.extend(breach::activity_rows(&x.activity.rows, &x.name, ids, inc));
         out.rows.extend(x.vaults);
+        out.rows.extend(x.keyed.rows);
     }
     breach::mark_supplier_roles(&mut out.rows, &out.groups, &made, inc);
     let rank = |v: &Value| [breach::SUSPICIOUS, breach::REVIEW].iter().position(|l| s(v, "label") == *l).unwrap_or(2);
@@ -803,6 +833,7 @@ async fn collect(r: &Reader<'_>, brand: &str, azure: Result<(), String>) -> Res<
     };
     azure.groups.extend(learned);
     crate::respond::learn_groups(r.app, &azure.groups);
+    breach::mark_reach(&mut azure.rows, &crate::respond::past_reach(r.app, &who.tenant_id), inc);
     let ended = breach::delegation_ended(events, &admins);
     checks.extend(azure.checks);
 
@@ -816,7 +847,7 @@ async fn collect(r: &Reader<'_>, brand: &str, azure: Result<(), String>) -> Res<
 }
 
 /// The signed-in account's ID in this tenant, from its own Azure token.
-fn oid(token: &str) -> String {
+pub(crate) fn oid(token: &str) -> String {
     use base64::Engine;
     let claims = token.split('.').nth(1).and_then(|p| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(p.trim_end_matches('=')).ok()).and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     claims.map(|c| s(&c, "oid")).unwrap_or_default()

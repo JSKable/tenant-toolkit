@@ -86,6 +86,7 @@ fn main() {
             respond::respond_workspaces,
             respond::respond_vault_logging,
             respond::respond_mark,
+            respond::respond_elevate,
             intune_apps::all_intune_apps,
             intune_apps::managed_play_status,
             intune_apps::managed_play_add,

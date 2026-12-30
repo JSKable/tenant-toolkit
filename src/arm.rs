@@ -92,15 +92,18 @@ pub(crate) async fn arm_raw(app: &AppHandle, state: &AppState, url: &str) -> Res
     arm_send(app, state, Method::GET, url, None).await
 }
 
-/// Any request. Only used with methods that are safe to repeat (GET, PUT and DELETE).
+/// Any request. Only used for things that are safe to repeat, because it retries.
 pub(crate) async fn arm_send(app: &AppHandle, state: &AppState, method: Method, url: &str, body: Option<&Value>) -> Result<String, ArmError> {
     let mut attempt = 0u32;
     loop {
         let token = token(app, state).await.map_err(|e| ArmError(0, e))?;
         let mut rb = state.http.request(method.clone(), url).bearer_auth(token);
-        if let Some(b) = body {
-            rb = rb.json(b);
-        }
+        rb = match body {
+            Some(b) => rb.json(b),
+            // Azure refuses a POST that doesn't say its body is empty.
+            None if method == Method::POST => rb.body(""),
+            None => rb,
+        };
         let resp = rb.send().await.map_err(|e| ArmError(0, format!("Could not reach Azure: {e}")))?;
         let status = resp.status().as_u16();
         if matches!(status, 429 | 502 | 503 | 504) && attempt < 3 {
