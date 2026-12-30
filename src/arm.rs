@@ -1,9 +1,10 @@
 //! Azure Resource Manager (`management.azure.com`): a delegated token with its own browser
-//! sign-in, read requests with throttling retries, and paging. Read only.
+//! sign-in, requests with throttling retries, and paging. Only `respond` changes anything.
 
 use crate::auth::{self, AuthConfig, Tokens};
 use crate::commands::Res;
 use crate::state::AppState;
+use reqwest::Method;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -88,10 +89,19 @@ pub(crate) async fn arm_get(app: &AppHandle, state: &AppState, url: &str) -> Res
 
 /// The body of a successful answer exactly as Azure sent it.
 pub(crate) async fn arm_raw(app: &AppHandle, state: &AppState, url: &str) -> Result<String, ArmError> {
+    arm_send(app, state, Method::GET, url, None).await
+}
+
+/// Any request. Only used with methods that are safe to repeat (GET, PUT and DELETE).
+pub(crate) async fn arm_send(app: &AppHandle, state: &AppState, method: Method, url: &str, body: Option<&Value>) -> Result<String, ArmError> {
     let mut attempt = 0u32;
     loop {
         let token = token(app, state).await.map_err(|e| ArmError(0, e))?;
-        let resp = state.http.get(url).bearer_auth(token).send().await.map_err(|e| ArmError(0, format!("Could not reach Azure: {e}")))?;
+        let mut rb = state.http.request(method.clone(), url).bearer_auth(token);
+        if let Some(b) = body {
+            rb = rb.json(b);
+        }
+        let resp = rb.send().await.map_err(|e| ArmError(0, format!("Could not reach Azure: {e}")))?;
         let status = resp.status().as_u16();
         if matches!(status, 429 | 502 | 503 | 504) && attempt < 3 {
             attempt += 1;

@@ -1116,6 +1116,7 @@ function showView(v) {
   if (v === 'overview' && !ov.loaded) loadOverview();
   if (v === 'msp' && !msp.rows.length && !msp.running) runMsp();
   else if (v === 'msp' && msp.rows.length && !$('#msp-table').innerHTML) { drawMsp(); $('#msp-export').disabled = false; }
+  if (v === 'respond' && !rs.busy) loadRespond();
   if (v === 'create') drawExchangeQueue();
   if (v === 'recycle' && !rb.loaded) loadRecycle();
   if (v === 'shared' && !sm.loaded) loadShared();
@@ -4287,6 +4288,7 @@ async function runChecksReport(m) {
 // ------------------------------------------------------------------ security posture
 const PERMISSION_WHY = {
   'Policy.Read.All': 'read security defaults, Conditional Access policies and partner settings',
+  'Policy.ReadWrite.ConditionalAccess': 'create or fix the Conditional Access policy that blocks a breached supplier (only when you confirm it)',
   'Directory.AccessAsUser.All': 'disable and delete Entra device records as you (your admin role still decides what you can change)',
   'Reports.Read.All': 'read Microsoft 365 usage reports (mailbox and OneDrive sizes)',
   'DeviceManagementApps.ReadWrite.All': 'assign Intune apps to groups (your Intune role still decides what you can change)',
@@ -4929,6 +4931,7 @@ async function breachReportModal() {
       if (e.target.closest('[data-br-many]')) runBreachMany(m);
       if (e.target.closest('[data-br-save]')) saveBreachReport(m);
       if (e.target.closest('[data-br-evidence]')) saveBreachEvidence(m);
+      if (e.target.closest('[data-br-respond]')) showView('respond');
       if (e.target.closest('[data-br-grant]')) approvePermission('Policy.Read.All').then((ok) => ok && runBreachReport(m));
     }),
     actions: [{ label: 'Run check', kind: 'primary', value: (m) => { runBreachReport(m); return undefined; } }],
@@ -5063,7 +5066,7 @@ function drawBreach(m) {
     ${scoreRow([[r.evidence, 'Evidence of access', breachTone(r.evidence)], [r.blocked.tone === 'good' ? 'Yes' : r.blocked.tone === 'bad' ? 'No' : "Couldn't check", `${r.short} blocked`, { good: 'success', bad: 'danger', warn: 'warn' }[r.blocked.tone]],
       [r.actions.length, `Actions (${r.actions.filter((a) => a.priority === 'Urgent').length} urgent)`, 'warn'], [r.uncheckedCount, "Checks that couldn't be done", r.uncheckedCount ? 'warn' : '']])}
     <p class="hint">${esc(r.evidenceWhy)}</p>
-    <div class="mt-row"><button class="btn sm primary" data-br-save>Save report</button><button class="btn sm" data-br-evidence>Save evidence</button></div>
+    <div class="mt-row"><button class="btn sm primary" data-br-save>Save report</button><button class="btn sm" data-br-evidence>Save evidence</button><button class="btn sm" data-br-respond>Open response page</button></div>
     ${breach.saved ? `<div class="alert info">${icon('check', 'sm')}<span>${savedLinks(breach.saved)}</span></div>` : ''}
     ${r.saved && breach.evidence ? `<div class="alert info">${icon('check', 'sm')}<span>${savedLinks(breach.evidence)}</span></div>` : ''}
     ${head('What needs to be done')}
@@ -5165,6 +5168,239 @@ async function runBreachMany(m) {
     draw(true, failed);
     breachBusy(m, false);
   }
+}
+
+// ------------------------------------------------------------------ Synnex response
+const rs = { v: null, busy: false, problems: [] };
+const PORTAL = { partners: 'https://admin.microsoft.com/Adminportal/Home#/partners', policies: 'https://entra.microsoft.com/#view/Microsoft_AAD_ConditionalAccess/ConditionalAccessBlade/~/Policies', vaults: 'https://portal.azure.com/#view/HubsExtension/BrowseResource/resourceType/Microsoft.KeyVault%2Fvaults' };
+const rsRoles = (r) => r.azure.filter((x) => x.section === 'Role assignment' && (x.supplier || x.foreign));
+
+async function loadRespond() {
+  try { app.profiles = await invoke('list_profiles'); } catch { /* the list from sign-in will do */ }
+  try { rs.v = await invoke('respond_state'); } catch (e) { $('#rs-status').innerHTML = breachError(e); return; }
+  drawRespond();
+}
+function rsBusy(on, text) {
+  rs.busy = on;
+  $('#rs-run').disabled = on;
+  $('#rs-verify').disabled = on || !rs.v?.report;
+  $$('#rs-body button').forEach((b) => { b.disabled = on; });
+  if (on && text) $('#rs-status').innerHTML = `<div class="picker-msg"><span class="spinner sm"></span><span>${esc(text)}</span></div>`;
+}
+/** Runs one action, then redraws the page from what it returns. True if it went through. */
+async function rsDo(text, cmd, args = {}, done = '') {
+  if (rs.busy) return false;
+  rsBusy(true, text);
+  let error = null;
+  try {
+    rs.v = await invokeWithPermission(cmd, { tenantId: app.session.tenantId, ...args });
+    rs.problems = rs.v.problems || [];
+  } catch (e) {
+    error = errText(e);
+    // A failed action is in the record too.
+    try { rs.v = await invoke('respond_state'); } catch { /* keep what's on screen */ }
+  }
+  rsBusy(false);
+  $('#rs-status').innerHTML = error ? breachError(error) : '';
+  drawRespond();
+  if (!error && done) toast(done, 'success');
+  return !error;
+}
+/** What the last action's record says, for a message that doesn't claim more than was checked. */
+function rsOutcome(good) {
+  const last = rs.v.log.at(-1);
+  if (last?.result === 'Done and verified') toast(good, 'success');
+  else toast('Sent, but Microsoft doesn\'t show the change yet. Use Verify now in a minute.', 'info');
+}
+
+async function runRespondCheck() {
+  if (rs.busy) return;
+  rsBusy(true);
+  let stop = () => {};
+  let error = null;
+  try {
+    if (!(await invoke('breach_ready')).policy) await approvePermission('Policy.Read.All');
+    stop = await trackReport('breach', $('#rs-status'), 'Starting…');
+    breach.r = await invoke('breach_report', { skipAzure: false });
+    breach.saved = '';
+    rs.problems = [];
+  } catch (e) { error = e; }
+  stop();
+  $('#rs-status').innerHTML = error ? breachError(error) : '';
+  rsBusy(false);
+  await loadRespond();
+}
+
+async function respondEvidence() {
+  try {
+    const folder = await invoke('pick_folder');
+    if (!folder) return;
+    const v = await invoke('breach_save_evidence', { runId: rs.v.runId, folder });
+    toast(`Saved ${v.files} files and a manifest`, 'success');
+  } catch (e) { toast(String(e), 'error'); }
+  loadRespond();
+}
+async function respondBlock() {
+  const r = rs.v.report;
+  const fix = r.blockFix;
+  if (!(await confirmModal({
+    title: fix ? `Fix "${fix.name.trim()}"?` : `Create "Block ${r.supplier}"?`,
+    body: `${fix ? 'The policy will be turned <b>on</b> for <b>all resources</b>. Nothing else in it changes.' : 'This creates a Conditional Access policy, turned <b>on</b>, that blocks access to <b>all resources</b>.'}
+      It applies only to service provider users from ${esc(r.supplier)}'s tenant (${esc(r.supplierTenant)}), so your own accounts and other partners aren't affected. ${esc(r.short)} won't be able to support this customer until you remove it.`,
+    confirm: fix ? 'Fix policy' : 'Create policy',
+  }))) return;
+  if (await rsDo(fix ? 'Fixing the policy…' : 'Creating the policy…', 'respond_block')) {
+    if (rs.v.report.blocked.tone === 'good') toast(`Verified: ${r.short} is blocked`, 'success'); else rsOutcome('');
+  }
+}
+async function respondRemove(ids) {
+  const r = rs.v.report;
+  const rows = rsRoles(r).filter((x) => ids.includes(x.id));
+  if (!rows.length) return;
+  const theirs = rows.every((x) => x.supplier);
+  if (!(await confirmModal({
+    title: rows.length === 1 ? `Remove ${rows[0].what}?` : `Remove ${rows.length} Azure roles?`,
+    body: `<ul>${rows.map((x) => `<li><b>${esc(x.what)}</b> on ${esc(x.subscription)}<div class="sub">${esc(x.principal)}<br>${esc(x.target)}</div></li>`).join('')}</ul>
+      ${theirs ? `${esc(r.supplier)} loses this access. If this subscription is bought through it, it won't be able to support it.` : `<b>The app can't tell whose group this is.</b> It could be your own company's or another supplier's, and they would lose this access. Check the ID first.`}
+      The details are kept in the record below, so you can give a role back by hand.`,
+    confirm: rows.length === 1 ? 'Remove role' : 'Remove roles',
+    danger: true,
+  }))) return;
+  for (const [i, x] of rows.entries()) {
+    if (!(await rsDo(`Removing ${x.what} (${i + 1} of ${rows.length})…`, 'respond_remove_role', { id: x.id }))) return;
+  }
+  const left = rsRoles(rs.v.report).filter((x) => ids.includes(x.id)).length;
+  if (left) toast(`Azure still shows ${left} of them. Use Verify now in a minute.`, 'info'); else toast('Verified: removed', 'success');
+}
+async function respondLogging(id, name) {
+  rsBusy(true, 'Looking for Log Analytics workspaces…');
+  let list = [];
+  let error = null;
+  try { list = await invoke('respond_workspaces', { tenantId: app.session.tenantId }); } catch (e) { error = e; }
+  rsBusy(false);
+  $('#rs-status').innerHTML = error ? breachError(error) : '';
+  drawRespond();
+  if (error) return;
+  if (!list.length) {
+    await openModal({ title: 'No Log Analytics workspace found', body: `<p>The logs need somewhere to go. Create a Log Analytics workspace in the Azure portal, then try again. Or open the vault there, choose Diagnostic settings, and send the <b>audit</b> logs to a storage account.</p>` });
+    return;
+  }
+  const workspace = await openModal({
+    title: `Turn on logging for ${name}`,
+    body: `<p>Records who reads the vault's secrets from now on. It can't show what was read before. Azure charges a small amount for storing logs.</p>
+      <label>Send the logs to<select id="rs-ws">${list.map((w) => `<option value="${esc(w.id)}">${esc(w.name)} (${esc(w.location)}, ${esc(w.subscription)})</option>`).join('')}</select></label>`,
+    actions: [{ label: 'Cancel', value: null }, { label: 'Turn on logging', kind: 'primary', value: (m) => $('#rs-ws', m).value }],
+  });
+  if (workspace && await rsDo('Turning on logging…', 'respond_vault_logging', { vault: id, workspace })) rsOutcome(`Verified: ${name} is logging`);
+}
+
+function drawRespond() {
+  const { report: r, log, marks, checked, short } = rs.v;
+  $('#rs-verify').disabled = rs.busy || !r;
+  const chip = (t, tone) => `<span class="chip ${tone || ''}">${esc(t)}</span>`;
+  const sub = (t) => (t ? `<div class="sub">${esc(t)}</div>` : '');
+  const card = (title, status, body) => `<div class="card card-pad"><div class="mt-row"><h3 style="margin:0">${esc(title)}</h3>${status}</div><div class="stack" style="margin-top:10px">${body}</div></div>`;
+  const table = (heads, rows) => `<div class="table-wrap"><table><thead><tr>${heads.map((x) => `<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${rows.map((c) => `<tr>${c.map((x) => `<td>${x}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
+  const link = (url, text) => `<button class="btn sm ghost" data-rs-open="${esc(url)}">${icon('external', 'sm')}${esc(text)}</button>`;
+  const p = (t) => `<p class="hint" style="margin:0">${t}</p>`;
+  /** A step only a person can do: ticked by hand, and shown as that. */
+  const manual = (step, extra = '') => `<label class="check-row" style="align-items:flex-start"><input type="checkbox" data-rs-mark="${esc(step)}" ${marks[step] ? 'checked' : ''} /><span>${esc(step)}${extra}${marks[step] ? `<div class="sub">Marked by ${esc(marks[step].by)}, ${esc(fmtDate(marks[step].at))}. Not checked by the app.</div>` : ''}</span></label>`;
+  const parts = [];
+
+  if (!r) {
+    parts.push(card('Start here', '', `${p(`Run the full check for <b>${esc(app.session?.tenantName || 'this tenant')}</b> first. It signs in to Azure too, reads the logs, and takes a few minutes. Results from a saved workbook can't be used, because the app needs to know what's there now.`)}`));
+  } else {
+    parts.push(`<div class="alert warn">${icon('alert', 'sm')}<span><b>Internal.</b> ${esc(r.tenant)}, last checked in full ${esc(r.collectedLocal)} ${esc(r.zone)}. Evidence of access: <b>${esc(r.evidence)}</b>.</span></div>`);
+    parts.push(`<div class="alert info">${icon(r.saved ? 'check' : 'info', 'sm')}<span>${r.saved ? 'Evidence saved.' : rs.v.runId ? 'Save the evidence before you change anything.' : 'The evidence for this check wasn\'t saved and is no longer held. Run the full check again to save it.'}</span>${rs.v.runId && !r.saved ? '<button class="btn sm primary" data-rs-evidence>Save evidence</button>' : ''}<button class="btn sm" data-rs-report>Save report</button></div>`);
+    if (rs.problems.length) parts.push(`<div class="alert warn">${icon('alert', 'sm')}<div><b>Couldn't verify everything.</b>${rs.problems.map((x) => `<div class="sub">${esc(x)}</div>`).join('')}</div></div>`);
+
+    // 1. Block
+    const blocked = r.blocked.tone === 'good';
+    const near = r.nearPolicies.map((x) => p(`<b>${esc(x.name.trim())}</b> doesn't block ${esc(short)}: ${esc(x.why)}.`)).join('');
+    const block = blocked ? p(esc(r.blocked.text))
+      : r.needs.length ? `${p('The app needs the Policy.Read.All permission to see the policies.')}<div class="mt-row"><button class="btn sm primary" data-rs-grant>Approve and verify</button></div>`
+        : r.canBlock ? `${near}<div class="mt-row"><button class="btn sm primary" data-rs-block>${r.blockFix ? `Fix "${esc(r.blockFix.name.trim())}"` : 'Create the block policy'}</button>${link(PORTAL.policies, 'Open policies')}</div>`
+          : `${near}${p(r.tier === "Couldn't check" || r.securityDefaults == null ? 'The licence or security defaults couldn\'t be read, so the app can\'t tell whether a policy would work here.' : r.securityDefaults ? `Security defaults are on, and Microsoft doesn't allow Conditional Access policies alongside them. Turning them off removes MFA for everyone unless policies replace it first, so the app doesn't do that. Remove ${esc(short)}'s roles instead.` : `This tenant doesn't have Entra ID P1, so it can't block ${esc(short)} with a policy. Remove its roles instead.`)}`;
+    parts.push(card(`1. Block ${short}`, chip(blocked ? 'Blocked' : r.blocked.tone === 'bad' ? 'Not blocked' : "Couldn't check", blocked ? 'success' : r.blocked.tone === 'bad' ? 'danger' : 'warn'), block));
+
+    // 2. Delegated admin roles
+    const gone = r.ended.filter((e) => e.supplier);
+    const maybe = r.ended.filter((e) => !e.supplier);
+    parts.push(card(`2. ${short}'s delegated admin roles`, gone.length && gone.every((e) => e.left === 0) ? chip('Removed', 'success') : chip('Check by hand', 'warn'),
+      `${r.ended.map((e) => p(`${e.supplier ? `<b>${esc(short)}'s group</b>` : `A partner's group (${esc(e.group)})`} lost ${e.roles} role${e.roles === 1 ? '' : 's'} on ${esc(e.local)} ${esc(r.zone)}${e.left ? `, but still holds <b>${e.left}</b>` : ' and holds none now'}.`)).join('') || p('The audit log doesn\'t show any partner roles being removed.')}
+      ${maybe.length ? p(`The app learns which groups are ${esc(short)}'s from a tenant where it used Azure. Until then, it can't tell whose this was.`) : ''}
+      ${p(`Only the Microsoft 365 admin center shows whether ${esc(short)} is still a partner. Keep your own company's access.`)}
+      ${manual(`Checked Partner relationships and removed ${short}'s roles`)}<div class="mt-row">${link(PORTAL.partners, 'Open Partner relationships')}</div>`));
+
+    // 3. Azure roles
+    const roles = rsRoles(r);
+    const theirs = roles.filter((x) => x.supplier);
+    const unread = breachArea(r, /^Azure (role|Lighthouse|subscriptions)/);
+    const lighthouse = r.azure.filter((x) => x.section === 'Azure Lighthouse' && x.supplier).length;
+    parts.push(card(`3. ${short}'s Azure roles`, theirs.length || lighthouse ? chip(`${theirs.length + lighthouse} to remove`, 'danger') : roles.length ? chip('Review', 'warn') : unread === 'Checked' ? chip('None found', 'success') : chip(unread, 'warn'),
+      `${unread === 'Checked' ? '' : p(`${unread === "Couldn't check" ? 'No Azure subscriptions could be read.' : 'Not every subscription could be read.'} There may be roles the app can't see. ${esc(r.checks.find((c) => c.name === 'Azure subscriptions')?.manual || '')}`)}
+      ${lighthouse ? p(`${esc(short)} also has Azure Lighthouse access. Remove it in the Azure portal under Service providers.`) : ''}
+      ${roles.length ? table(['Role', 'Whose', 'Where', 'Why', ''], roles.map((x) => [`<b>${esc(x.what)}</b>${sub(x.local)}`, `${x.supplier ? chip(short, 'danger') : chip('Another tenant', 'warn')}${sub(x.principal)}`, `${esc(x.subscription)}${sub(x.target)}`, `${x.label === 'Suspicious' ? chip('Suspicious', 'danger') : ''}${sub(x.why)}`, `<button class="btn sm danger" data-rs-remove="${esc(x.id)}">Remove</button>`])) : p('No roles held by another tenant\'s group are left in what the app could read.')}
+      ${theirs.length > 1 ? `<div class="mt-row"><button class="btn sm danger" data-rs-remove-all>Remove all ${theirs.length} of ${esc(short)}'s</button></div>` : ''}`));
+
+    // 4. Key Vaults
+    const vaults = r.azure.filter((x) => x.section === 'Key Vault');
+    const asked = r.signins.filter((x) => x.vault && x.label === 'Suspicious').length;
+    const vaultRead = breachArea(r, /^(Key Vaults|Azure subscriptions)/);
+    if (vaults.length || asked) {
+      const step = 'Rotated every secret, key and certificate in the vaults';
+      parts.push(card('4. Key Vaults', asked ? (marks[step] ? chip('Marked as rotated', '') : chip('Rotate the secrets', 'danger')) : chip('Review', 'warn'),
+        `${asked ? `<div class="alert error">${icon('alert', 'sm')}<span>${asked} suspicious ${short} sign-in${asked === 1 ? '' : 's'} asked for Key Vault. Treat every secret in these vaults as stolen. The app can't read or change secrets, so rotate them by hand.</span></div>` : ''}
+        ${vaults.length ? table(['Vault', 'Logging', 'What that means', ''], vaults.map((x) => [`<b>${esc(x.what)}</b>${sub(x.subscription)}`, chip(x.result, x.result === 'Logging on' ? 'success' : 'warn'), esc(x.why), x.result === 'Logging off' ? `<button class="btn sm" data-rs-log="${esc(x.target)}" data-name="${esc(x.what)}">Turn on logging</button>` : ''])) : ''}
+        ${manual(step)}<div class="mt-row">${link(PORTAL.vaults, 'Open Key vaults')}</div>`));
+    } else {
+      parts.push(card('4. Key Vaults', vaultRead === 'Checked' ? chip('None found', 'success') : chip(vaultRead, 'warn'), p(vaultRead === 'Checked' ? 'No Key Vaults in any subscription.' : 'No Key Vaults in what the app could read.')));
+    }
+
+    // 5. The rest of the report's actions, for a person to work through
+    const rest = r.actions.filter((a) => !/^(Block|Azure roles|Key Vault)/.test(a.step) && !/Save evidence/.test(a.what));
+    const open = rest.filter((a) => !marks[a.what]).length;
+    parts.push(card('5. Check by hand', open ? chip(`${open} left`, 'warn') : chip('All marked', ''),
+      `${p('The app can\'t judge these. Tick each one when you\'ve done it: your name and the time are kept.')}${rest.map((a) => manual(a.what, ` ${chip(a.priority, breachTone(a.priority))}<div class="sub">${esc(a.why)} ${esc(a.where)}</div>`)).join('')}`));
+  }
+
+  if (log.length) {
+    parts.push(card('Record', '', `${p('What was done in this tenant from this computer. It\'s also in the activity log.')}${table(['When', 'What', 'Result', 'Detail', 'Who'], log.slice().reverse().map((x) => [esc(fmtDate(x.at)), esc(x.what), chip(x.result, { 'Done and verified': 'success', Failed: 'danger', 'Sent, not verified yet': 'warn' }[x.result]), `<span class="sub">${esc(x.detail)}</span>`, esc(x.by)]))}`));
+  }
+  if (checked.length) {
+    parts.push(card('Tenants checked since the app opened', '', `${p(`Azure is only read when you run the check from this page or for one tenant.`)}${table(['Tenant', 'Evidence', `${short} blocked`, `${short}'s Azure roles`, 'Checked', ''], checked.map((c) => {
+      const here = c.tenantId.toLowerCase() === app.session?.tenantId?.toLowerCase();
+      const prof = (app.profiles || []).find((x) => x.tenantId.toLowerCase() === c.tenantId.toLowerCase());
+      return [`<b>${esc(c.tenant)}</b>`, chip(c.evidence, breachTone(c.evidence)), c.blocked.tone === 'good' ? chip('Yes', 'success') : c.blocked.tone === 'bad' ? chip(c.canBlock ? 'No' : 'No, can\'t use a policy', 'danger') : chip("Couldn't check", 'warn'),
+        c.roles ? chip(`${c.roles} left`, 'danger') : c.azure === 'Checked' ? chip('None found', 'success') : chip(c.azure, 'warn'), `${esc(c.collected)} ${esc(c.zone)}`,
+        here ? chip('Open', '') : prof ? `<button class="btn sm" data-rs-switch="${esc(prof.id)}">Switch to it</button>` : ''];
+    }))}`));
+  }
+  $('#rs-body').innerHTML = parts.join('');
+}
+function initRespond() {
+  $('#rs-run').addEventListener('click', runRespondCheck);
+  $('#rs-verify').addEventListener('click', async () => {
+    if (await rsDo('Reading the policies, roles and vaults again…', 'respond_verify')) toast(rs.problems.length ? 'Verified what could be read' : 'Read again: the page shows what\'s there now', rs.problems.length ? 'info' : 'success');
+  });
+  $('#rs-body').addEventListener('click', async (e) => {
+    const b = e.target.closest('button');
+    if (!b || rs.busy) return;
+    const d = b.dataset;
+    if ('rsBlock' in d) respondBlock();
+    else if (d.rsRemove) respondRemove([d.rsRemove]);
+    else if ('rsEvidence' in d) respondEvidence();
+    else if ('rsReport' in d) saveReport(breachBook(rs.v.report));
+    else if ('rsRemoveAll' in d) respondRemove(rsRoles(rs.v.report).filter((x) => x.supplier).map((x) => x.id));
+    else if (d.rsLog) respondLogging(d.rsLog, d.name);
+    else if (d.rsOpen) invoke('open_url', { url: d.rsOpen }).catch((err) => toast(String(err), 'error'));
+    else if (d.rsSwitch) switchTo(d.rsSwitch);
+    else if ('rsGrant' in d && await approvePermission('Policy.Read.All')) rsDo('Reading the policies again…', 'respond_verify');
+  });
+  $('#rs-body').addEventListener('change', async (e) => {
+    const step = e.target.dataset.rsMark;
+    if (step) await rsDo('Saving…', 'respond_mark', { step, done: e.target.checked });
+  });
 }
 
 const REPORTS = [
@@ -8071,6 +8307,7 @@ async function init() {
   initDevices();
   initOverview();
   initReports();
+  initRespond();
   initRecycle();
   initTrace();
   initShared();

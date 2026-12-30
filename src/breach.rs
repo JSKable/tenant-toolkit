@@ -220,6 +220,42 @@ pub(crate) struct Block {
     pub excludes_people: bool,
     /// Policies aimed at service providers that don't count, and why.
     pub near: Vec<(String, Vec<String>)>,
+    /// The first of those that would block just the supplier if it were on, for all resources.
+    pub fix: Option<(String, String)>,
+}
+
+/// The change that turns a policy that's nearly a block into one.
+pub(crate) fn block_fix() -> Value {
+    json!({ "state": "enabled", "conditions": { "applications": { "includeApplications": ["All"], "excludeApplications": [] } } })
+}
+
+/// Whether `block_fix` would make this policy block the supplier and nobody else.
+fn fixable(p: &Value, inc: &Incident) -> bool {
+    let users = &p["conditions"]["users"];
+    let members = list(&users["includeGuestsOrExternalUsers"]["externalTenants"]["members"]);
+    let others = ["includeUsers", "includeGroups", "includeRoles"].iter().any(|k| list(&users[*k]).iter().any(|x| x != "None"));
+    let mut fixed = p.clone();
+    fixed["state"] = json!("enabled");
+    fixed["conditions"]["applications"]["includeApplications"] = json!(["All"]);
+    fixed["conditions"]["applications"]["excludeApplications"] = json!([]);
+    !others && members.len() == 1 && list(&p["grantControls"]["builtInControls"]) == ["block"] && block_gaps(&fixed, inc).is_empty()
+}
+
+/// A new policy that blocks the supplier's accounts from everything, and nobody else.
+pub(crate) fn block_policy(inc: &Incident) -> Value {
+    json!({
+        "displayName": format!("Block {}", inc.supplier),
+        "state": "enabled",
+        "conditions": {
+            "clientAppTypes": ["all"],
+            "applications": { "includeApplications": ["All"] },
+            "users": { "includeGuestsOrExternalUsers": {
+                "guestOrExternalUserTypes": "serviceProvider",
+                "externalTenants": { "@odata.type": "#microsoft.graph.conditionalAccessEnumeratedExternalTenants", "membershipKind": "enumerated", "members": [inc.tenant_id] },
+            } },
+        },
+        "grantControls": { "operator": "OR", "builtInControls": ["block"] },
+    })
 }
 
 fn list(v: &Value) -> Vec<String> {
@@ -327,6 +363,9 @@ pub(crate) fn find_block(policies: &[Value], inc: &Incident) -> Block {
         let gaps = block_gaps(p, inc);
         let name = s(p, "displayName");
         if !gaps.is_empty() {
+            if out.fix.is_none() && fixable(p, inc) {
+                out.fix = Some((s(p, "id"), name.clone()));
+            }
             out.near.push((name, gaps));
             continue;
         }
@@ -448,6 +487,8 @@ pub(crate) struct Event {
     pub ip: String,
     pub target: String,
     pub target_ids: Vec<String>,
+    /// The first group among the targets.
+    pub target_group: String,
     pub result: String,
     /// The change touched MFA methods, or made a group able to hold roles.
     pub mfa: bool,
@@ -477,6 +518,7 @@ pub(crate) fn event(v: &Value) -> Event {
         ip: s(u, "ipAddress"),
         target: targets.iter().map(|t| first([s(t, "userPrincipalName"), s(t, "displayName"), s(t, "id")])).filter(|x| !x.is_empty()).collect::<Vec<_>>().join("; "),
         target_ids: targets.iter().map(|t| s(t, "id")).collect(),
+        target_group: targets.iter().find(|t| s(t, "type") == "Group").map(|t| s(t, "id").to_lowercase()).unwrap_or_default(),
         result: if result == "success" { "Success".into() } else if result.is_empty() { "Unknown".into() } else { format!("{}{}", result[..1].to_uppercase(), &result[1..]) },
         mfa: changed.iter().any(|(k, _)| k.contains("strongauthentication")),
         role_group: changed.iter().any(|(k, n)| k.contains("isassignabletorole") && n.contains("true")),
@@ -649,8 +691,65 @@ pub(crate) fn assignment_row(a: &Value, sub: &str, role: &str, known: Option<&BT
     if label.is_empty() && !why.is_empty() {
         label = REVIEW;
     }
-    json!({ "section": "Role assignment", "subscription": sub, "at": at, "local": local(&at, inc), "utc": utc(&at), "what": role, "detail": kind,
+    json!({ "section": "Role assignment", "id": s(a, "id"), "principal": s(p, "principalId"), "subscription": sub, "at": at, "local": local(&at, inc), "utc": utc(&at), "what": role, "detail": kind,
         "who": found.cloned().unwrap_or(id), "target": s(p, "scope"), "ip": "", "result": "", "foreign": foreign, "new": new, "label": label, "why": why.join(" ") })
+}
+
+/// The supplier's own groups, from the sign-in tokens its accounts used in Azure.
+pub(crate) fn supplier_groups(e: &Value) -> Vec<String> {
+    s(&e["claims"], "groups").split(',').map(|g| g.trim().to_lowercase()).filter(|g| crate::commands::is_guid(g)).collect()
+}
+
+/// Role assignments made by the supplier or from an address used in the attack.
+pub(crate) fn roles_made(events: &[Value], ids: &HashSet<String>, inc: &Incident) -> HashSet<String> {
+    events
+        .iter()
+        .filter(|e| azure_by_supplier(e, ids, inc) || failed_ip(&s(&e["httpRequest"], "clientIpAddress"), inc))
+        .filter(|e| s(&e["operationName"], "value").eq_ignore_ascii_case("Microsoft.Authorization/roleAssignments/write"))
+        .map(|e| s(e, "resourceId").to_lowercase())
+        .collect()
+}
+
+/// Marks the role assignments known to be the supplier's: held by one of its groups, or made
+/// by its accounts.
+pub(crate) fn mark_supplier_roles(rows: &mut [Value], groups: &HashSet<String>, made: &HashSet<String>, inc: &Incident) {
+    for r in rows.iter_mut().filter(|r| s(r, "section") == "Role assignment") {
+        // Only a group from another tenant: a guest's token would list this tenant's own groups.
+        let theirs = r["foreign"] == true && groups.contains(&s(r, "principal").to_lowercase());
+        let by_them = made.contains(&s(r, "id").to_lowercase());
+        if !theirs && !by_them {
+            continue;
+        }
+        let mut why = Vec::new();
+        if by_them {
+            why.push(format!("Created by a {} account or from an address used in the attack.", inc.short));
+        }
+        if theirs {
+            why.push(format!("Held by one of {}'s own groups. Removing GDAP doesn't remove it.", inc.supplier));
+        }
+        if r["new"] == true {
+            why.push("Created since the incident.".into());
+        }
+        r["supplier"] = json!(true);
+        r["label"] = json!(if by_them || r["new"] == true || s(r, "label") == SUSPICIOUS { SUSPICIOUS } else { REVIEW });
+        r["why"] = json!(why.join(" "));
+    }
+}
+
+/// Partner groups that lost their delegated admin (GDAP) roles, from the audit log. Microsoft's
+/// own service removes the roles when a relationship ends.
+pub(crate) fn delegation_ended(events: &[Event], admins: &[Value]) -> Vec<Value> {
+    let mut out: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.by == "Partner Customer Delegated Admin Offline Processor" && e.result == "Success" && e.activity.eq_ignore_ascii_case("Remove member from role") && !e.target_group.is_empty()) {
+        let x = out.entry(e.target_group.clone()).or_default();
+        x.0 += 1;
+        if time(&e.at) > time(&x.1) {
+            x.1 = e.at.clone();
+        }
+    }
+    out.into_iter()
+        .map(|(group, (roles, at))| json!({ "group": group, "roles": roles, "at": at, "left": admins.iter().filter(|a| s(a, "id").eq_ignore_ascii_case(&group)).count() }))
+        .collect()
 }
 
 /// An Azure Lighthouse registration as a row.
@@ -720,6 +819,10 @@ pub(crate) struct Facts {
     pub needs: Vec<String>,
     /// The raw responses were saved to a folder.
     pub saved: bool,
+    /// Partner groups whose delegated admin roles were removed (see `delegation_ended`).
+    pub ended: Vec<Value>,
+    /// The supplier's own groups, as far as they're known.
+    pub groups: HashSet<String>,
 }
 
 pub(crate) struct Step {
@@ -829,11 +932,22 @@ pub(crate) fn assess(f: &Facts, inc: &Incident, now: DateTime<Utc>) -> Result_ {
     if successful > 0 {
         sign.push(format!("{} from its tenant", count(successful, "successful sign-in", "successful sign-ins")));
     }
+    // Delegated admin roles that have since been removed
+    let ended: Vec<String> = f.ended.iter().map(|e| {
+        let theirs = f.groups.contains(&s(e, "group"));
+        let (n, left) = (e["roles"].as_u64().unwrap_or(0) as usize, e["left"].as_u64().unwrap_or(0) as usize);
+        format!("{} lost {} on {} {}{}.", if theirs { format!("{}'s group", inc.short) } else { format!("A partner's group ({})", s(e, "group")) }, count(n, "delegated admin role", "delegated admin roles"), local(&s(e, "at"), inc), inc.zone,
+            if left > 0 { format!(", but still holds {left}") } else if theirs { " and holds none now".into() } else { format!(" and holds none now. Check whether that was {}", inc.short) })
+    }).collect();
+    let gdap_gone = f.ended.iter().any(|e| f.groups.contains(&s(e, "group")) && e["left"] == 0);
+    let azure_left = f.azure.iter().filter(|r| r["supplier"] == true).count();
     let signs = if sign.is_empty() { format!("No sign of {} was found, but that doesn't prove it has no access.", inc.short) } else { format!("{}.", sign.join(", and ")) };
     let (status, why) = if let Some(p) = &f.block.policy {
         (DONE, format!("The Conditional Access policy \"{p}\" blocks it."))
     } else if policies != Status::Checked {
         (COULDNT, gaps(&[Area::Policies]))
+    } else if gdap_gone && azure_left == 0 {
+        (REVIEW, format!("No policy blocks it. {}", ended.join(" ")))
     } else if removed > 0 {
         (REVIEW, "The audit log shows a partner being removed. The app can't tell which roles are left, so check Partner relationships.".into())
     } else if sign.is_empty() {
@@ -841,6 +955,7 @@ pub(crate) fn assess(f: &Facts, inc: &Incident, now: DateTime<Utc>) -> Result_ {
     } else {
         (TODO, format!("No policy blocks it. {signs}"))
     };
+    let why = if ended.is_empty() || why.contains(&ended[0]) { why } else { format!("{why} {}", ended.join(" ")) };
     steps.push(Step { name: format!("Block {}", inc.short), status, why: why.clone() });
     let mfa_note = "MFA alone doesn't stop this, because the stolen session had already passed MFA.";
     if status != DONE {
@@ -858,7 +973,7 @@ pub(crate) fn assess(f: &Facts, inc: &Incident, now: DateTime<Utc>) -> Result_ {
             } else {
                 "This tenant doesn't have Entra ID P1, so it can't use Conditional Access to block it."
             };
-            act("Urgent", 0, remove, format!("{cant} {why}{near} {mfa_note}"), &m365);
+            act(if gdap_gone { "High" } else { "Urgent" }, 0, remove, format!("{cant} {why}{near} {mfa_note}"), &m365);
         }
     } else {
         act("High", 0, format!("Look at {}'s roles and remove any that aren't needed. {keep} Removing GDAP doesn't remove Azure roles.", inc.supplier),
@@ -910,8 +1025,8 @@ pub(crate) fn assess(f: &Facts, inc: &Incident, now: DateTime<Utc>) -> Result_ {
     // 3. Azure roles
     let roles: Vec<&Value> = f.azure.iter().filter(|r| ["Role assignment", "Azure Lighthouse"].contains(&s(r, "section").as_str()) && !s(r, "label").is_empty()).collect();
     let foreign = roles.iter().filter(|r| r["foreign"] == true).count();
-    let delegated = roles.iter().filter(|r| r["supplier"] == true).count();
-    let bad_roles = roles.iter().filter(|r| s(r, "label") == SUSPICIOUS).count();
+    let delegated = roles.iter().filter(|r| r["supplier"] == true && s(r, "section") == "Azure Lighthouse").count();
+    let bad_roles = roles.iter().filter(|r| s(r, "section") == "Role assignment" && (r["supplier"] == true || s(r, "label") == SUSPICIOUS)).count();
     let role_areas = [st(Area::AzureList), st(Area::AzureRoles)];
     let status = if delegated + bad_roles > 0 { TODO } else { review_step(roles.len(), &role_areas) };
     steps.push(Step { name: "Azure roles".into(), status, why: match (delegated + bad_roles, roles.len()) {
@@ -924,7 +1039,7 @@ pub(crate) fn assess(f: &Facts, inc: &Incident, now: DateTime<Utc>) -> Result_ {
         act("Urgent", 2, format!("Remove {}'s Azure Lighthouse access.", inc.supplier), format!("{} for {}'s tenant. Removing GDAP doesn't remove this.", count(delegated, "delegation is", "delegations are"), inc.short), "Azure portal > Service providers > Service provider offers and Delegations");
     }
     if bad_roles > 0 {
-        act("Urgent", 2, format!("Remove the role assignments given to or by {} accounts.", inc.short), format!("{}: see the Azure sheet.", count(bad_roles, "assignment", "assignments")), "Azure portal > Subscriptions > (subscription) > Access control (IAM) > Role assignments");
+        act("Urgent", 2, format!("Remove the role assignments given to or by {} accounts and groups.", inc.short), format!("{}: see the Azure sheet.", count(bad_roles, "assignment", "assignments")), "Azure portal > Subscriptions > (subscription) > Access control (IAM) > Role assignments");
     }
     if roles.len() > delegated + bad_roles {
         act("High", 2, format!("Check the flagged Azure roles and remove any that are {}'s or that nobody recognises. {keep}", inc.short),
@@ -1061,7 +1176,7 @@ pub(crate) fn view(f: &Facts, inc: &Incident, now: DateTime<Utc>) -> Value {
         "None found" => "Nothing suspicious in the logs that were read. This isn't proof that nothing happened.".to_string(),
         _ => format!("Not enough could be read to say. {}", r.missing.join(" ")),
     };
-    json!({
+    let mut v = json!({
         "ok": true, "tenant": f.tenant, "tenantId": f.tenant_id, "collected": f.collected, "collectedUtc": utc(&f.collected), "collectedLocal": local(&f.collected, inc),
         "supplier": inc.supplier, "short": inc.short, "supplierTenant": inc.tenant_id, "zone": inc.zone, "source": inc.source, "startUtc": utc(inc.start), "azureStartUtc": utc(inc.azure_start),
         "evidence": r.evidence, "evidenceWhy": meaning, "missing": r.missing, "blocked": blocked, "blockEveryone": f.block.everyone,
@@ -1073,7 +1188,30 @@ pub(crate) fn view(f: &Facts, inc: &Incident, now: DateTime<Utc>) -> Value {
         "uncheckedCount": f.checks.iter().filter(|c| c.status == Status::Couldnt).count(), "partlyCount": f.checks.iter().filter(|c| c.status == Status::Partly).count(),
         "signins": f.signins, "signinsStatus": area_status(&f.checks, Area::SignIns).text(), "changes": f.changes, "changesStatus": area_status(&f.checks, Area::Audit).text(),
         "partners": f.partners, "admins": f.admins, "accounts": f.accounts, "apps": f.apps, "posture": f.posture, "policies": f.policies, "azure": f.azure, "notes": f.notes, "needs": f.needs,
-    })
+    });
+    v["blockFix"] = f.block.fix.as_ref().map(|(id, name)| json!({ "id": id, "name": name })).unwrap_or(Value::Null);
+    v["canBlock"] = json!(f.tier.premium() && f.defaults_on == Some(false));
+    v["ended"] = f
+        .ended
+        .iter()
+        .map(|e| {
+            let mut e = e.clone();
+            e["supplier"] = json!(f.groups.contains(&s(&e, "group")));
+            e["local"] = json!(local(&s(&e, "at"), inc));
+            e
+        })
+        .collect();
+    v
+}
+
+/// A result with nothing in it, for tests in other modules.
+#[cfg(test)]
+pub(crate) fn blank_facts() -> Facts {
+    Facts {
+        tenant: "Contoso".into(), tenant_id: "t".into(), collected: String::new(), brand: String::new(), tier: Tier::P1, checks: vec![], block: Block::default(), defaults_on: Some(false),
+        partners: vec![], signins: vec![], changes: vec![], admins: vec![], accounts: vec![], apps: vec![], posture: vec![], policies: vec![], azure: vec![], notes: vec![], needs: vec![],
+        saved: false, ended: vec![], groups: HashSet::new(),
+    }
 }
 
 #[cfg(test)]
@@ -1272,6 +1410,52 @@ mod tests {
     }
 
     #[test]
+    fn the_policy_it_creates_is_a_block_and_a_nearly_right_one_can_be_fixed() {
+        let b = find_block(&[block_policy(&INCIDENT)], &INCIDENT);
+        assert!(b.policy.is_some() && !b.everyone && b.near.is_empty());
+        // Resources left at "None", which blocks nothing.
+        let mut p = policy("enabled", "serviceProvider", members(INCIDENT.tenant_id));
+        p["id"] = json!("p1");
+        p["conditions"]["applications"]["includeApplications"] = json!(["None"]);
+        let fix = |p: &Value| find_block(std::slice::from_ref(p), &INCIDENT).fix.is_some();
+        assert!(fix(&p));
+        // Not for one that would also block other people, or that needs more than that.
+        let with = |path: &str, v: Value| { let mut q = p.clone(); *q.pointer_mut(path).unwrap() = v; q };
+        assert!(!fix(&with("/conditions/users/includeUsers", json!(["All"]))));
+        assert!(!fix(&with("/conditions/users/includeGuestsOrExternalUsers/externalTenants", json!({ "membershipKind": "all" }))));
+        assert!(!fix(&with("/conditions/users/includeGuestsOrExternalUsers/externalTenants/members", json!([INCIDENT.tenant_id, OTHER]))));
+        assert!(!fix(&with("/grantControls/builtInControls", json!(["mfa"]))));
+        assert!(!fix(&with("/conditions/locations", json!({ "includeLocations": [OTHER] }))));
+    }
+
+    #[test]
+    fn roles_held_or_made_by_the_supplier_are_marked() {
+        let row = |id: &str, who: &str, at: &str| assignment_row(&json!({ "id": id, "properties": { "principalId": who, "principalType": "ForeignGroup", "createdOn": at, "scope": "/x" } }), "Sub", "Owner", None, &HashSet::new(), &INCIDENT);
+        let (old, new) = ("2025-01-01T00:00:00Z", "2026-12-27T08:00:00Z");
+        let mut rows = [row("/a/1", OTHER, old), row("/a/2", OTHER, new), row("/a/3", "else", old), row("/a/4", "else", new)];
+        let event = json!({ "operationName": { "value": "Microsoft.Authorization/roleAssignments/write" }, "resourceId": "/A/4", "httpRequest": { "clientIpAddress": INCIDENT.failed_ips[0] }, "claims": { "groups": format!("{OTHER},junk") } });
+        assert_eq!(supplier_groups(&event), [OTHER]);
+        mark_supplier_roles(&mut rows, &HashSet::from([OTHER.to_string()]), &roles_made(&[event], &HashSet::new(), &INCIDENT), &INCIDENT);
+        assert_eq!(rows.each_ref().map(|r| (s(r, "label"), r["supplier"] == true)), [(REVIEW.into(), true), (SUSPICIOUS.into(), true), (REVIEW.into(), false), (SUSPICIOUS.into(), true)]);
+    }
+
+    #[test]
+    fn ended_delegation_counts_only_when_the_group_is_known_to_be_theirs() {
+        let e = Event { at: "2026-12-28T16:00:00Z".into(), activity: "Remove member from role".into(), by: "Partner Customer Delegated Admin Offline Processor".into(), target_group: OTHER.into(), result: "Success".into(), ..Default::default() };
+        let mut f = facts(Tier::Free);
+        f.partners = vec![json!({ "supplier": true })];
+        f.ended = delegation_ended(&[e.clone(), e], &[]);
+        assert_eq!((f.ended.len(), f.ended[0]["roles"].as_u64(), f.ended[0]["left"].as_u64()), (1, Some(2), Some(0)));
+        let run = |f: &Facts| assess(f, &INCIDENT, now()).steps.remove(0);
+        assert_eq!(run(&f).status, TODO);
+        f.groups.insert(OTHER.into());
+        assert_eq!(run(&f).status, REVIEW);
+        // It still holds an Azure role.
+        f.azure = vec![json!({ "section": "Role assignment", "supplier": true, "label": REVIEW })];
+        assert_eq!(run(&f).status, TODO);
+    }
+
+    #[test]
     fn vault_logging_needs_the_audit_log() {
         let d = |log: Value| [json!({ "properties": { "logs": [log] } })];
         assert!(vault_logging(&d(json!({ "category": "AuditEvent", "enabled": true }))));
@@ -1289,7 +1473,7 @@ mod tests {
         Facts {
             tenant: "Contoso".into(), tenant_id: OTHER.into(), collected: "2026-12-29T00:00:00Z".into(), brand: "Fabrikam".into(), tier, checks: AREAS.map(|a| check(a, Status::Checked)).to_vec(),
             block: Block::default(), defaults_on: Some(false), partners: vec![], signins: vec![], changes: vec![], admins: vec![], accounts: vec![], apps: vec![],
-            posture: vec![json!({ "area": "MFA enforcement", "status": "Good", "detail": "" })], policies: vec![], azure: vec![], notes: vec![], needs: vec![], saved: false,
+            posture: vec![json!({ "area": "MFA enforcement", "status": "Good", "detail": "" })], policies: vec![], azure: vec![], notes: vec![], needs: vec![], saved: false, ended: vec![], groups: HashSet::new(),
         }
     }
     fn step<'a>(r: &'a Result_, name: &str) -> &'a str {

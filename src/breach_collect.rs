@@ -29,7 +29,7 @@ use tauri::{AppHandle, Emitter, State};
 use tokio::task::JoinSet;
 
 const BETA: &str = "https://graph.microsoft.com/beta";
-const POLICY_READ: &str = "Policy.Read.All";
+pub(crate) const POLICY_READ: &str = "Policy.Read.All";
 /// Pages read from one query before it's cut off and marked "Partly checked".
 const MAX_PAGES: usize = 300;
 /// Microsoft allows few sign-in log requests at once, so only this many run together.
@@ -59,6 +59,19 @@ struct Kept {
     pages: Vec<Page>,
 }
 static LAST: Mutex<Option<Kept>> = Mutex::new(None);
+/// The latest result for each tenant checked since the app started, for the response page.
+pub(crate) static FACTS: Mutex<BTreeMap<String, Facts>> = Mutex::new(BTreeMap::new());
+
+/// The run whose evidence can still be saved, if it was for this tenant.
+pub(crate) fn last_run(tenant_id: &str) -> Option<String> {
+    LAST.lock().ok()?.as_ref().filter(|k| k.facts.tenant_id.eq_ignore_ascii_case(tenant_id)).map(|k| k.id.clone())
+}
+
+fn keep_facts(f: &Facts) {
+    if let Ok(mut all) = FACTS.lock() {
+        all.insert(f.tenant_id.to_lowercase(), f.clone());
+    }
+}
 
 /// What one paged query gave: the rows wanted from it, and how far it got.
 struct Got<T> {
@@ -352,6 +365,8 @@ fn gap_in_log(checks: &mut [Check], start: DateTime<Utc>) {
 
 #[derive(Default)]
 struct Azure {
+    /// The supplier's own groups, seen in its accounts' tokens.
+    groups: HashSet<String>,
     rows: Vec<Value>,
     checks: Vec<Check>,
 }
@@ -363,7 +378,7 @@ fn azure_skipped(why: &str) -> Azure {
         (Area::AzureActivity, "Azure activity log", HOW_ACTIVITY),
         (Area::KeyVault, "Key Vaults", HOW_VAULT),
     ];
-    Azure { rows: vec![], checks: checks.map(|(a, n, how)| check(a, n, Status::Couldnt, why, how)).to_vec() }
+    Azure { groups: HashSet::new(), rows: vec![], checks: checks.map(|(a, n, how)| check(a, n, Status::Couldnt, why, how)).to_vec() }
 }
 
 /// What was read from one subscription, before accounts are matched to the sign-ins.
@@ -397,10 +412,11 @@ async fn subscription(r: &Reader<'_>, sub: Value, inc: &Incident, now: DateTime<
         r.list(Api::Azure, &n_activity, &p_activity, "eventTimestamp", needs, |v| {
             // Routine events are kept too, but only who did them: the supplier's accounts
             // aren't known until the sign-ins have been read.
+            let theirs = breach::azure_by_supplier(v, &HashSet::new(), inc);
             let op = json!({ "value": v["operationName"]["value"] });
             let oid = v["claims"].as_object().into_iter().flatten().find(|(k, _)| k.ends_with("objectidentifier")).map(|(k, x)| json!({ k.as_str(): x })).unwrap_or(Value::Null);
             Some(json!({ "correlationId": v["correlationId"], "operationName": op, "authorization": { "action": v["authorization"]["action"] }, "resourceId": v["resourceId"], "status": { "value": v["status"]["value"] },
-                "eventTimestamp": v["eventTimestamp"], "caller": v["caller"], "httpRequest": { "clientIpAddress": v["httpRequest"]["clientIpAddress"] }, "claims": oid, "supplier": breach::azure_by_supplier(v, &HashSet::new(), inc) }))
+                "eventTimestamp": v["eventTimestamp"], "caller": v["caller"], "httpRequest": { "clientIpAddress": v["httpRequest"]["clientIpAddress"] }, "claims": oid, "supplier": theirs, "groups": if theirs { breach::supplier_groups(v) } else { vec![] } }))
         }),
         r.list(Api::Azure, &n_vaults, &p_vaults, "", needs, every),
         r.list(Api::Azure, &n_groups, &p_groups, "", needs, every),
@@ -524,9 +540,15 @@ async fn azure_read(r: &Reader<'_>, me: &str, tenant: &str, inc: &Incident, now:
 }
 
 /// Turns what was read from Azure into rows, now that the supplier's accounts are known.
-fn azure_rows(a: AzureRead, ids: &HashSet<String>, inc: &Incident) -> Azure {
-    let mut out = Azure { rows: vec![], checks: vec![a.list] };
+fn azure_rows(a: AzureRead, ids: &HashSet<String>, known_groups: &HashSet<String>, inc: &Incident) -> Azure {
+    let mut out = Azure { rows: vec![], checks: vec![a.list], groups: HashSet::new() };
     let mut seen = HashSet::new();
+    let mut made = HashSet::new();
+    for x in &a.subs {
+        out.groups.extend(x.activity.rows.iter().flat_map(|e| e["groups"].as_array().into_iter().flatten()).filter_map(|g| g.as_str().map(String::from)));
+        made.extend(breach::roles_made(&x.activity.rows, ids, inc));
+    }
+    out.groups.extend(known_groups.iter().cloned());
     for x in a.subs {
         let mut c = joined(Area::AzureRoles, &format!("Azure role assignments: {}", x.name), HOW_ROLES, &[&x.roles]);
         if let Err(e) = &a.known {
@@ -550,6 +572,7 @@ fn azure_rows(a: AzureRead, ids: &HashSet<String>, inc: &Incident) -> Azure {
         out.rows.extend(breach::activity_rows(&x.activity.rows, &x.name, ids, inc));
         out.rows.extend(x.vaults);
     }
+    breach::mark_supplier_roles(&mut out.rows, &out.groups, &made, inc);
     let rank = |v: &Value| [breach::SUSPICIOUS, breach::REVIEW].iter().position(|l| s(v, "label") == *l).unwrap_or(2);
     out.rows.sort_by_key(|r| (rank(r), s(r, "section"), breach::time(&s(r, "at"))));
     out
@@ -773,10 +796,14 @@ async fn collect(r: &Reader<'_>, brand: &str, azure: Result<(), String>) -> Res<
     }
 
     // Azure
-    let azure = match azure_got {
-        Ok(a) => azure_rows(a, &ids, inc),
+    let learned = crate::respond::known_groups(r.app);
+    let mut azure = match azure_got {
+        Ok(a) => azure_rows(a, &ids, &learned, inc),
         Err(why) => azure_skipped(&why),
     };
+    azure.groups.extend(learned);
+    crate::respond::learn_groups(r.app, &azure.groups);
+    let ended = breach::delegation_ended(events, &admins);
     checks.extend(azure.checks);
 
     notes.push("Sign-ins by managed identities aren't read: they belong to this tenant's own Azure resources.".into());
@@ -784,7 +811,7 @@ async fn collect(r: &Reader<'_>, brand: &str, azure: Result<(), String>) -> Res<
     let needs = if policy_scope && !policies.error.as_deref().is_some_and(|e| e.contains(POLICY_READ)) { vec![] } else { vec![POLICY_READ.to_string()] };
     Ok(Facts {
         tenant: who.tenant_name, tenant_id: who.tenant_id, collected: iso(now), brand: brand.into(), tier, checks, block, defaults_on, partners: partner_rows, signins, changes,
-        admins, accounts, apps: app_rows, posture, policies: security::ca_rows(&policies.rows), azure: azure.rows, notes, needs, saved: false,
+        admins, accounts, apps: app_rows, posture, policies: security::ca_rows(&policies.rows), azure: azure.rows, notes, needs, saved: false, ended, groups: azure.groups,
     })
 }
 
@@ -860,6 +887,7 @@ pub async fn breach_report(app: AppHandle, state: State<'_, AppState>, skip_azur
     let pages = reader.pages.into_inner().unwrap_or_default();
     tenants::give_back(st, copy).await;
     let facts = got?;
+    keep_facts(&facts);
     let id = format!("{}-{}", facts.tenant_id, Utc::now().timestamp_millis());
     let mut v = breach::view(&facts, &INCIDENT, Utc::now());
     v["runId"] = json!(id);
@@ -878,6 +906,9 @@ pub async fn breach_save_evidence(run_id: String, folder: String) -> Res<Value> 
     let kept = last.as_mut().filter(|k| k.id == run_id).ok_or("The evidence for this run is no longer held. Run the report again.")?;
     let path = write_evidence(&dir, &kept.facts, &kept.pages)?;
     kept.facts.saved = true;
+    if let Some(f) = FACTS.lock().ok().as_mut().and_then(|a| a.get_mut(&kept.facts.tenant_id.to_lowercase())) {
+        f.saved = true;
+    }
     let mut v = breach::view(&kept.facts, &INCIDENT, Utc::now());
     v["runId"] = json!(run_id);
     Ok(json!({ "path": path.display().to_string(), "files": kept.pages.len(), "report": v }))
@@ -979,6 +1010,7 @@ pub async fn breach_report_many(app: AppHandle, state: State<'_, AppState>, tena
                 Ok(mut facts) => {
                     let saved = evidence.as_deref().map(|dir| write_evidence(dir, &facts, &pages));
                     facts.saved = matches!(saved, Some(Ok(_)));
+                    keep_facts(&facts);
                     let mut v = breach::view(&facts, &INCIDENT, Utc::now());
                     match saved {
                         Some(Ok(p)) => v["evidencePath"] = json!(p.display().to_string()),
@@ -1059,7 +1091,7 @@ mod tests {
         let page = Page { name: "Audit log".into(), query: "q".into(), at: Utc::now(), records: 1, gz: z.finish().unwrap() };
         let facts = Facts {
             tenant: "Contoso Pty Ltd".into(), tenant_id: "t".into(), collected: "2026-12-29T00:00:00Z".into(), brand: String::new(), tier: Tier::P1, checks: vec![], block: Block::default(), defaults_on: None, partners: vec![], signins: vec![],
-            changes: vec![], admins: vec![], accounts: vec![], apps: vec![], posture: vec![], policies: vec![], azure: vec![], notes: vec![], needs: vec![], saved: false,
+            changes: vec![], admins: vec![], accounts: vec![], apps: vec![], posture: vec![], policies: vec![], azure: vec![], notes: vec![], needs: vec![], saved: false, ended: vec![], groups: HashSet::new(),
         };
         let parent = std::env::temp_dir().join(format!("tt-breach-{}", std::process::id()));
         let path = write_evidence(&parent, &facts, &[page]).unwrap();
