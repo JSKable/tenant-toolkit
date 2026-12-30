@@ -73,6 +73,7 @@
     <nav class="nav">
       <button class="nav-item" data-view="overview"><svg class="i" data-icon="home"></svg>Overview</button>
       <button class="nav-item" data-view="reports"><svg class="i" data-icon="download"></svg>Reports</button>
+      <button class="nav-item" data-view="respond"><svg class="i" data-icon="alert"></svg>Synnex response</button>
       <button class="nav-item" data-view="msp"><svg class="i" data-icon="list"></svg>All tenants</button>
       <button class="nav-item active" data-view="lookup"><svg class="i" data-icon="user"></svg>User lookup</button>
       <button class="nav-item" data-view="signins"><svg class="i" data-icon="activity"></svg>Sign-in logs</button>
@@ -409,6 +410,17 @@
       </header>
       <div id="rp-grid" class="report-grid"></div>
       <div id="rp-page" class="hidden"></div>
+    </section>
+
+    <section class="view" id="view-respond">
+      <header class="view-head">
+        <div><h1>Synnex breach response</h1><p>Fix what the Supplier breach check found in this tenant, then verify it. Every change asks you first.</p></div>
+        <span class="spacer"></span>
+        <button class="btn sm" id="rs-verify" disabled><svg class="i sm" data-icon="check"></svg>Verify now</button>
+        <button class="btn primary sm" id="rs-run"><svg class="i sm" data-icon="refresh"></svg>Run full check</button>
+      </header>
+      <div id="rs-status"></div>
+      <div id="rs-body" class="stack"></div>
     </section>
 
     <section class="view" id="view-overview">

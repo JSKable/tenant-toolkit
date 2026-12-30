@@ -32,6 +32,7 @@ mod tenants;
 mod onboarding;
 mod quarantine;
 mod reports;
+mod respond;
 mod security;
 mod session;
 mod signins;
@@ -78,6 +79,13 @@ fn main() {
             breach_collect::breach_report,
             breach_collect::breach_save_evidence,
             breach_collect::breach_report_many,
+            respond::respond_state,
+            respond::respond_verify,
+            respond::respond_block,
+            respond::respond_remove_role,
+            respond::respond_workspaces,
+            respond::respond_vault_logging,
+            respond::respond_mark,
             intune_apps::all_intune_apps,
             intune_apps::managed_play_status,
             intune_apps::managed_play_add,

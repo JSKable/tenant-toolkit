@@ -30,8 +30,9 @@ async fn interactive(state: &AppState, cfg: &AuthConfig, hint: &str) -> Res<Toke
 
 /// Extra Graph permissions asked for only when a feature first needs them, so a normal
 /// sign-in doesn't ask for more than it uses.
-const EXTRA_PERMISSIONS: [&str; 5] = [
+const EXTRA_PERMISSIONS: [&str; 6] = [
     "Policy.Read.All",
+    "Policy.ReadWrite.ConditionalAccess",
     "Directory.AccessAsUser.All",
     "Reports.Read.All",
     "DeviceManagementApps.ReadWrite.All",
@@ -59,6 +60,10 @@ pub(crate) async fn has_scope(state: &AppState, scope: &str) -> bool {
 
 fn with_permission(mut cfg: AuthConfig, permission: &str) -> AuthConfig {
     cfg.scopes = format!("{} https://graph.microsoft.com/{permission}", cfg.scopes);
+    // Changing a policy also needs reading them.
+    if permission == "Policy.ReadWrite.ConditionalAccess" {
+        cfg.scopes.push_str(" https://graph.microsoft.com/Policy.Read.All");
+    }
     cfg
 }
 
