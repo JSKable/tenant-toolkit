@@ -117,6 +117,7 @@ pub(crate) enum Area {
     AzureRoles,
     AzureActivity,
     KeyVault,
+    AzureResources,
 }
 
 #[derive(Clone, Debug)]
@@ -791,6 +792,106 @@ pub(crate) fn sees_all_azure(assignments: &[Value], me: &str, tenant: &str) -> b
         })
 }
 
+// ------------------------------------------------------------------ keys to rotate
+
+/// Azure resources with keys or passwords that someone managing the subscription can read or
+/// reset, and what to rotate. Key Vaults are handled on their own.
+const KEYED: &[(&str, &str, &str)] = &[
+    ("microsoft.storage/storageaccounts", "Storage account", "Both access keys. This also ends SAS links signed with them."),
+    ("microsoft.compute/virtualmachines", "Virtual machine", "Local admin passwords, SSH keys and any secrets saved on it. Look for new accounts, extensions and scheduled tasks."),
+    ("microsoft.compute/virtualmachinescalesets", "VM scale set", "Local admin passwords, SSH keys and any secrets saved on it."),
+    ("microsoft.hybridcompute/machines", "Azure Arc server", "Local admin passwords and any secrets saved on it. Look for new accounts, extensions and scheduled tasks."),
+    ("microsoft.sql/servers", "SQL server", "The server admin password and SQL logins. Check the Entra admin and firewall rules."),
+    ("microsoft.sql/managedinstances", "SQL managed instance", "The admin password and SQL logins. Check the Entra admin."),
+    ("microsoft.dbforpostgresql/flexibleservers", "PostgreSQL server", "The admin password. Check the firewall rules."),
+    ("microsoft.dbforpostgresql/servers", "PostgreSQL server", "The admin password. Check the firewall rules."),
+    ("microsoft.dbformysql/flexibleservers", "MySQL server", "The admin password. Check the firewall rules."),
+    ("microsoft.dbformysql/servers", "MySQL server", "The admin password. Check the firewall rules."),
+    ("microsoft.documentdb/databaseaccounts", "Cosmos DB account", "All primary and secondary keys, including the read-only ones."),
+    ("microsoft.documentdb/mongoclusters", "Cosmos DB for MongoDB cluster", "The admin password."),
+    ("microsoft.cache/redis", "Redis cache", "Both access keys."),
+    ("microsoft.cache/redisenterprise", "Redis Enterprise", "Both access keys of each database."),
+    ("microsoft.web/sites", "Web or function app", "Every secret in its settings and connection strings, the publish profile, and function keys."),
+    ("microsoft.web/sites/slots", "App deployment slot", "Every secret in its settings and connection strings, and the publish profile."),
+    ("microsoft.web/staticsites", "Static web app", "The deployment token and any secrets in its settings."),
+    ("microsoft.web/connections", "Logic app connection", "The account or key it signs in with."),
+    ("microsoft.logic/workflows", "Logic app", "The access keys behind its trigger URLs, and any secrets in its steps."),
+    ("microsoft.app/containerapps", "Container app", "Its secrets."),
+    ("microsoft.containerinstance/containergroups", "Container instance", "Any secrets in its settings."),
+    ("microsoft.containerregistry/registries", "Container registry", "Admin passwords and tokens. Check for images nobody recognises."),
+    ("microsoft.containerservice/managedclusters", "Kubernetes cluster", "The cluster certificates and the secrets stored in it."),
+    ("microsoft.automation/automationaccounts", "Automation account", "Saved credentials, registration keys and webhooks. Check the runbooks and schedules."),
+    ("microsoft.servicebus/namespaces", "Service Bus", "The keys of each shared access policy."),
+    ("microsoft.eventhub/namespaces", "Event Hubs", "The keys of each shared access policy."),
+    ("microsoft.relay/namespaces", "Azure Relay", "The keys of each shared access policy."),
+    ("microsoft.notificationhubs/namespaces", "Notification Hubs", "The keys of each access policy."),
+    ("microsoft.eventgrid/topics", "Event Grid topic", "Both access keys."),
+    ("microsoft.eventgrid/domains", "Event Grid domain", "Both access keys."),
+    ("microsoft.signalrservice/signalr", "SignalR", "Both access keys."),
+    ("microsoft.signalrservice/webpubsub", "Web PubSub", "Both access keys."),
+    ("microsoft.cognitiveservices/accounts", "Azure AI service", "Both keys."),
+    ("microsoft.search/searchservices", "AI Search", "The admin and query keys."),
+    ("microsoft.machinelearningservices/workspaces", "Machine Learning workspace", "The endpoint keys and saved connections."),
+    ("microsoft.communication/communicationservices", "Communication Services", "Both keys."),
+    ("microsoft.maps/accounts", "Azure Maps", "Both keys."),
+    ("microsoft.devices/iothubs", "IoT Hub", "The keys of each shared access policy, and device keys."),
+    ("microsoft.devices/provisioningservices", "IoT device provisioning", "The keys of each shared access policy, and enrolment keys."),
+    ("microsoft.appconfiguration/configurationstores", "App Configuration", "All access keys, and any secrets stored as values."),
+    ("microsoft.apimanagement/service", "API Management", "Subscription keys and named values that hold secrets."),
+    ("microsoft.batch/batchaccounts", "Batch account", "Both keys."),
+    ("microsoft.datafactory/factories", "Data factory", "The accounts and keys in its linked services, and the runtime keys."),
+    ("microsoft.synapse/workspaces", "Synapse workspace", "The SQL admin password, and the accounts and keys in its linked services."),
+    ("microsoft.databricks/workspaces", "Databricks workspace", "Access tokens and secret scopes."),
+    ("microsoft.operationalinsights/workspaces", "Log Analytics workspace", "Both workspace keys, if agents or apps use them."),
+    ("microsoft.network/connections", "VPN connection", "The shared key, at both ends."),
+    ("microsoft.managedidentity/userassignedidentities", "Managed identity", "Nothing to rotate. Look for federated credentials nobody recognises."),
+];
+
+pub(crate) const KEYS: &str = "Keys to rotate";
+
+/// A row for a resource that holds keys or passwords. None for any other kind.
+pub(crate) fn key_row(r: &Value, sub: &str) -> Option<Value> {
+    let kind = s(r, "type").to_lowercase();
+    let (_, what, rotate) = KEYED.iter().find(|k| k.0 == kind)?;
+    Some(json!({ "section": KEYS, "subscription": sub, "at": "", "local": "", "utc": "", "what": s(r, "name"), "detail": what, "who": "", "target": s(r, "id"), "ip": "", "result": "", "rotate": rotate, "label": "", "why": rotate }))
+}
+
+/// Whether a role on `scope` also applies to the resource.
+fn covers(scope: &str, resource: &str) -> bool {
+    let (a, b) = (scope.trim_end_matches('/').to_lowercase(), resource.to_lowercase());
+    // Roles on the root or a management group are taken to cover everything in the tenant.
+    a.is_empty() || a.starts_with("/providers/microsoft.management/managementgroups/") || b == a || b.starts_with(&format!("{a}/"))
+}
+
+/// Where the supplier can manage Azure resources now: (scope, role).
+pub(crate) fn supplier_reach(rows: &[Value]) -> Vec<(String, String)> {
+    rows.iter()
+        .filter(|r| r["supplier"] == true && s(r, "target").starts_with('/'))
+        .filter_map(|r| match s(r, "section").as_str() {
+            "Role assignment" => Some((s(r, "target"), s(r, "what"))),
+            "Azure Lighthouse" => Some((s(r, "target"), "Azure Lighthouse access".into())),
+            _ => None,
+        })
+        // These don't open other resources' keys.
+        .filter(|(_, role)| role != "Reader" && !role.starts_with("Key Vault "))
+        .collect()
+}
+
+/// Marks the resources the supplier could manage, from its roles now and those removed earlier.
+pub(crate) fn mark_reach(rows: &mut [Value], past: &[(String, String)], inc: &Incident) {
+    let mut all = supplier_reach(rows);
+    all.extend(past.iter().cloned());
+    for r in rows.iter_mut().filter(|r| s(r, "section") == KEYS) {
+        let mut roles: Vec<&str> = all.iter().filter(|(scope, _)| covers(scope, &s(r, "target"))).map(|x| x.1.as_str()).collect();
+        roles.sort();
+        roles.dedup();
+        let (rotate, held) = (s(r, "rotate"), roles.join(", "));
+        r["reach"] = json!(!held.is_empty());
+        r["label"] = json!(if held.is_empty() { "" } else { REVIEW });
+        r["why"] = json!(if held.is_empty() { rotate } else { format!("{rotate} {} has or had {held} here, which can be enough to get these.", inc.short) });
+    }
+}
+
 // ------------------------------------------------------------------ the result
 
 /// Everything read from one tenant, ready to be judged.
@@ -1028,10 +1129,11 @@ pub(crate) fn assess(f: &Facts, inc: &Incident, now: DateTime<Utc>) -> Result_ {
     let delegated = roles.iter().filter(|r| r["supplier"] == true && s(r, "section") == "Azure Lighthouse").count();
     let bad_roles = roles.iter().filter(|r| s(r, "section") == "Role assignment" && (r["supplier"] == true || s(r, "label") == SUSPICIOUS)).count();
     let role_areas = [st(Area::AzureList), st(Area::AzureRoles)];
-    let status = if delegated + bad_roles > 0 { TODO } else { review_step(roles.len(), &role_areas) };
+    let exposed = f.azure.iter().filter(|r| r["reach"] == true).count();
+    let status = if delegated + bad_roles > 0 { TODO } else { review_step(roles.len() + exposed, &role_areas) };
     steps.push(Step { name: "Azure roles".into(), status, why: match (delegated + bad_roles, roles.len()) {
         (0, 0) if status == DONE => "Nothing flagged in the subscriptions this account can see.".into(),
-        (0, 0) => gaps(&[Area::AzureList, Area::AzureRoles]),
+        (0, 0) => format!("{}{}", if exposed > 0 { format!("{} had access to {} that can hold keys or passwords. ", inc.short, count(exposed, "resource", "resources")) } else { String::new() }, gaps(&[Area::AzureList, Area::AzureRoles])).trim().to_string(),
         (0, n) => format!("{} to look at. {}", count(n, "entry", "entries"), gaps(&[Area::AzureList, Area::AzureRoles])).trim().to_string(),
         _ => format!("{} linked to {}.", count(delegated + bad_roles, "entry is", "entries are"), inc.short),
     } });
@@ -1040,6 +1142,10 @@ pub(crate) fn assess(f: &Facts, inc: &Incident, now: DateTime<Utc>) -> Result_ {
     }
     if bad_roles > 0 {
         act("Urgent", 2, format!("Remove the role assignments given to or by {} accounts and groups.", inc.short), format!("{}: see the Azure sheet.", count(bad_roles, "assignment", "assignments")), "Azure portal > Subscriptions > (subscription) > Access control (IAM) > Role assignments");
+    }
+    if exposed > 0 {
+        act(if evidence == SUSPICIOUS { "Urgent" } else { "High" }, 2, format!("Rotate the keys and passwords on the Azure resources {} could manage.", inc.short),
+            format!("{} on the Azure sheet, marked \"{KEYS}\". Remove {}'s access first, or it can get the new ones.", count(exposed, "resource", "resources"), inc.short), "Azure portal > All resources");
     }
     if roles.len() > delegated + bad_roles {
         act("High", 2, format!("Check the flagged Azure roles and remove any that are {}'s or that nobody recognises. {keep}", inc.short),
@@ -1235,6 +1341,30 @@ mod tests {
     }
     fn blocks(p: Value) -> bool {
         find_block(&[p], &INCIDENT).policy.is_some()
+    }
+
+    #[test]
+    fn resources_the_supplier_managed_need_their_keys_rotated() {
+        let sub = "/subscriptions/aaaa";
+        let res = |id: &str, t: &str| key_row(&json!({ "id": format!("{sub}/resourceGroups/rg/providers/{id}"), "name": "x", "type": t }), "Sub");
+        assert!(res("n", "Microsoft.Network/networkInterfaces").is_none());
+        let store = || res("Microsoft.Storage/storageAccounts/x", "Microsoft.Storage/storageAccounts").unwrap();
+        let role = |scope: &str, what: &str, supplier: bool| json!({ "section": "Role assignment", "target": scope, "what": what, "supplier": supplier });
+        let reached = |r: Value, past: &[(String, String)]| {
+            let mut rows = vec![store(), r];
+            mark_reach(&mut rows, past, &INCIDENT);
+            rows[0]["reach"] == true && rows[0]["label"] == REVIEW
+        };
+        assert!(reached(role("/SUBSCRIPTIONS/aaaa", "Owner", true), &[]));
+        assert!(reached(role("/", "Owner", true), &[]));
+        assert!(reached(role("/subscriptions/aaaa/resourceGroups/rg", "Contributor", true), &[]));
+        // Another subscription whose ID starts the same, another group, and roles that don't open keys.
+        assert!(!reached(role("/subscriptions/aaa", "Owner", true), &[]));
+        assert!(!reached(role(sub, "Owner", false), &[]));
+        assert!(!reached(role(sub, "Reader", true), &[]));
+        assert!(!reached(role(sub, "Key Vault Secrets Officer", true), &[]));
+        // Removing the role doesn't make the keys safe.
+        assert!(reached(role(sub, "Reader", true), &[(sub.into(), "Owner".into())]));
     }
 
     #[test]

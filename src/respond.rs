@@ -4,7 +4,7 @@
 
 use crate::arm::{self, ArmError, ARM};
 use crate::breach::{self, Area, Block, Facts, Status, INCIDENT};
-use crate::breach_collect::{last_run, FACTS, POLICY_READ};
+use crate::breach_collect::{last_run, oid, FACTS, POLICY_READ};
 use crate::commands::{config_dir, s, Res};
 use crate::session::{missing_permission, quiet_permission};
 use crate::state::{AppState, SessionInfo};
@@ -73,6 +73,11 @@ fn note(app: &AppHandle, who: &SessionInfo, what: &str, result: &str, detail: &s
     audit::record(app, who, &format!("Breach response: {what}"), &who.tenant_name, result != FAILED, detail);
 }
 
+/// Where the supplier's removed roles were, so the keys it could reach stay on the list.
+pub(crate) fn past_reach(app: &AppHandle, tenant_id: &str) -> Vec<(String, String)> {
+    load(app)["tenants"][tenant_id.to_lowercase()]["reach"].as_array().into_iter().flatten().map(|x| (s(x, "scope"), s(x, "role"))).collect()
+}
+
 const VERIFIED: &str = "Done and verified";
 const UNVERIFIED: &str = "Sent, not verified yet";
 const FAILED: &str = "Failed";
@@ -84,11 +89,14 @@ fn facts_of(app: &AppHandle, tenant_id: &str) -> Option<Facts> {
     // Groups learned from a tenant checked later also apply here.
     f.groups.extend(known_groups(app));
     breach::mark_supplier_roles(&mut f.azure, &f.groups, &HashSet::new(), &INCIDENT);
+    breach::mark_reach(&mut f.azure, &past_reach(app, tenant_id), &INCIDENT);
     Some(f)
 }
 
 fn state_of(app: &AppHandle, tenant_id: &str) -> Value {
-    let mine = load(app)["tenants"][tenant_id.to_lowercase()].clone();
+    let saved = load(app);
+    let mine = saved["tenants"][tenant_id.to_lowercase()].clone();
+    let elsewhere: Vec<Value> = saved["tenants"].as_object().into_iter().flatten().filter(|(id, t)| !id.eq_ignore_ascii_case(tenant_id) && t["elevated"].is_object()).map(|(id, t)| json!({ "tenantId": id, "elevated": t["elevated"] })).collect();
     let ids: Vec<String> = FACTS.lock().map(|a| a.keys().cloned().collect()).unwrap_or_default();
     let mut others: Vec<Value> = ids
         .iter()
@@ -103,7 +111,7 @@ fn state_of(app: &AppHandle, tenant_id: &str) -> Value {
     json!({
         "report": facts_of(app, tenant_id).map(|f| breach::view(&f, &INCIDENT, Utc::now())),
         "log": mine["log"].as_array().cloned().unwrap_or_default(), "marks": mine["marks"].as_object().cloned().unwrap_or_default(),
-        "runId": last_run(tenant_id), "checked": others, "supplier": INCIDENT.supplier, "short": INCIDENT.short,
+        "elevated": mine["elevated"], "elevatedElsewhere": elsewhere, "runId": last_run(tenant_id), "checked": others, "supplier": INCIDENT.supplier, "short": INCIDENT.short,
     })
 }
 
@@ -250,7 +258,21 @@ async fn role_exists(app: &AppHandle, st: &AppState, id: &str) -> Result<bool, A
     }
 }
 
-fn drop_role(tenant_id: &str, id: &str) {
+fn drop_role(app: &AppHandle, tenant_id: &str, id: &str) {
+    if let Some(f) = facts_of(app, tenant_id) {
+        let gone: Vec<Value> = f.azure.into_iter().filter(|r| s(r, "id").eq_ignore_ascii_case(id)).collect();
+        let _ = change(app, |v| {
+            let kept = &mut v["tenants"][tenant_id.to_lowercase()]["reach"];
+            let mut all = kept.as_array().cloned().unwrap_or_default();
+            for (scope, role) in breach::supplier_reach(&gone) {
+                let x = json!({ "scope": scope, "role": role });
+                if !all.contains(&x) {
+                    all.push(x);
+                }
+            }
+            *kept = json!(all);
+        });
+    }
     update(tenant_id, |f| f.azure.retain(|r| s(r, "section") != "Role assignment" || !s(r, "id").eq_ignore_ascii_case(id)));
 }
 
@@ -278,7 +300,7 @@ pub async fn respond_remove_role(app: AppHandle, state: State<'_, AppState>, ten
                 }
             }
             if gone {
-                drop_role(&who.tenant_id, &id);
+                drop_role(&app, &who.tenant_id, &id);
             }
             note(&app, &who, "Remove Azure role", if gone { VERIFIED } else { UNVERIFIED }, &detail);
             Ok(())
@@ -287,6 +309,115 @@ pub async fn respond_remove_role(app: AppHandle, state: State<'_, AppState>, ten
     tenants::give_back(&state, copy).await;
     out?;
     Ok(state_of(&app, &who.tenant_id))
+}
+
+// ------------------------------------------------------------------ temporary access to all of Azure
+
+/// User Access Administrator, which "Access management for Azure resources" gives at the root.
+const ACCESS_ADMIN: &str = "18d7d88d-d35e-4fb5-a5c3-7773c20a72d9";
+
+/// The person's own access at the root of Azure, out of a list of role assignments.
+fn root_role(rows: &[Value], me: &str) -> Option<String> {
+    let id = rows
+        .iter()
+        .find(|a| {
+            let p = &a["properties"];
+            s(p, "scope") == "/" && s(p, "principalId").eq_ignore_ascii_case(me) && s(p, "roleDefinitionId").to_lowercase().ends_with(ACCESS_ADMIN)
+        })
+        .map(|a| s(a, "id"))?;
+    let name = id.to_lowercase().strip_prefix("/providers/microsoft.authorization/roleassignments/").map(String::from)?;
+    crate::commands::is_guid(&name).then_some(id)
+}
+
+async fn my_root_role(app: &AppHandle, st: &AppState, me: &str) -> Result<Option<String>, ArmError> {
+    let path = format!("/providers/Microsoft.Authorization/roleAssignments?{ROLE_API}&$filter={}", urlencoding::encode(&format!("principalId eq '{me}'")));
+    match arm::arm_list(app, st, &path, 500).await {
+        Ok((rows, _)) => Ok(root_role(&rows, me)),
+        // The role itself lets you read this, so being refused means it isn't held.
+        Err(e) if e.0 == 403 => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Azure can keep using what an older token allowed.
+async fn fresh_token(st: &AppState) {
+    if let Some(t) = st.session.lock().await.as_mut().and_then(|x| x.arm.as_mut()) {
+        t.expires_at = std::time::Instant::now();
+    }
+}
+
+/// Turns the signed-in Global Administrator's own access to every subscription on or off:
+/// "Access management for Azure resources" in Entra.
+#[tauri::command]
+pub async fn respond_elevate(app: AppHandle, state: State<'_, AppState>, tenant_id: String, on: bool) -> Res<Value> {
+    let who = same_tenant(&state, &tenant_id).await?;
+    let copy = copy_of(&app, &state, &who, true).await?;
+    let done = elevate(&app, &copy, &who, on).await;
+    tenants::give_back(&state, copy).await;
+    done?;
+    Ok(state_of(&app, &who.tenant_id))
+}
+
+fn keep_elevated(app: &AppHandle, who: &SessionInfo, v: Value) -> Res<()> {
+    change(app, |x| x["tenants"][who.tenant_id.to_lowercase()]["elevated"] = v)
+}
+
+async fn elevate(app: &AppHandle, st: &AppState, who: &SessionInfo, on: bool) -> Res<()> {
+    let what = if on { "Turn on temporary Azure access" } else { "Turn off temporary Azure access" };
+    let me = oid(&arm::token(app, st).await?);
+    if !crate::commands::is_guid(&me) {
+        return Err("The app couldn't tell which account is signed in to Azure. Nothing was changed.".into());
+    }
+    let saved = load(app)["tenants"][who.tenant_id.to_lowercase()]["elevated"].clone();
+    if !on && saved.is_object() && !s(&saved, "oid").eq_ignore_ascii_case(&me) {
+        return Err(format!("This was turned on by {}. Sign in to Azure with that account to turn it off.", s(&saved, "by")));
+    }
+    let unread = |e: ArmError| format!("Your access couldn't be read, so nothing was changed. {}", e.reason("Global Administrator"));
+    let now = my_root_role(app, st, &me).await.map_err(unread)?;
+    let mark = |before: bool| json!({ "at": Utc::now().to_rfc3339(), "by": who.user_principal_name, "oid": me, "tenant": who.tenant_name, "before": before });
+    let sent = match (on, &now) {
+        (true, Some(_)) => {
+            if !saved.is_object() {
+                keep_elevated(app, who, mark(true))?;
+                note(app, who, what, "Already on", "It was on before, so nothing was changed.");
+            }
+            return Ok(());
+        }
+        (false, None) => {
+            keep_elevated(app, who, Value::Null)?;
+            note(app, who, what, VERIFIED, "It was already off.");
+            return Ok(());
+        }
+        (true, None) => {
+            // Saved first, so the reminder to turn it off survives a crash.
+            keep_elevated(app, who, mark(false))?;
+            arm::arm_send(app, st, Method::POST, &format!("{ARM}/providers/Microsoft.Authorization/elevateAccess?api-version=2016-07-01"), None).await
+        }
+        (false, Some(id)) => arm::arm_send(app, st, Method::DELETE, &format!("{ARM}{id}?{ROLE_API}"), None).await,
+    };
+    if let Err(e) = sent {
+        let why = azure_error(&e, if on { "the Global Administrator role, active now" } else { "User Access Administrator at the root of Azure" });
+        note(app, who, what, FAILED, &why);
+        // Any other failure may still have gone through, so the reminder stays.
+        if on && matches!(e.0, 400..=404) {
+            keep_elevated(app, who, Value::Null)?;
+        }
+        return Err(why);
+    }
+    let mut verified = false;
+    for wait in [2, 4, 8, 12] {
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        fresh_token(st).await;
+        verified = matches!(my_root_role(app, st, &me).await, Ok(x) if x.is_some() == on);
+        if verified {
+            break;
+        }
+    }
+    if !on && verified {
+        keep_elevated(app, who, Value::Null)?;
+    }
+    note(app, who, what, if verified { VERIFIED } else { UNVERIFIED }, "User Access Administrator on every subscription, for this account only");
+    Ok(())
 }
 
 // ------------------------------------------------------------------ 3. Key Vault logging
@@ -395,7 +526,7 @@ pub async fn respond_verify(app: AppHandle, state: State<'_, AppState>, tenant_i
             match role_exists(&app, &copy, &id).await {
                 Ok(true) => {}
                 Ok(false) => {
-                    drop_role(&who.tenant_id, &id);
+                    drop_role(&app, &who.tenant_id, &id);
                     note(&app, &who, "Azure role is gone", VERIFIED, &format!("{} for {} on {target}", s(r, "what"), s(r, "principal")));
                 }
                 Err(e) => problems.push(format!("Azure role {}: {}", s(r, "what"), e.reason("Reader on the subscription"))),
@@ -412,6 +543,16 @@ pub async fn respond_verify(app: AppHandle, state: State<'_, AppState>, tenant_i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_your_own_root_access_is_turned_off() {
+        let (me, other) = ("11111111-2222-3333-4444-555555555555", "99999999-2222-3333-4444-555555555555");
+        let row = |id: &str, who: &str, scope: &str, role: &str| json!({ "id": id, "properties": { "scope": scope, "principalId": who, "roleDefinitionId": format!("/providers/Microsoft.Authorization/roleDefinitions/{role}") } });
+        let id = format!("/providers/Microsoft.Authorization/roleAssignments/{other}");
+        assert_eq!(root_role(&[row(&id, me, "/", ACCESS_ADMIN)], me), Some(id.clone()));
+        assert_eq!(root_role(&[row(&id, other, "/", ACCESS_ADMIN), row(&id, me, "/subscriptions/x", ACCESS_ADMIN), row(&id, me, "/", "8e3af657-a8ff-443c-a75c-2fe8c4bcb635")], me), None);
+        assert_eq!(root_role(&[row("/providers/Microsoft.Authorization/roleAssignments/x?y", me, "/", ACCESS_ADMIN)], me), None);
+    }
 
     #[test]
     fn only_flagged_assignments_from_the_check_can_be_removed() {

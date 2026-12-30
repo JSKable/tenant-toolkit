@@ -5272,6 +5272,19 @@ async function respondRemove(ids) {
   const left = rsRoles(rs.v.report).filter((x) => ids.includes(x.id)).length;
   if (left) toast(`Azure still shows ${left} of them. Use Verify now in a minute.`, 'info'); else toast('Verified: removed', 'success');
 }
+async function respondElevate(on) {
+  const by = rs.v.elevated?.before ? ' It was on before the app was used, so check that nobody relies on it.' : '';
+  if (!(await confirmModal({
+    title: on ? 'Turn on temporary Azure access?' : 'Turn off your Azure access?',
+    body: on ? `This gives <b>your own account</b> the User Access Administrator role on <b>every Azure subscription</b> in this tenant, so the check can see them all. It's the same as "Access management for Azure resources" in Entra.
+      <br><br>You need to be a Global Administrator. If you use PIM, activate the role first. <b>Turn it off here as soon as you're done.</b> The app keeps reminding you until you do.`
+      : `This removes your account's User Access Administrator role at the root of Azure.${by} Finish removing Azure roles first. Your other Azure roles stay.`,
+    confirm: on ? 'Turn on' : 'Turn off',
+  }))) return;
+  if (!(await rsDo(on ? 'Turning on access… This can take half a minute.' : 'Turning off access… This can take half a minute.', 'respond_elevate', { on }))) return;
+  if (on && rs.v.elevated?.before) toast('It was already on. Run the full check.', 'info');
+  else rsOutcome(on ? 'Verified: on. Now run the full check.' : 'Verified: off');
+}
 async function respondLogging(id, name) {
   rsBusy(true, 'Looking for Log Analytics workspaces…');
   let list = [];
@@ -5306,6 +5319,12 @@ function drawRespond() {
   /** A step only a person can do: ticked by hand, and shown as that. */
   const manual = (step, extra = '') => `<label class="check-row" style="align-items:flex-start"><input type="checkbox" data-rs-mark="${esc(step)}" ${marks[step] ? 'checked' : ''} /><span>${esc(step)}${extra}${marks[step] ? `<div class="sub">Marked by ${esc(marks[step].by)}, ${esc(fmtDate(marks[step].at))}. Not checked by the app.</div>` : ''}</span></label>`;
   const parts = [];
+  const { elevated, elevatedElsewhere } = rs.v;
+  if (elevated) parts.push(`<div class="alert warn">${icon('alert', 'sm')}<span><b>Temporary Azure access is on for ${esc(elevated.by)}</b>, since ${esc(fmtDate(elevated.at))}. Run the full check, remove ${esc(short)}'s Azure roles, then turn it off.</span><button class="btn sm" data-rs-elevate="off">Turn off</button></div>`);
+  for (const x of elevatedElsewhere || []) {
+    const prof = (app.profiles || []).find((q) => q.tenantId.toLowerCase() === x.tenantId.toLowerCase());
+    parts.push(`<div class="alert warn">${icon('alert', 'sm')}<span>Temporary Azure access is still on in <b>${esc(x.elevated.tenant)}</b> for ${esc(x.elevated.by)}.</span>${prof ? `<button class="btn sm" data-rs-switch="${esc(prof.id)}">Switch to it</button>` : ''}</div>`);
+  }
 
   if (!r) {
     parts.push(card('Start here', '', `${p(`Run the full check for <b>${esc(app.session?.tenantName || 'this tenant')}</b> first. It signs in to Azure too, reads the logs, and takes a few minutes. Results from a saved workbook can't be used, because the app needs to know what's there now.`)}`));
@@ -5339,6 +5358,7 @@ function drawRespond() {
     const lighthouse = r.azure.filter((x) => x.section === 'Azure Lighthouse' && x.supplier).length;
     parts.push(card(`3. ${short}'s Azure roles`, theirs.length || lighthouse ? chip(`${theirs.length + lighthouse} to remove`, 'danger') : roles.length ? chip('Review', 'warn') : unread === 'Checked' ? chip('None found', 'success') : chip(unread, 'warn'),
       `${unread === 'Checked' ? '' : p(`${unread === "Couldn't check" ? 'No Azure subscriptions could be read.' : 'Not every subscription could be read.'} There may be roles the app can't see. ${esc(r.checks.find((c) => c.name === 'Azure subscriptions')?.manual || '')}`)}
+      ${unread !== 'Checked' && !elevated ? `${p('A Global Administrator can see them all by turning on temporary access, running the full check again, then turning it off.')}<div class="mt-row"><button class="btn sm" data-rs-elevate="on">Turn on temporary access</button></div>` : ''}
       ${lighthouse ? p(`${esc(short)} also has Azure Lighthouse access. Remove it in the Azure portal under Service providers.`) : ''}
       ${roles.length ? table(['Role', 'Whose', 'Where', 'Why', ''], roles.map((x) => [`<b>${esc(x.what)}</b>${sub(x.local)}`, `${x.supplier ? chip(short, 'danger') : chip('Another tenant', 'warn')}${sub(x.principal)}`, `${esc(x.subscription)}${sub(x.target)}`, `${x.label === 'Suspicious' ? chip('Suspicious', 'danger') : ''}${sub(x.why)}`, `<button class="btn sm danger" data-rs-remove="${esc(x.id)}">Remove</button>`])) : p('No roles held by another tenant\'s group are left in what the app could read.')}
       ${theirs.length > 1 ? `<div class="mt-row"><button class="btn sm danger" data-rs-remove-all>Remove all ${theirs.length} of ${esc(short)}'s</button></div>` : ''}`));
@@ -5357,10 +5377,27 @@ function drawRespond() {
       parts.push(card('4. Key Vaults', vaultRead === 'Checked' ? chip('None found', 'success') : chip(vaultRead, 'warn'), p(vaultRead === 'Checked' ? 'No Key Vaults in any subscription.' : 'No Key Vaults in what the app could read.')));
     }
 
-    // 5. The rest of the report's actions, for a person to work through
+    // 5. Other resources with keys or passwords
+    const keys = r.azure.filter((x) => x.section === 'Keys to rotate').sort((a, b) => Number(!!b.reach) - Number(!!a.reach));
+    const reached = keys.filter((x) => x.reach);
+    const keyMark = (x) => `Dealt with the keys on ${x.what} (${x.target})`;
+    const todo = reached.filter((x) => !marks[keyMark(x)]).length;
+    const keyRead = breachArea(r, /^Azure (resources|subscriptions)/);
+    const where = (x) => `https://portal.azure.com/#@${r.tenantId}/resource${x.target}`;
+    const keyTable = (list) => table(['Resource', 'What to rotate or check', 'Done', ''], list.map((x) => [`<b>${esc(x.what)}</b>${sub(x.detail)}${sub(x.subscription)}`, esc(x.why),
+      `<input type="checkbox" aria-label="Done: ${esc(x.what)}" data-rs-mark="${esc(keyMark(x))}" ${marks[keyMark(x)] ? 'checked' : ''} />${marks[keyMark(x)] ? `<div class="sub">${esc(marks[keyMark(x)].by)}, ${esc(fmtDate(marks[keyMark(x)].at))}</div>` : ''}`, link(where(x), 'Open')]));
+    const others = keys.filter((x) => !x.reach);
+    parts.push(card('5. Other Azure keys and passwords', todo ? chip(`${todo} to rotate`, 'danger') : reached.length ? chip('All marked', '') : keyRead !== 'Checked' ? chip(keyRead, 'warn') : keys.length ? chip('Review', 'warn') : chip('None found', 'success'),
+      `${keyRead === 'Checked' ? '' : p(keyRead === "Couldn't check" ? 'No Azure resources could be read.' : 'Not every subscription could be read, so there may be more.')}
+      ${reached.length && theirs.length ? `<div class="alert warn">${icon('alert', 'sm')}<span>Remove ${esc(short)}'s Azure roles first, or it can get the new keys too.</span></div>` : ''}
+      ${reached.length ? `${p(`${esc(short)} could manage these, which can be enough to get their keys or reset their passwords. The app can't tell whether it did. Anything that uses an old key stops working, so update it as you go.`)}${keyTable(reached)}` : ''}
+      ${others.length ? `<details><summary class="hint">${others.length} more with keys or passwords, where the app found no ${esc(short)} role</summary><div style="margin-top:10px">${p(`If ${esc(short)} had a role that was removed outside the app, treat these the same way.`)}${keyTable(others)}</div></details>` : ''}
+      ${keys.length ? p('This covers the common kinds of resource, not every kind.') : keyRead === 'Checked' ? p('None of the common kinds of resource that hold keys.') : ''}`));
+
+    // 6. The rest of the report's actions, for a person to work through
     const rest = r.actions.filter((a) => !/^(Block|Azure roles|Key Vault)/.test(a.step) && !/Save evidence/.test(a.what));
     const open = rest.filter((a) => !marks[a.what]).length;
-    parts.push(card('5. Check by hand', open ? chip(`${open} left`, 'warn') : chip('All marked', ''),
+    parts.push(card('6. Check by hand', open ? chip(`${open} left`, 'warn') : chip('All marked', ''),
       `${p('The app can\'t judge these. Tick each one when you\'ve done it: your name and the time are kept.')}${rest.map((a) => manual(a.what, ` ${chip(a.priority, breachTone(a.priority))}<div class="sub">${esc(a.why)} ${esc(a.where)}</div>`)).join('')}`));
   }
 
@@ -5392,6 +5429,7 @@ function initRespond() {
     else if ('rsEvidence' in d) respondEvidence();
     else if ('rsReport' in d) saveReport(breachBook(rs.v.report));
     else if ('rsRemoveAll' in d) respondRemove(rsRoles(rs.v.report).filter((x) => x.supplier).map((x) => x.id));
+    else if (d.rsElevate) respondElevate(d.rsElevate === 'on');
     else if (d.rsLog) respondLogging(d.rsLog, d.name);
     else if (d.rsOpen) invoke('open_url', { url: d.rsOpen }).catch((err) => toast(String(err), 'error'));
     else if (d.rsSwitch) switchTo(d.rsSwitch);
