@@ -6942,7 +6942,7 @@ async function checkForUpdate(manual = false) {
     el.classList.add('hidden');
   }
   if (manual) {
-    if (r.error) toast(r.quiet ? "Couldn't reach GitHub to check for updates" : r.error, 'error');
+    if (r.error) toast(r.quiet ? "Couldn't reach GitHub to check for updates" : r.error, r.building ? 'info' : 'error');
     else if (r.available) toast(`Version ${r.version} is available`, 'success');
     else toast(`You're up to date (v${r.current})`, 'success');
   }

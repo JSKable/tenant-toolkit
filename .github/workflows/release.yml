@@ -60,5 +60,22 @@ jobs:
             Installed copies update themselves: look for **Update available** at the bottom of the sidebar.
           releaseDraft: false
           prerelease: false
-          includeUpdaterJson: true
+          # Written below instead, once both builds have finished.
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
+
+  # Installed copies look for updates in latest.json. It goes up last, so they never see a
+  # release with their platform missing.
+  update-file:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --pattern '*.sig' --dir sigs
+          python3 scripts/update_file.py "$TAG" sigs latest.json
+          gh release upload "$TAG" latest.json --clobber
