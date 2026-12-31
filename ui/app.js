@@ -5442,6 +5442,90 @@ function initRespond() {
   });
 }
 
+// ------------------------------------------------------------------ dot points for a ticket
+/** What was done in this tenant, and what's left, as plain dot points. `audit` is the activity log, newest first. */
+function changesText(state, audit, session) {
+  const { log, marks, report: r, short, elevated } = state;
+  const tidy = (t) => t.replaceAll('Tenant Toolkit: ', '').replace(/ \(\/[^)]*\)/g, '').trim();
+  const ends = { 'Done and verified': '', 'Sent, not verified yet': ', not verified yet' };
+  const at = (x, extra = '') => ` (${fmtDate(x.at || x.time)}${extra})`;
+  const done = [];
+  const failed = [];
+
+  const rows = log.map((x) => ({ ...x }));
+  for (const [i, x] of rows.entries()) {
+    if (/^Marked as/.test(x.what) || /^It was /.test(x.detail)) continue;
+    const later = rows.slice(i + 1);
+    const detail = tidy(x.detail);
+    if (x.result === 'Failed') {
+      if (!later.some((y) => y.what === x.what && y.result !== 'Failed' && x.detail.startsWith(y.detail))) failed.push(`${x.what}: ${detail}${at(x)}`);
+      continue;
+    }
+    // A role that only showed as gone later is one job, not two.
+    const gone = /Remove .*Azure role/.test(x.what) && later.find((y) => y.what === 'Azure role is gone' && x.detail.startsWith(y.detail));
+    if (x.what === 'Azure role is gone' && rows.slice(0, i).some((y) => /Remove .*Azure role/.test(y.what) && y.result !== 'Failed' && y.detail.startsWith(x.detail))) continue;
+    const when = at(x, gone ? '' : ends[x.result] ?? '');
+    const role = detail.replace(/ for [0-9a-f-]{36} on /i, ' on ');
+    if (x.what === 'Create the block policy') done.push(`Created Conditional Access policy "${detail}"${when}`);
+    else if (x.what === 'Fix the block policy') done.push(`Fixed Conditional Access policy "${detail}" so it blocks all resources${when}`);
+    else if (/^Remove .*Azure role/.test(x.what)) done.push(`${x.what.replace('Remove', 'Removed')}: ${role}${when}`);
+    else if (x.what === 'Azure role is gone') done.push(`Confirmed this Azure role is gone: ${role}${when}`);
+    else if (x.what === 'Turn on Key Vault logging') done.push(`Turned on Key Vault logging: ${detail.split(' to ')[0].split('/').pop()}${when}`);
+    else if (/^Turn o(n|ff) temporary/.test(x.what)) done.push(`${x.what.replace('Turn', 'Turned')}${when}`);
+    else done.push(`${x.what}: ${detail}${when}`);
+  }
+
+  const CREATE = 'Create Conditional Access policies (off)';
+  const SWITCH = 'Move from security defaults to Conditional Access';
+  const UNDO = 'Go back to security defaults';
+  const ca = audit.filter((x) => [CREATE, SWITCH, UNDO].includes(x.action) && String(x.tenantId).toLowerCase() === session.tenantId.toLowerCase() && !/^NEEDS_PERMISSION|^Already done|were already on/.test(x.detail)).reverse();
+  for (const [i, x] of ca.entries()) {
+    const later = ca.slice(i + 1);
+    if (x.outcome !== 'success') {
+      if (!later.some((y) => y.action === x.action && y.outcome === 'success')) failed.push(`${x.action}: ${tidy(x.detail)}${at(x)}`);
+      continue;
+    }
+    const names = tidy(x.detail.split(/(?:Turned on|Turned off|turned off): /)[1] || '').split('. Emergency accounts')[0].split(', ').filter(Boolean);
+    const sub = names.map((n) => `\n  - ${n}`).join('');
+    if (x.action === UNDO) done.push(`Went back to security defaults and turned the policies off${at(x)}`);
+    else if (x.action === SWITCH) done.push(`${/Security defaults are off/.test(x.detail) ? 'Turned off security defaults and turned on' : 'Turned on'} these Conditional Access policies${at(x)}:${sub}`);
+    else if (!later.some((y) => y.action === SWITCH && y.outcome === 'success')) done.push(`Created these Conditional Access policies, not turned on yet${at(x)}:${sub}`);
+  }
+  for (const [step, m] of Object.entries(marks)) done.push(`${tidy(step).replace(/\.$/, '')}${at(m, ', done by hand')}`);
+
+  const left = [];
+  if (elevated) left.push(`Turn off temporary Azure access for ${elevated.by}`);
+  if (r) {
+    if (r.blocked.tone === 'bad') left.push(r.canBlock ? `Block ${short} with a Conditional Access policy` : r.securityDefaults ? `Move to Conditional Access so ${short} can be blocked` : `${short} can't be blocked with a policy in this tenant (${r.tier})`);
+    else if (r.blocked.tone !== 'good') left.push(`Check whether a policy blocks ${short}: the app couldn't read this`);
+    const theirs = rsRoles(r).filter((x) => x.supplier).length;
+    if (theirs) left.push(`Remove ${theirs} Azure role${theirs === 1 ? '' : 's'} held by ${short}`);
+    if (r.azure.some((x) => x.section === 'Azure Lighthouse' && x.supplier)) left.push(`Remove ${short}'s Azure Lighthouse access`);
+    if (breachArea(r, /^Azure (role|Lighthouse|subscriptions)/) !== 'Checked') left.push('Check Azure with an account that can see every subscription');
+    if (!marks[`Checked Partner relationships and removed ${short}'s roles`]) left.push('Check Partner relationships in the Microsoft 365 admin center');
+    if (r.signins.some((x) => x.vault && x.label === 'Suspicious') && !marks['Rotated every secret, key and certificate in the vaults']) left.push('Rotate every secret, key and certificate in the Key Vaults');
+    const keys = r.azure.filter((x) => x.reach && !marks[`Dealt with the keys on ${x.what} (${x.target})`]);
+    if (keys.length) left.push(`Rotate keys and passwords on: ${keys.map((x) => x.what).join(', ')}`);
+    r.actions.filter((a) => !/^(Block|Azure roles|Key Vault)/.test(a.step) && !/Save evidence/.test(a.what) && !marks[a.what]).forEach((a) => left.push(a.what.replace(/\.$/, '')));
+  } else if (log.length || Object.keys(marks).length) left.push('Run the Synnex check again to confirm what\'s left');
+
+  const part = (title, list) => (list.length ? `\n${title}\n${list.map((x) => `- ${x}`).join('\n')}\n` : '');
+  return `${session.tenantName || 'Tenant'}: security changes\n${part('Done', done) || '\nNothing has been changed from this computer yet.\n'}${part("Didn't work", failed)}${part('Still to do', left)}`.trim();
+}
+async function changesModal() {
+  let text;
+  try {
+    const [state, audit] = await Promise.all([invoke('respond_state'), invoke('read_audit', { limit: 5000 })]);
+    text = changesText(state, audit, app.session);
+  } catch (e) { toast(String(e), 'error'); return; }
+  const v = await openModal({
+    title: 'Copy for ticket', wide: true,
+    body: `<p>Covers the Synnex response and Conditional Access pages. Only includes changes made with this app on this computer. Edit it here if you need to.</p><textarea id="ticket-text" rows="18" style="width:100%" spellcheck="false">${esc(text)}</textarea>`,
+    actions: [{ label: 'Close', value: null }, { label: 'Copy', kind: 'primary', value: (m) => $('#ticket-text', m).value }],
+  });
+  if (v) copy(v);
+}
+
 // ------------------------------------------------------------------ security defaults to Conditional Access
 const cs = { v: null, busy: false, keep: null, optional: null };
 
@@ -6858,7 +6942,7 @@ async function checkForUpdate(manual = false) {
     el.classList.add('hidden');
   }
   if (manual) {
-    if (r.error) toast(r.quiet ? "Couldn't reach GitHub to check for updates" : r.error, 'error');
+    if (r.error) toast(r.quiet ? "Couldn't reach GitHub to check for updates" : r.error, r.building ? 'info' : 'error');
     else if (r.available) toast(`Version ${r.version} is available`, 'success');
     else toast(`You're up to date (v${r.current})`, 'success');
   }
@@ -8468,6 +8552,7 @@ async function init() {
   initReports();
   initRespond();
   initCaSwitch();
+  $$('[data-ticket]').forEach((b) => b.addEventListener('click', changesModal));
   initRecycle();
   initTrace();
   initShared();

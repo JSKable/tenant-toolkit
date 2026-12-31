@@ -35,19 +35,21 @@ const ADMIN_ROLES: [&str; 16] = [
 
 struct Kind {
     key: &'static str,
-    /// Also how the app finds its own policy again.
+    /// Also how the app finds its policy again.
     name: &'static str,
     what: &'static str,
     optional: bool,
 }
 
 const SUPPLIER: &str = "supplier";
+/// Version 0.4.16 put this in front of the names.
+const OLD_PREFIX: &str = "Tenant Toolkit: ";
 const KINDS: [Kind; 6] = [
-    Kind { key: "all", name: "Tenant Toolkit: Require MFA for all users", what: "Everyone needs MFA for every app. Security defaults only ask when Microsoft thinks it's needed.", optional: false },
-    Kind { key: "admins", name: "Tenant Toolkit: Require MFA for admins", what: "The 16 admin roles that security defaults cover. Still protects admins if someone narrows the policy above.", optional: false },
-    Kind { key: "legacy", name: "Tenant Toolkit: Block legacy authentication", what: "Blocks old sign-in methods that can't do MFA. Security defaults block these now.", optional: false },
-    Kind { key: "azure", name: "Tenant Toolkit: Require MFA for Azure management", what: "Azure portal, PowerShell and command line.", optional: false },
-    Kind { key: "device", name: "Tenant Toolkit: Block device code sign-in", what: "Attackers often abuse these codes. Leave it out if Teams Rooms, phones or tools here sign in with a code.", optional: true },
+    Kind { key: "all", name: "Require MFA for all users", what: "Everyone needs MFA for every app. Security defaults only ask when Microsoft thinks it's needed.", optional: false },
+    Kind { key: "admins", name: "Require MFA for admins", what: "The 16 admin roles that security defaults cover. Still protects admins if someone narrows the policy above.", optional: false },
+    Kind { key: "legacy", name: "Block legacy authentication", what: "Blocks old sign-in methods that can't do MFA. Security defaults block these now.", optional: false },
+    Kind { key: "azure", name: "Require MFA for Azure management", what: "Azure portal, PowerShell and command line.", optional: false },
+    Kind { key: "device", name: "Block device code sign-in", what: "Attackers often abuse these codes. Leave it out if Teams Rooms, phones or tools here sign in with a code.", optional: true },
     Kind { key: SUPPLIER, name: "Block Synnex Australia", what: "Only Synnex Australia's partner accounts. Your own accounts and other partners aren't affected.", optional: true },
 ];
 
@@ -110,11 +112,20 @@ struct Found {
     sound: bool,
 }
 
-/// The policies this tool made, matched by name, and any policy that blocks the supplier.
+/// The policy for a kind. The names are ordinary ones a customer might have used too, so one
+/// only counts when it does the whole job. A policy with the old prefix is always the app's.
+fn mine<'a>(k: &Kind, policies: &'a [Value]) -> Option<&'a Value> {
+    let named = |n: &str| policies.iter().filter(|p| s(p, "displayName").trim().eq_ignore_ascii_case(n)).collect::<Vec<_>>();
+    let old = named(&format!("{OLD_PREFIX}{}", k.name));
+    let whole = |p: &&Value| sound(k.key, p);
+    named(k.name).into_iter().find(whole).or_else(|| old.iter().copied().find(whole)).or_else(|| old.first().copied())
+}
+
+/// The policies this tool made, and any policy that blocks the supplier.
 fn find(policies: &[Value]) -> Vec<Found> {
     let mut out = Vec::new();
     for k in KINDS.iter().filter(|k| k.key != SUPPLIER) {
-        if let Some(p) = policies.iter().find(|p| s(p, "displayName") == k.name) {
+        if let Some(p) = mine(k, policies) {
             out.push(Found { key: k.key, id: s(p, "id"), on: s(p, "state") == "enabled", sound: sound(k.key, p) });
         }
     }
@@ -202,7 +213,7 @@ async fn check(st: &AppState, who: &SessionInfo) -> Res<Value> {
     let (ropc, device) = (logs(ropc, "Sign-ins with just a password"), logs(device, "Device code sign-ins"));
     let found = find(&policies);
     let others = others_on(&policies, &found);
-    let excluded = policies.iter().find(|p| s(p, "displayName") == KINDS[0].name).map(|p| breach::list(&p["conditions"]["users"]["excludeUsers"]));
+    let excluded = mine(&KINDS[0], &policies).map(|p| breach::list(&p["conditions"]["users"]["excludeUsers"]));
     Ok(json!({
         "tenantId": who.tenant_id, "tenant": who.tenant_name, "at": Utc::now().to_rfc3339(), "tier": tier.text(), "premium": tier.premium(), "defaultsOn": defaults_on,
         "policies": KINDS.iter().map(|k| {
@@ -515,6 +526,21 @@ mod tests {
     }
 
     #[test]
+    fn names_are_plain_and_the_old_ones_still_work() {
+        let mut p = made();
+        assert!(p.iter().all(|x| !s(x, "displayName").contains("Toolkit")));
+        for x in p.iter_mut().take(5) {
+            x["displayName"] = json!(format!("{OLD_PREFIX}{}", s(x, "displayName")));
+        }
+        assert_eq!(find(&p).len(), KINDS.len());
+        // A customer's own policy that happens to share a name is left alone.
+        let theirs = json!({ "id": "theirs", "displayName": KINDS[0].name, "state": "enabled", "conditions": { "users": { "includeGroups": ["g"] } }, "grantControls": { "builtInControls": ["mfa"] } });
+        p.push(theirs);
+        let f = find(&p);
+        assert_eq!((f.len(), f[0].id.as_str(), others_on(&p, &f).len()), (KINDS.len(), "all", 1));
+    }
+
+    #[test]
     fn microsofts_extra_fields_dont_count_as_changes() {
         let mut p = made();
         for x in &mut p {
@@ -540,11 +566,14 @@ mod tests {
         for (i, path, v) in changes {
             let mut p = made();
             *p[i].pointer_mut(path).unwrap() = v;
+            assert!(not_ready(&p, &find(&p), &[json!({ "id": ADMIN })]).is_some_and(|w| w.contains("Missing")) || i == 4, "{path}");
+            // One made by 0.4.16 is known to be the app's, so it's called out.
+            p[i]["displayName"] = json!(format!("{OLD_PREFIX}{}", KINDS[i].name));
             assert!(not_ready(&p, &find(&p), &[json!({ "id": ADMIN })]).is_some_and(|w| w.contains("changed in Entra")), "{path}");
         }
         let mut p = made();
         p[0]["conditions"]["locations"] = json!({ "includeLocations": ["All"], "excludeLocations": ["AllTrusted"] });
-        assert!(!find(&p)[0].sound);
+        assert!(find(&p).iter().all(|f| f.key != "all"));
     }
 
     #[test]
