@@ -281,13 +281,14 @@ pub async fn respond_remove_role(app: AppHandle, state: State<'_, AppState>, ten
     let who = same_tenant(&state, &tenant_id).await?;
     let row = facts_of(&app, &who.tenant_id).and_then(|f| removable(&f, &id)).ok_or("Run the check again: this role isn't one it found.")?;
     let copy = copy_of(&app, &state, &who, true).await?;
+    let what = if row["supplier"] == true { format!("Remove {}'s Azure role", INCIDENT.short) } else { "Remove Azure role".to_string() };
     // Enough to give the role back by hand.
     let detail = format!("{} for {} on {} ({id})", s(&row, "what"), s(&row, "principal"), s(&row, "target"));
     let sent = arm::arm_send(&app, &copy, Method::DELETE, &format!("{ARM}{id}?{ROLE_API}"), None).await;
     let out = match sent {
         Err(e) if e.0 != 404 => {
             let why = azure_error(&e, "Owner or User Access Administrator on the subscription");
-            note(&app, &who, "Remove Azure role", FAILED, &format!("{detail}: {why}"));
+            note(&app, &who, &what, FAILED, &format!("{detail}: {why}"));
             Err(why)
         }
         _ => {
@@ -302,7 +303,7 @@ pub async fn respond_remove_role(app: AppHandle, state: State<'_, AppState>, ten
             if gone {
                 drop_role(&app, &who.tenant_id, &id);
             }
-            note(&app, &who, "Remove Azure role", if gone { VERIFIED } else { UNVERIFIED }, &detail);
+            note(&app, &who, &what, if gone { VERIFIED } else { UNVERIFIED }, &detail);
             Ok(())
         }
     };
