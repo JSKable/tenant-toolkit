@@ -62,7 +62,7 @@ pub(crate) fn ca_rows(policies: &[Value]) -> Vec<Value> {
 const GLOBAL_ADMIN: &str = "62e90394-69f5-4237-9190-012177145e10";
 
 /// Client apps that use legacy (basic) authentication, as sign-in logs name them.
-const LEGACY_CLIENTS: [&str; 12] = [
+pub(crate) const LEGACY_CLIENTS: [&str; 12] = [
     "Authenticated SMTP", "AutoDiscover", "Exchange ActiveSync", "Exchange Online PowerShell", "Exchange Web Services", "IMAP4",
     "MAPI Over HTTP", "Offline Address Book", "Other clients", "Outlook Anywhere (RPC over HTTP)", "POP3", "Reporting Web Services",
 ];

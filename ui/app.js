@@ -1117,7 +1117,7 @@ function showView(v) {
   if (v === 'msp' && !msp.rows.length && !msp.running) runMsp();
   else if (v === 'msp' && msp.rows.length && !$('#msp-table').innerHTML) { drawMsp(); $('#msp-export').disabled = false; }
   if (v === 'respond' && !rs.busy) loadRespond();
-  if (v === 'caswitch' && !cs.busy) drawCaSwitch();
+  if (v === 'caswitch' && !cs.busy) openCaSwitch();
   if (v === 'create') drawExchangeQueue();
   if (v === 'recycle' && !rb.loaded) loadRecycle();
   if (v === 'shared' && !sm.loaded) loadShared();
@@ -5327,6 +5327,8 @@ function drawRespond() {
     parts.push(`<div class="alert warn">${icon('alert', 'sm')}<span>Temporary Azure access is still on in <b>${esc(x.elevated.tenant)}</b> for ${esc(x.elevated.by)}.</span>${prof ? `<button class="btn sm" data-rs-switch="${esc(prof.id)}">Switch to it</button>` : ''}</div>`);
   }
 
+  parts.push(staffReminder(rs.v.staffPending, ''));
+
   if (!r) {
     parts.push(card('Start here', '', `${p(`Run the full check for <b>${esc(app.session?.tenantName || 'this tenant')}</b> first. It signs in to Azure too, reads the logs, and takes a few minutes. Results from a saved workbook can't be used, because the app needs to know what's there now.`)}`));
   } else {
@@ -5478,7 +5480,8 @@ function changesText(state, audit, session) {
   const CREATE = 'Create Conditional Access policies (off)';
   const SWITCH = 'Move from security defaults to Conditional Access';
   const UNDO = 'Go back to security defaults';
-  const ca = audit.filter((x) => [CREATE, SWITCH, UNDO].includes(x.action) && String(x.tenantId).toLowerCase() === session.tenantId.toLowerCase() && !/^NEEDS_PERMISSION|^Already done|were already on/.test(x.detail)).reverse();
+  const OFF = 'Turn off Conditional Access policies';
+  const ca = audit.filter((x) => [CREATE, SWITCH, UNDO, OFF].includes(x.action) && String(x.tenantId).toLowerCase() === session.tenantId.toLowerCase() && !/^NEEDS_PERMISSION|^Already done|were already on/.test(x.detail)).reverse();
   for (const [i, x] of ca.entries()) {
     const later = ca.slice(i + 1);
     if (x.outcome !== 'success') {
@@ -5487,13 +5490,15 @@ function changesText(state, audit, session) {
     }
     const names = tidy(x.detail.split(/(?:Turned on|Turned off|turned off): /)[1] || '').split('. Emergency accounts')[0].split(', ').filter(Boolean);
     const sub = names.map((n) => `\n  - ${n}`).join('');
-    if (x.action === UNDO) done.push(`Went back to security defaults and turned the policies off${at(x)}`);
+    if (x.action === OFF) done.push(`Turned off these Conditional Access policies${at(x)}:${sub}`);
+    else if (x.action === UNDO) done.push(`Went back to security defaults and turned the policies off${at(x)}`);
     else if (x.action === SWITCH) done.push(`${/Security defaults are off/.test(x.detail) ? 'Turned off security defaults and turned on' : 'Turned on'} these Conditional Access policies${at(x)}:${sub}`);
     else if (!later.some((y) => y.action === SWITCH && y.outcome === 'success')) done.push(`Created these Conditional Access policies, not turned on yet${at(x)}:${sub}`);
   }
   for (const [step, m] of Object.entries(marks)) done.push(`${tidy(step).replace(/\.$/, '')}${at(m, ', done by hand')}`);
 
   const left = [];
+  if ((state.staffPending || []).some((x) => x.tenantId.toLowerCase() === session.tenantId.toLowerCase())) left.push('Get staff registered for MFA, then turn it on for them. Only admins need it now');
   if (elevated) left.push(`Turn off temporary Azure access for ${elevated.by}`);
   if (r) {
     if (r.blocked.tone === 'bad') left.push(r.canBlock ? `Block ${short} with a Conditional Access policy` : r.securityDefaults ? `Move to Conditional Access so ${short} can be blocked` : `${short} can't be blocked with a policy in this tenant (${r.tier})`);
@@ -5527,7 +5532,7 @@ async function changesModal() {
 }
 
 // ------------------------------------------------------------------ security defaults to Conditional Access
-const cs = { v: null, busy: false, keep: null, optional: null };
+const cs = { v: null, busy: false, keep: null, optional: null, adminsOnly: false, staff: [] };
 
 async function csDo(text, cmd, args = {}, done = '') {
   if (cs.busy) return false;
@@ -5541,12 +5546,29 @@ async function csDo(text, cmd, args = {}, done = '') {
     // What's there now matters most after a failure.
     if (cs.v && cmd !== 'ca_switch_check') { try { cs.v = await invoke('ca_switch_check'); } catch { cs.v = null; } }
   }
+  try { cs.staff = (await invoke('respond_state')).staffPending || []; } catch { /* keep the last list */ }
+  if (cs.v && cs.staff.some((x) => x.tenantId.toLowerCase() === cs.v.tenantId.toLowerCase()) && !cs.v.policies.find((x) => x.key === 'all').exists) cs.adminsOnly = true;
   cs.busy = false;
   $('#cs-run').disabled = false;
   $('#cs-status').innerHTML = error ? breachError(error) : '';
   drawCaSwitch();
   if (!error && done) toast(done, 'success');
   return !error;
+}
+/** Tenants where staff still have no MFA policy, other than `here`. */
+function staffReminder(list, here) {
+  return (list || []).filter((x) => x.tenantId.toLowerCase() !== here).map((x) => {
+    const prof = (app.profiles || []).find((q) => q.tenantId.toLowerCase() === x.tenantId.toLowerCase());
+    return `<div class="alert warn">${icon('alert', 'sm')}<span><b>${esc(x.tenant)}</b> only requires MFA for admins, since ${esc(fmtDate(x.at))}. Staff aren't covered yet.</span>${prof ? `<button class="btn sm" data-rs-switch="${esc(prof.id)}">Switch to it</button>` : ''}</div>`;
+  }).join('');
+}
+async function openCaSwitch() {
+  drawCaSwitch();
+  try {
+    app.profiles = await invoke('list_profiles');
+    cs.staff = (await invoke('respond_state')).staffPending || [];
+  } catch { return; }
+  if (!cs.busy) drawCaSwitch();
 }
 function drawCaSwitch() {
   const v = cs.v;
@@ -5555,21 +5577,29 @@ function drawCaSwitch() {
   const p = (t) => `<p class="hint" style="margin:0">${t}</p>`;
   const alert = (tone, t) => `<div class="alert ${tone}">${icon(tone === 'info' ? 'info' : 'alert', 'sm')}<div>${t}</div></div>`;
   if (!v) {
-    $('#cs-body').innerHTML = card('Start here', '', p(`Check <b>${esc(app.session?.tenantName || 'this tenant')}</b> first. The check doesn't change anything.`));
+    const here = cs.staff.find((x) => x.tenantId.toLowerCase() === app.session?.tenantId?.toLowerCase());
+    $('#cs-body').innerHTML = staffReminder(cs.staff, app.session?.tenantId?.toLowerCase()) + card('Start here', '', (here ? alert('warn', '<b>Only admins need MFA here.</b> Staff aren\'t covered yet.') : '') + p(`Check <b>${esc(app.session?.tenantName || 'this tenant')}</b> first. The check doesn't change anything.`));
     return;
   }
-  const needed = v.policies.filter((x) => !x.optional);
+  const staff = v.policies.find((x) => x.key === 'all');
+  // Admins only is a first step for a tenant with nothing. It can't stand in for security defaults.
+  const canLimit = !v.defaultsOn && !staff.on;
+  const limited = canLimit && cs.adminsOnly;
+  const partial = canLimit && v.policies.some((x) => x.key === 'admins' && x.on);
+  const inScope = v.policies.filter((x) => !limited || x.key !== 'all');
+  const needed = inScope.filter((x) => !x.optional);
   const created = needed.every((x) => x.exists);
-  const made = v.policies.filter((x) => x.exists);
+  const made = inScope.filter((x) => x.exists);
   const live = created && made.every((x) => x.on) && !v.defaultsOn;
   if (!cs.keep) cs.keep = new Set(v.excluded || []);
   if (!cs.optional) cs.optional = new Set(v.policies.filter((x) => x.optional && x.key === 'supplier').map((x) => x.key).concat(v.device && !v.device.length ? ['device'] : []));
-  const parts = [];
+  const parts = [staffReminder(cs.staff, v.tenantId.toLowerCase())];
 
-  parts.push(card(v.tenant, live ? chip('On Conditional Access', 'success') : v.defaultsOn ? chip('On security defaults', '') : chip('Security defaults off', 'warn'),
+  parts.push(card(v.tenant, partial ? chip('Admins only: staff have no MFA policy', 'warn') : live ? chip('On Conditional Access', 'success') : v.defaultsOn ? chip('On security defaults', '') : chip('Security defaults off', 'warn'),
     `${p(`Licence: <b>${esc(v.tier)}</b>. Checked ${esc(fmtDate(v.at))}.`)}
     ${v.premium ? '' : alert('warn', v.tier === "Couldn't check" ? "<b>The licence couldn't be read</b>, so the app can't tell whether this tenant can use Conditional Access." : '<b>Keep security defaults on.</b> Conditional Access needs Entra ID P1 or P2, and this tenant has neither. A licence bought today can take a while to show.')}
-    ${!v.defaultsOn && !live ? alert('warn', `Security defaults are off${v.others.length ? `, and other policies are on: ${v.others.map((x) => esc(x)).join(', ')}` : ' and no other policy is on, so <b>nothing may be asking for MFA here</b>'}.`) : ''}
+    ${partial ? alert('warn', `<b>Staff aren't covered.</b> A stolen password is still enough to get into their email${v.others.length ? `, unless one of your other policies covers them: ${v.others.map((x) => esc(x)).join(', ')}` : ''}. When they're registered for MFA, choose <b>Everyone</b> in step 3 to add them.`) : ''}
+    ${!v.defaultsOn && !live && !partial ? alert('warn', `Security defaults are off${v.others.length ? `, and other policies are on: ${v.others.map((x) => esc(x)).join(', ')}` : ' and no other policy is on, so <b>nothing may be asking for MFA here</b>'}.`) : ''}
     ${v.notes.map((n) => alert('warn', esc(n))).join('')}`));
 
   const list = (rows, draw) => (rows.length ? `<details><summary class="hint">Show ${rows.length}</summary><div class="sub" style="margin-top:6px">${rows.slice(0, 300).map(draw).join('<br>')}${rows.length > 300 ? `<br>and ${rows.length - 300} more` : ''}</div></details>` : '');
@@ -5577,12 +5607,16 @@ function drawCaSwitch() {
   const use = (x) => `${esc(x.user)}: ${esc(x.app || 'Unknown app')}, ${x.count} time${x.count === 1 ? '' : 's'}, last ${esc(fmtDate(x.last))}`;
   const row = (what, status, why, more) => `<tr><td><b>${esc(what)}</b></td><td>${status}</td><td>${esc(why)}${more || ''}</td></tr>`;
   const couldnt = chip("Couldn't check", 'warn');
+  // With admins only, the MFA policies touch admins and anyone using Azure tools.
+  const ropc = v.ropc && limited && v.mfaRead ? v.ropc.filter((x) => x.admin || /azure/i.test(x.app)) : v.ropc;
+  const noMfa = limited ? v.noMfa.filter((x) => x.admin) : v.noMfa;
   parts.push(card('1. What could stop working', '', `<div class="table-wrap"><table><thead><tr><th>Check</th><th>Found</th><th>What it means</th></tr></thead><tbody>
-    ${v.ropc ? row('Signing in with just a password', chip(String(v.ropc.length), v.ropc.length ? 'danger' : 'success'), v.ropc.length ? 'Scripts or tools that send a password can\'t do MFA. These will stop working: change them first.' : 'No script-style sign-ins in the last 7 days.', list(v.ropc, use)) : row('Signing in with just a password', couldnt, 'Look in the sign-in log for authentication protocol ROPC.')}
-    ${v.mfaRead && v.usersRead ? row('Not registered for MFA', chip(String(v.noMfa.length), v.noMfa.length ? 'warn' : 'success'), v.noMfa.length ? 'People will be asked to register at their next sign-in. Devices, scripts and shared accounts will stop working. Shared mailboxes that nobody signs in to aren\'t affected.' : 'Every enabled account has registered.', list(v.noMfa, person)) : row('Not registered for MFA', couldnt, 'See the note above.')}
+    ${ropc ? row('Signing in with just a password', chip(String(ropc.length), ropc.length ? 'danger' : 'success'), ropc.length ? 'Scripts or tools that send a password can\'t do MFA. These will stop working: change them first.' : limited ? `None from admins or Azure tools in the last 7 days.${v.ropc.length ? ` ${v.ropc.length} other${v.ropc.length === 1 ? '' : 's'} will stop working once staff are covered.` : ''}` : 'No script-style sign-ins in the last 7 days.', list(ropc, use)) : row('Signing in with just a password', couldnt, 'Look in the sign-in log for authentication protocol ROPC.')}
+    ${v.mfaRead && v.usersRead ? row(limited ? 'Admins not registered for MFA' : 'Not registered for MFA', chip(String(noMfa.length), noMfa.length ? 'warn' : 'success'), noMfa.length ? 'People will be asked to register at their next sign-in. Devices, scripts and shared accounts will stop working. Shared mailboxes that nobody signs in to aren\'t affected.' : limited ? 'Every admin has registered.' : 'Every enabled account has registered.', list(noMfa, person)) : row('Not registered for MFA', couldnt, 'See the note above.')}
+    ${v.defaultsOn ? '' : v.legacy ? row('Old sign-in methods', chip(String(v.legacy.length), v.legacy.length ? 'danger' : 'success'), v.legacy.length ? 'These will stop working for everyone, not just admins. They\'re often scanners or apps that send email with a password.' : 'None in the last 7 days.', list(v.legacy, use)) : row('Old sign-in methods', couldnt, 'Look in the sign-in log for client apps such as IMAP, POP and Authenticated SMTP. The policies block them for everyone.')}
     ${v.device ? row('Device code sign-ins', chip(String(v.device.length), v.device.length ? 'warn' : 'success'), v.device.length ? 'These stop working if you add the device code policy.' : 'None in the last 7 days.', list(v.device, use)) : row('Device code sign-ins', couldnt, 'Look in the sign-in log for authentication protocol device code.')}
     ${v.usersRead ? row('No Entra ID P1 licence', chip(`${v.noLicence.length} of ${v.people}`, v.noLicence.length ? 'warn' : 'success'), v.noLicence.length ? 'The policies still apply to them, but Microsoft\'s terms need a licence for each person covered. Shared mailboxes may be in this list.' : 'Every enabled account has one.', list(v.noLicence, person)) : row('Entra ID P1 licences', couldnt, 'See the note above.')}
-    </tbody></table></div>${p('Security defaults already block old sign-in methods such as IMAP and POP, so that doesn\'t change. Test any scanner or app that sends email after the switch.')}`));
+    </tbody></table></div>${p(`${v.defaultsOn ? 'Security defaults already block old sign-in methods such as IMAP and POP, so that doesn\'t change. ' : ''}Test any scanner or app that sends email after the switch.`)}`));
 
   const lockKeep = !!v.excluded;
   parts.push(card('2. Emergency account', cs.keep.size ? chip(`${cs.keep.size} chosen`, 'success') : chip('Choose one', 'warn'),
@@ -5592,16 +5626,19 @@ function drawCaSwitch() {
     ${v.admins.some((a) => a.me && cs.keep.has(a.id)) ? alert('warn', 'You chose your own account. An everyday account shouldn\'t skip MFA: use a separate one.') : ''}`));
 
   const changed = made.filter((x) => !x.sound);
-  const pending = v.policies.filter((x) => !x.exists && (!x.optional || cs.optional.has(x.key)));
+  const pending = inScope.filter((x) => !x.exists && (!x.optional || cs.optional.has(x.key)));
   parts.push(card('3. Create the policies, turned off', created ? chip(live ? 'On' : 'Created', 'success') : chip('To do', 'warn'),
-    `<div class="table-wrap"><table><thead><tr><th></th><th>Policy</th><th>State</th></tr></thead><tbody>${v.policies.map((x) => `<tr><td><input type="checkbox" aria-label="${esc(x.name)}" data-cs-opt="${esc(x.key)}" ${!x.optional || x.exists || cs.optional.has(x.key) ? 'checked' : ''} ${!x.optional || x.exists ? 'disabled' : ''} /></td><td><b>${esc(x.name)}</b><div class="sub">${esc(x.what)}</div></td><td>${!x.exists ? chip('Not created', '') : !x.sound ? chip('Changed in Entra', 'danger') : x.on ? chip('On', 'success') : chip('Off', '')}</td></tr>`).join('')}</tbody></table></div>
+    `${canLimit ? `<div class="stack" style="gap:4px"><label class="check-row"><input type="radio" name="cs-scope" data-cs-scope="all" ${limited ? '' : 'checked'} /><span><b>Everyone</b><div class="sub">Staff and admins need MFA. This is what you should end up with.</div></span></label>
+      <label class="check-row"><input type="radio" name="cs-scope" data-cs-scope="admins" ${limited ? 'checked' : ''} /><span><b>Admins only for now</b><div class="sub">Staff aren't asked for MFA, unless they use Azure tools. Old sign-in methods are still blocked for everyone.</div></span></label></div>` : ''}
+    <div class="table-wrap"><table><thead><tr><th></th><th>Policy</th><th>State</th></tr></thead><tbody>${inScope.map((x) => `<tr><td><input type="checkbox" aria-label="${esc(x.name)}" data-cs-opt="${esc(x.key)}" ${!x.optional || x.exists || cs.optional.has(x.key) ? 'checked' : ''} ${!x.optional || x.exists ? 'disabled' : ''} /></td><td><b>${esc(x.name)}</b><div class="sub">${esc(x.what)}</div></td><td>${!x.exists ? chip('Not created', '') : !x.sound ? chip('Changed in Entra', 'danger') : x.on ? chip('On', 'success') : chip('Off', '')}</td></tr>`).join('')}</tbody></table></div>
     ${changed.length ? alert('warn', 'A policy was changed in Entra and no longer does what security defaults did. Delete it there, then create it again here.') : ''}
     ${pending.length && v.premium ? `<div class="mt-row"><button class="btn sm primary" data-cs-create ${cs.keep.size ? '' : 'disabled'}>Create ${pending.length} ${pending.length === 1 ? 'policy' : 'policies'}, turned off</button>${cs.keep.size ? '' : '<span class="hint">Choose an emergency account first.</span>'}</div>` : ''}
     <div class="mt-row"><button class="btn sm ghost" data-cs-open="${esc(PORTAL.policies)}">${icon('external', 'sm')}Review them in Entra</button></div>`));
 
   const waiting = made.filter((x) => !x.on);
   parts.push(card('4. Switch over', live ? chip('Done and verified', 'success') : chip('To do', 'warn'),
-    live ? `${p('Security defaults are off and the policies are on. Now sign in as a normal user and as an admin, test a scanner and any partner access, and keep this page open until you have.')}
+    live && partial ? `${p('Admins need MFA now. Sign in as an admin to test it, and test any scanner that sends email.')}<div class="mt-row"><button class="btn sm danger" data-cs-off>Turn these policies off</button></div>`
+      : live ? `${p('Security defaults are off and the policies are on. Now sign in as a normal user and as an admin, test a scanner and any partner access, and keep this page open until you have.')}
       ${v.others.length ? p(`To go back, turn these off in Entra first, because Microsoft doesn't allow security defaults with other policies on: ${v.others.map((x) => esc(x)).join(', ')}.`) : '<div class="mt-row"><button class="btn sm danger" data-cs-undo>Undo: go back to security defaults</button></div>'}`
       : `${p(`${v.defaultsOn ? 'Turns security defaults off, then turns the policies on straight away.' : 'Turns the policies on.'} Then it reads everything back. If any step fails, it puts things back the way they were.`)}
       ${created && !changed.length ? `<div class="mt-row"><button class="btn sm primary" data-cs-switch>${v.defaultsOn ? 'Switch to Conditional Access' : `Turn on ${waiting.length} ${waiting.length === 1 ? 'policy' : 'policies'}`}</button></div>` : p(changed.length ? 'Replace the changed policy first.' : 'Create the policies first.')}`));
@@ -5609,21 +5646,25 @@ function drawCaSwitch() {
 }
 async function csSwitch() {
   const v = cs.v;
-  const risk = [v.ropc?.length && `<b>${v.ropc.length}</b> script-style sign-in${v.ropc.length === 1 ? '' : 's'} will stop working`, v.noMfa.length && `<b>${v.noMfa.length}</b> account${v.noMfa.length === 1 ? ' isn\'t' : 's aren\'t'} registered for MFA`, (!v.ropc || !v.mfaRead) && 'some checks couldn\'t be done'].filter(Boolean);
+  const adminsOnly = !v.defaultsOn && cs.adminsOnly;
+  const noMfa = adminsOnly ? v.noMfa.filter((x) => x.admin) : v.noMfa;
+  const ropc = v.ropc && adminsOnly && v.mfaRead ? v.ropc.filter((x) => x.admin || /azure/i.test(x.app)) : v.ropc;
+  const risk = [v.legacy?.length && `<b>${v.legacy.length}</b> old-style sign-in${v.legacy.length === 1 ? '' : 's'} will stop working`, ropc?.length && `<b>${ropc.length}</b> script-style sign-in${ropc.length === 1 ? '' : 's'} will stop working`, noMfa.length && `<b>${noMfa.length}</b> ${adminsOnly ? 'admin' : 'account'}${noMfa.length === 1 ? ' isn\'t' : 's aren\'t'} registered for MFA`, (!v.ropc || !v.mfaRead || (!v.defaultsOn && !v.legacy)) && 'some checks couldn\'t be done'].filter(Boolean);
   if (!(await confirmModal({
     title: v.defaultsOn ? 'Switch to Conditional Access?' : 'Turn the policies on?',
     body: `${v.defaultsOn ? 'Security defaults go off and these policies go on. For a few seconds in between, neither protects this tenant.' : 'These policies go on.'}
-      <ul>${v.policies.filter((x) => x.exists && !x.on).map((x) => `<li>${esc(x.name)}</li>`).join('')}</ul>
-      ${risk.length ? `Before you go on: ${risk.join(', ')}.<br><br>` : ''}Everyone will need MFA. Pick a quiet time, and don't close the app until it finishes.`,
+      <ul>${v.policies.filter((x) => x.exists && !x.on && (!adminsOnly || x.key !== 'all')).map((x) => `<li>${esc(x.name)}</li>`).join('')}</ul>
+      ${risk.length ? `Before you go on: ${risk.join(', ')}.<br><br>` : ''}${adminsOnly ? 'Only admins, and anyone using Azure tools, will need MFA. <b>Staff still won\'t be protected by it.</b>' : 'Everyone will need MFA.'} Pick a quiet time, and don't close the app until it finishes.`,
     confirm: v.defaultsOn ? 'Switch over' : 'Turn on', danger: true,
   }))) return;
-  await csDo('Switching over… Keep the app open. This can take a minute.', 'ca_switch_on', { tenantId: v.tenantId }, 'Verified: the policies are on');
+  await csDo('Switching over… Keep the app open. This can take a minute.', 'ca_switch_on', { tenantId: v.tenantId, adminsOnly }, adminsOnly ? 'Verified: on for admins. Staff aren\'t covered yet.' : 'Verified: the policies are on');
 }
 function initCaSwitch() {
-  const run = () => { cs.keep = null; cs.optional = null; return csDo('Reading policies, licences, MFA registration and sign-ins…', 'ca_switch_check'); };
+  const run = () => { cs.keep = null; cs.optional = null; cs.adminsOnly = false; return csDo('Reading policies, licences, MFA registration and sign-ins…', 'ca_switch_check'); };
   $('#cs-run').addEventListener('click', run);
   $('#cs-body').addEventListener('change', (e) => {
-    const { csKeep, csOpt } = e.target.dataset;
+    const { csKeep, csOpt, csScope } = e.target.dataset;
+    if (csScope) { cs.adminsOnly = csScope === 'admins'; drawCaSwitch(); return; }
     const set = csKeep ? cs.keep : csOpt ? cs.optional : null;
     if (!set) return;
     if (e.target.checked) set.add(csKeep || csOpt); else set.delete(csKeep || csOpt);
@@ -5637,9 +5678,13 @@ function initCaSwitch() {
     else if ('csCreate' in d) {
       const who = v.admins.filter((a) => cs.keep.has(a.id)).map((a) => a.upn).join(', ');
       if (await confirmModal({ title: 'Create the policies, turned off?', body: `They don't do anything until you switch over. <b>${esc(who)}</b> will be left out of the MFA and legacy sign-in policies.`, confirm: 'Create policies' })) {
-        await csDo('Creating the policies…', 'ca_switch_create', { tenantId: v.tenantId, keepOut: [...cs.keep], optional: [...cs.optional] }, 'Verified: created and turned off');
+        await csDo('Creating the policies…', 'ca_switch_create', { tenantId: v.tenantId, keepOut: [...cs.keep], optional: [...cs.optional], adminsOnly: !v.defaultsOn && cs.adminsOnly }, 'Verified: created and turned off');
       }
-    } else if ('csSwitch' in d) csSwitch();
+    } else if (d.rsSwitch) switchTo(d.rsSwitch);
+    else if ('csSwitch' in d) csSwitch();
+    else if ('csOff' in d) {
+      if (await confirmModal({ title: 'Turn these policies off?', body: `Admins won't need MFA, and nothing will protect sign-ins here${v.policies.some((x) => x.key === 'supplier' && x.on) ? '. Synnex stays blocked' : ''}. Security defaults stay off.`, confirm: 'Turn off', danger: true })) await csDo('Turning the policies off…', 'ca_switch_off', { tenantId: v.tenantId }, 'Verified: the policies are off');
+    }
     else if ('csUndo' in d && await confirmModal({ title: 'Go back to security defaults?', body: `The policies go off, then security defaults go on. For a few seconds in between, neither protects this tenant.${v.policies.some((x) => x.key === 'supplier' && x.on) ? ' <b>Synnex will no longer be blocked.</b>' : ''}`, confirm: 'Go back', danger: true })) {
       await csDo('Going back to security defaults… Keep the app open.', 'ca_switch_undo', { tenantId: v.tenantId }, 'Verified: security defaults are on');
     }
