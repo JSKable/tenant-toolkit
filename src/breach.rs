@@ -259,7 +259,7 @@ pub(crate) fn block_policy(inc: &Incident) -> Value {
     })
 }
 
-fn list(v: &Value) -> Vec<String> {
+pub(crate) fn list(v: &Value) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect()
 }
 
@@ -288,7 +288,7 @@ fn tenants_of(v: &Value, tenant: &str) -> Tenants {
     }
 }
 
-fn is_set(v: &Value) -> bool {
+pub(crate) fn is_set(v: &Value) -> bool {
     match v {
         Value::Null => false,
         Value::Array(a) => !a.is_empty(),

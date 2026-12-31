@@ -1117,6 +1117,7 @@ function showView(v) {
   if (v === 'msp' && !msp.rows.length && !msp.running) runMsp();
   else if (v === 'msp' && msp.rows.length && !$('#msp-table').innerHTML) { drawMsp(); $('#msp-export').disabled = false; }
   if (v === 'respond' && !rs.busy) loadRespond();
+  if (v === 'caswitch' && !cs.busy) drawCaSwitch();
   if (v === 'create') drawExchangeQueue();
   if (v === 'recycle' && !rb.loaded) loadRecycle();
   if (v === 'shared' && !sm.loaded) loadShared();
@@ -4288,7 +4289,7 @@ async function runChecksReport(m) {
 // ------------------------------------------------------------------ security posture
 const PERMISSION_WHY = {
   'Policy.Read.All': 'read security defaults, Conditional Access policies and partner settings',
-  'Policy.ReadWrite.ConditionalAccess': 'create or fix the Conditional Access policy that blocks a breached supplier (only when you confirm it)',
+  'Policy.ReadWrite.ConditionalAccess': 'create and change Conditional Access policies and security defaults, only when you confirm it',
   'Directory.AccessAsUser.All': 'disable and delete Entra device records as you (your admin role still decides what you can change)',
   'Reports.Read.All': 'read Microsoft 365 usage reports (mailbox and OneDrive sizes)',
   'DeviceManagementApps.ReadWrite.All': 'assign Intune apps to groups (your Intune role still decides what you can change)',
@@ -5339,7 +5340,7 @@ function drawRespond() {
     const block = blocked ? p(esc(r.blocked.text))
       : r.needs.length ? `${p('The app needs the Policy.Read.All permission to see the policies.')}<div class="mt-row"><button class="btn sm primary" data-rs-grant>Approve and verify</button></div>`
         : r.canBlock ? `${near}<div class="mt-row"><button class="btn sm primary" data-rs-block>${r.blockFix ? `Fix "${esc(r.blockFix.name.trim())}"` : 'Create the block policy'}</button>${link(PORTAL.policies, 'Open policies')}</div>`
-          : `${near}${p(r.tier === "Couldn't check" || r.securityDefaults == null ? 'The licence or security defaults couldn\'t be read, so the app can\'t tell whether a policy would work here.' : r.securityDefaults ? `Security defaults are on, and Microsoft doesn't allow Conditional Access policies alongside them. Turning them off removes MFA for everyone unless policies replace it first, so the app doesn't do that. Remove ${esc(short)}'s roles instead.` : `This tenant doesn't have Entra ID P1, so it can't block ${esc(short)} with a policy. Remove its roles instead.`)}`;
+          : `${near}${p(r.tier === "Couldn't check" || r.securityDefaults == null ? 'The licence or security defaults couldn\'t be read, so the app can\'t tell whether a policy would work here.' : r.securityDefaults ? `Security defaults are on, and Microsoft doesn't allow Conditional Access policies alongside them. ${r.tier.includes('P') ? 'Use Conditional Access in the menu to replace them safely, with this block included.' : 'Leave them on.'} Remove ${esc(short)}'s roles in the meantime.` : `This tenant doesn't have Entra ID P1, so it can't block ${esc(short)} with a policy. Remove its roles instead.`)}`;
     parts.push(card(`1. Block ${short}`, chip(blocked ? 'Blocked' : r.blocked.tone === 'bad' ? 'Not blocked' : "Couldn't check", blocked ? 'success' : r.blocked.tone === 'bad' ? 'danger' : 'warn'), block));
 
     // 2. Delegated admin roles
@@ -5438,6 +5439,126 @@ function initRespond() {
   $('#rs-body').addEventListener('change', async (e) => {
     const step = e.target.dataset.rsMark;
     if (step) await rsDo('Saving…', 'respond_mark', { step, done: e.target.checked });
+  });
+}
+
+// ------------------------------------------------------------------ security defaults to Conditional Access
+const cs = { v: null, busy: false, keep: null, optional: null };
+
+async function csDo(text, cmd, args = {}, done = '') {
+  if (cs.busy) return false;
+  cs.busy = true;
+  $('#cs-run').disabled = true;
+  $$('#cs-body button, #cs-body input').forEach((b) => { b.disabled = true; });
+  $('#cs-status').innerHTML = `<div class="picker-msg"><span class="spinner sm"></span><span>${esc(text)}</span></div>`;
+  let error = null;
+  try { cs.v = await invokeWithPermission(cmd, args); } catch (e) {
+    error = errText(e);
+    // What's there now matters most after a failure.
+    if (cs.v && cmd !== 'ca_switch_check') { try { cs.v = await invoke('ca_switch_check'); } catch { cs.v = null; } }
+  }
+  cs.busy = false;
+  $('#cs-run').disabled = false;
+  $('#cs-status').innerHTML = error ? breachError(error) : '';
+  drawCaSwitch();
+  if (!error && done) toast(done, 'success');
+  return !error;
+}
+function drawCaSwitch() {
+  const v = cs.v;
+  const chip = (t, tone) => `<span class="chip ${tone || ''}">${esc(t)}</span>`;
+  const card = (title, status, body) => `<div class="card card-pad"><div class="mt-row"><h3 style="margin:0">${esc(title)}</h3>${status}</div><div class="stack" style="margin-top:10px">${body}</div></div>`;
+  const p = (t) => `<p class="hint" style="margin:0">${t}</p>`;
+  const alert = (tone, t) => `<div class="alert ${tone}">${icon(tone === 'info' ? 'info' : 'alert', 'sm')}<div>${t}</div></div>`;
+  if (!v) {
+    $('#cs-body').innerHTML = card('Start here', '', p(`Check <b>${esc(app.session?.tenantName || 'this tenant')}</b> first. The check doesn't change anything.`));
+    return;
+  }
+  const needed = v.policies.filter((x) => !x.optional);
+  const created = needed.every((x) => x.exists);
+  const made = v.policies.filter((x) => x.exists);
+  const live = created && made.every((x) => x.on) && !v.defaultsOn;
+  if (!cs.keep) cs.keep = new Set(v.excluded || []);
+  if (!cs.optional) cs.optional = new Set(v.policies.filter((x) => x.optional && x.key === 'supplier').map((x) => x.key).concat(v.device && !v.device.length ? ['device'] : []));
+  const parts = [];
+
+  parts.push(card(v.tenant, live ? chip('On Conditional Access', 'success') : v.defaultsOn ? chip('On security defaults', '') : chip('Security defaults off', 'warn'),
+    `${p(`Licence: <b>${esc(v.tier)}</b>. Checked ${esc(fmtDate(v.at))}.`)}
+    ${v.premium ? '' : alert('warn', v.tier === "Couldn't check" ? "<b>The licence couldn't be read</b>, so the app can't tell whether this tenant can use Conditional Access." : '<b>Keep security defaults on.</b> Conditional Access needs Entra ID P1 or P2, and this tenant has neither. A licence bought today can take a while to show.')}
+    ${!v.defaultsOn && !live ? alert('warn', `Security defaults are off${v.others.length ? `, and other policies are on: ${v.others.map((x) => esc(x)).join(', ')}` : ' and no other policy is on, so <b>nothing may be asking for MFA here</b>'}.`) : ''}
+    ${v.notes.map((n) => alert('warn', esc(n))).join('')}`));
+
+  const list = (rows, draw) => (rows.length ? `<details><summary class="hint">Show ${rows.length}</summary><div class="sub" style="margin-top:6px">${rows.slice(0, 300).map(draw).join('<br>')}${rows.length > 300 ? `<br>and ${rows.length - 300} more` : ''}</div></details>` : '');
+  const person = (u) => `${esc(u.upn)}${u.auto ? ' <b>(looks like a device or script)</b>' : ''}`;
+  const use = (x) => `${esc(x.user)}: ${esc(x.app || 'Unknown app')}, ${x.count} time${x.count === 1 ? '' : 's'}, last ${esc(fmtDate(x.last))}`;
+  const row = (what, status, why, more) => `<tr><td><b>${esc(what)}</b></td><td>${status}</td><td>${esc(why)}${more || ''}</td></tr>`;
+  const couldnt = chip("Couldn't check", 'warn');
+  parts.push(card('1. What could stop working', '', `<div class="table-wrap"><table><thead><tr><th>Check</th><th>Found</th><th>What it means</th></tr></thead><tbody>
+    ${v.ropc ? row('Signing in with just a password', chip(String(v.ropc.length), v.ropc.length ? 'danger' : 'success'), v.ropc.length ? 'Scripts or tools that send a password can\'t do MFA. These will stop working: change them first.' : 'No script-style sign-ins in the last 7 days.', list(v.ropc, use)) : row('Signing in with just a password', couldnt, 'Look in the sign-in log for authentication protocol ROPC.')}
+    ${v.mfaRead && v.usersRead ? row('Not registered for MFA', chip(String(v.noMfa.length), v.noMfa.length ? 'warn' : 'success'), v.noMfa.length ? 'People will be asked to register at their next sign-in. Devices, scripts and shared accounts will stop working. Shared mailboxes that nobody signs in to aren\'t affected.' : 'Every enabled account has registered.', list(v.noMfa, person)) : row('Not registered for MFA', couldnt, 'See the note above.')}
+    ${v.device ? row('Device code sign-ins', chip(String(v.device.length), v.device.length ? 'warn' : 'success'), v.device.length ? 'These stop working if you add the device code policy.' : 'None in the last 7 days.', list(v.device, use)) : row('Device code sign-ins', couldnt, 'Look in the sign-in log for authentication protocol device code.')}
+    ${v.usersRead ? row('No Entra ID P1 licence', chip(`${v.noLicence.length} of ${v.people}`, v.noLicence.length ? 'warn' : 'success'), v.noLicence.length ? 'The policies still apply to them, but Microsoft\'s terms need a licence for each person covered. Shared mailboxes may be in this list.' : 'Every enabled account has one.', list(v.noLicence, person)) : row('Entra ID P1 licences', couldnt, 'See the note above.')}
+    </tbody></table></div>${p('Security defaults already block old sign-in methods such as IMAP and POP, so that doesn\'t change. Test any scanner or app that sends email after the switch.')}`));
+
+  const lockKeep = !!v.excluded;
+  parts.push(card('2. Emergency account', cs.keep.size ? chip(`${cs.keep.size} chosen`, 'success') : chip('Choose one', 'warn'),
+    `${p('Left out of the policies, so a mistake can\'t lock everyone out. Use a cloud-only account that nobody uses day to day, with a long password and a passkey or security key. Microsoft asks for MFA in its admin portals whatever these policies say.')}
+    ${lockKeep ? p('The policies already exist, so change this in Entra now.') : ''}
+    ${v.admins.length ? v.admins.map((a) => `<label class="check-row"><input type="checkbox" data-cs-keep="${esc(a.id)}" ${cs.keep.has(a.id) ? 'checked' : ''} ${lockKeep ? 'disabled' : ''} /><span>${esc(a.name)} <span class="sub">${esc(a.upn)}</span> ${a.me ? chip('You', '') : ''} ${a.mfa === true ? '' : chip(a.mfa === false ? 'No MFA registered' : 'MFA unknown', 'warn')}</span></label>`).join('') : p('No standing Global Administrators could be read. Admins who only activate the role with PIM aren\'t listed.')}
+    ${v.admins.some((a) => a.me && cs.keep.has(a.id)) ? alert('warn', 'You chose your own account. An everyday account shouldn\'t skip MFA: use a separate one.') : ''}`));
+
+  const changed = made.filter((x) => !x.sound);
+  const pending = v.policies.filter((x) => !x.exists && (!x.optional || cs.optional.has(x.key)));
+  parts.push(card('3. Create the policies, turned off', created ? chip(live ? 'On' : 'Created', 'success') : chip('To do', 'warn'),
+    `<div class="table-wrap"><table><thead><tr><th></th><th>Policy</th><th>State</th></tr></thead><tbody>${v.policies.map((x) => `<tr><td><input type="checkbox" aria-label="${esc(x.name)}" data-cs-opt="${esc(x.key)}" ${!x.optional || x.exists || cs.optional.has(x.key) ? 'checked' : ''} ${!x.optional || x.exists ? 'disabled' : ''} /></td><td><b>${esc(x.name)}</b><div class="sub">${esc(x.what)}</div></td><td>${!x.exists ? chip('Not created', '') : !x.sound ? chip('Changed in Entra', 'danger') : x.on ? chip('On', 'success') : chip('Off', '')}</td></tr>`).join('')}</tbody></table></div>
+    ${changed.length ? alert('warn', 'A policy was changed in Entra and no longer does what security defaults did. Delete it there, then create it again here.') : ''}
+    ${pending.length && v.premium ? `<div class="mt-row"><button class="btn sm primary" data-cs-create ${cs.keep.size ? '' : 'disabled'}>Create ${pending.length} ${pending.length === 1 ? 'policy' : 'policies'}, turned off</button>${cs.keep.size ? '' : '<span class="hint">Choose an emergency account first.</span>'}</div>` : ''}
+    <div class="mt-row"><button class="btn sm ghost" data-cs-open="${esc(PORTAL.policies)}">${icon('external', 'sm')}Review them in Entra</button></div>`));
+
+  const waiting = made.filter((x) => !x.on);
+  parts.push(card('4. Switch over', live ? chip('Done and verified', 'success') : chip('To do', 'warn'),
+    live ? `${p('Security defaults are off and the policies are on. Now sign in as a normal user and as an admin, test a scanner and any partner access, and keep this page open until you have.')}
+      ${v.others.length ? p(`To go back, turn these off in Entra first, because Microsoft doesn't allow security defaults with other policies on: ${v.others.map((x) => esc(x)).join(', ')}.`) : '<div class="mt-row"><button class="btn sm danger" data-cs-undo>Undo: go back to security defaults</button></div>'}`
+      : `${p(`${v.defaultsOn ? 'Turns security defaults off, then turns the policies on straight away.' : 'Turns the policies on.'} Then it reads everything back. If any step fails, it puts things back the way they were.`)}
+      ${created && !changed.length ? `<div class="mt-row"><button class="btn sm primary" data-cs-switch>${v.defaultsOn ? 'Switch to Conditional Access' : `Turn on ${waiting.length} ${waiting.length === 1 ? 'policy' : 'policies'}`}</button></div>` : p(changed.length ? 'Replace the changed policy first.' : 'Create the policies first.')}`));
+  $('#cs-body').innerHTML = parts.join('');
+}
+async function csSwitch() {
+  const v = cs.v;
+  const risk = [v.ropc?.length && `<b>${v.ropc.length}</b> script-style sign-in${v.ropc.length === 1 ? '' : 's'} will stop working`, v.noMfa.length && `<b>${v.noMfa.length}</b> account${v.noMfa.length === 1 ? ' isn\'t' : 's aren\'t'} registered for MFA`, (!v.ropc || !v.mfaRead) && 'some checks couldn\'t be done'].filter(Boolean);
+  if (!(await confirmModal({
+    title: v.defaultsOn ? 'Switch to Conditional Access?' : 'Turn the policies on?',
+    body: `${v.defaultsOn ? 'Security defaults go off and these policies go on. For a few seconds in between, neither protects this tenant.' : 'These policies go on.'}
+      <ul>${v.policies.filter((x) => x.exists && !x.on).map((x) => `<li>${esc(x.name)}</li>`).join('')}</ul>
+      ${risk.length ? `Before you go on: ${risk.join(', ')}.<br><br>` : ''}Everyone will need MFA. Pick a quiet time, and don't close the app until it finishes.`,
+    confirm: v.defaultsOn ? 'Switch over' : 'Turn on', danger: true,
+  }))) return;
+  await csDo('Switching over… Keep the app open. This can take a minute.', 'ca_switch_on', { tenantId: v.tenantId }, 'Verified: the policies are on');
+}
+function initCaSwitch() {
+  const run = () => { cs.keep = null; cs.optional = null; return csDo('Reading policies, licences, MFA registration and sign-ins…', 'ca_switch_check'); };
+  $('#cs-run').addEventListener('click', run);
+  $('#cs-body').addEventListener('change', (e) => {
+    const { csKeep, csOpt } = e.target.dataset;
+    const set = csKeep ? cs.keep : csOpt ? cs.optional : null;
+    if (!set) return;
+    if (e.target.checked) set.add(csKeep || csOpt); else set.delete(csKeep || csOpt);
+    drawCaSwitch();
+  });
+  $('#cs-body').addEventListener('click', async (e) => {
+    const d = e.target.closest('button')?.dataset;
+    if (!d || cs.busy) return;
+    const { v } = cs;
+    if (d.csOpen) invoke('open_url', { url: d.csOpen }).catch((err) => toast(String(err), 'error'));
+    else if ('csCreate' in d) {
+      const who = v.admins.filter((a) => cs.keep.has(a.id)).map((a) => a.upn).join(', ');
+      if (await confirmModal({ title: 'Create the policies, turned off?', body: `They don't do anything until you switch over. <b>${esc(who)}</b> will be left out of the MFA and legacy sign-in policies.`, confirm: 'Create policies' })) {
+        await csDo('Creating the policies…', 'ca_switch_create', { tenantId: v.tenantId, keepOut: [...cs.keep], optional: [...cs.optional] }, 'Verified: created and turned off');
+      }
+    } else if ('csSwitch' in d) csSwitch();
+    else if ('csUndo' in d && await confirmModal({ title: 'Go back to security defaults?', body: `The policies go off, then security defaults go on. For a few seconds in between, neither protects this tenant.${v.policies.some((x) => x.key === 'supplier' && x.on) ? ' <b>Synnex will no longer be blocked.</b>' : ''}`, confirm: 'Go back', danger: true })) {
+      await csDo('Going back to security defaults… Keep the app open.', 'ca_switch_undo', { tenantId: v.tenantId }, 'Verified: security defaults are on');
+    }
   });
 }
 
@@ -8346,6 +8467,7 @@ async function init() {
   initOverview();
   initReports();
   initRespond();
+  initCaSwitch();
   initRecycle();
   initTrace();
   initShared();

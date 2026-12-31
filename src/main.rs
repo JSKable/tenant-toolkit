@@ -32,6 +32,7 @@ mod tenants;
 mod onboarding;
 mod quarantine;
 mod reports;
+mod ca_switch;
 mod respond;
 mod security;
 mod session;
@@ -87,6 +88,10 @@ fn main() {
             respond::respond_vault_logging,
             respond::respond_mark,
             respond::respond_elevate,
+            ca_switch::ca_switch_check,
+            ca_switch::ca_switch_create,
+            ca_switch::ca_switch_on,
+            ca_switch::ca_switch_undo,
             intune_apps::all_intune_apps,
             intune_apps::managed_play_status,
             intune_apps::managed_play_add,

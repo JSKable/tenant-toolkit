@@ -10,6 +10,19 @@ use std::time::{Duration, Instant};
 
 pub const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 
+#[cfg(not(test))]
+fn base() -> String {
+    GRAPH.into()
+}
+
+// Tests can point this at a server of their own.
+#[cfg(test)]
+thread_local!(pub static TEST_BASE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+#[cfg(test)]
+fn base() -> String {
+    TEST_BASE.with(|b| b.borrow().clone())
+}
+
 pub async fn access_token(state: &AppState) -> Result<String, String> {
     let mut guard = state.session.lock().await;
     let s = guard.as_mut().ok_or("Not signed in")?;
@@ -105,7 +118,7 @@ pub async fn request_raw(
     eventual: bool,
     headers: &[(&str, &str)],
 ) -> Result<String, String> {
-    let url = if path.starts_with("https://") { path.to_string() } else { format!("{GRAPH}{path}") };
+    let url = if path.starts_with("https://") { path.to_string() } else { format!("{}{path}", base()) };
     let (mut waited, mut asked, mut last_status) = (0, None, 429);
     for attempt in 0..5u32 {
         let token = access_token(state).await?;

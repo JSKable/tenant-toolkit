@@ -74,6 +74,7 @@
       <button class="nav-item" data-view="overview"><svg class="i" data-icon="home"></svg>Overview</button>
       <button class="nav-item" data-view="reports"><svg class="i" data-icon="download"></svg>Reports</button>
       <button class="nav-item" data-view="respond"><svg class="i" data-icon="alert"></svg>Synnex response</button>
+      <button class="nav-item" data-view="caswitch"><svg class="i" data-icon="shield"></svg>Conditional Access</button>
       <button class="nav-item" data-view="msp"><svg class="i" data-icon="list"></svg>All tenants</button>
       <button class="nav-item active" data-view="lookup"><svg class="i" data-icon="user"></svg>User lookup</button>
       <button class="nav-item" data-view="signins"><svg class="i" data-icon="activity"></svg>Sign-in logs</button>
@@ -421,6 +422,16 @@
       </header>
       <div id="rs-status"></div>
       <div id="rs-body" class="stack"></div>
+    </section>
+
+    <section class="view" id="view-caswitch">
+      <header class="view-head">
+        <div><h1>Move to Conditional Access</h1><p>Replaces security defaults with policies that do the same job. For tenants with Entra ID P1 or P2.</p></div>
+        <span class="spacer"></span>
+        <button class="btn primary sm" id="cs-run"><svg class="i sm" data-icon="refresh"></svg>Check this tenant</button>
+      </header>
+      <div id="cs-status"></div>
+      <div id="cs-body" class="stack"></div>
     </section>
 
     <section class="view" id="view-overview">

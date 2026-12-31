@@ -138,7 +138,7 @@ pub async fn respond_mark(app: AppHandle, state: State<'_, AppState>, tenant_id:
 }
 
 /// Refuses to act when the page was drawn for a different tenant.
-async fn same_tenant(state: &AppState, tenant_id: &str) -> Res<SessionInfo> {
+pub(crate) async fn same_tenant(state: &AppState, tenant_id: &str) -> Res<SessionInfo> {
     let who = state.who().await;
     if who.tenant_id.is_empty() || !who.tenant_id.eq_ignore_ascii_case(tenant_id) {
         return Err("The tenant on screen has changed. Nothing was done.".into());
@@ -147,7 +147,7 @@ async fn same_tenant(state: &AppState, tenant_id: &str) -> Res<SessionInfo> {
 }
 
 /// A private copy of the session, signed in to Azure first when it's needed.
-async fn copy_of(app: &AppHandle, state: &AppState, who: &SessionInfo, azure: bool) -> Res<AppState> {
+pub(crate) async fn copy_of(app: &AppHandle, state: &AppState, who: &SessionInfo, azure: bool) -> Res<AppState> {
     if azure {
         arm::token(app, state).await.map_err(|e| format!("Azure sign-in didn't finish: {e}"))?;
     }
