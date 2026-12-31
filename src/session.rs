@@ -39,7 +39,7 @@ const EXTRA_PERMISSIONS: [&str; 6] = [
     "DeviceManagementConfiguration.ReadWrite.All",
 ];
 
-fn claims(token: &str) -> Value {
+pub(crate) fn claims(token: &str) -> Value {
     use base64::Engine;
     token
         .split('.')
