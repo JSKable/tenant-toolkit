@@ -92,6 +92,7 @@ fn main() {
             ca_switch::ca_switch_create,
             ca_switch::ca_switch_on,
             ca_switch::ca_switch_undo,
+            ca_switch::ca_switch_off,
             intune_apps::all_intune_apps,
             intune_apps::managed_play_status,
             intune_apps::managed_play_add,

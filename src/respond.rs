@@ -61,6 +61,16 @@ pub(crate) fn learn_groups(app: &AppHandle, groups: &HashSet<String>) {
     let _ = change(app, |v| v["groups"][INCIDENT.tenant_id] = json!(all));
 }
 
+/// Remembers tenants where admins need MFA and staff don't yet.
+pub(crate) fn set_staff_pending(app: &AppHandle, who: &SessionInfo, pending: bool) {
+    let key = who.tenant_id.to_lowercase();
+    if load(app)["tenants"][&key]["staffPending"].is_object() == pending {
+        return;
+    }
+    let v = if pending { json!({ "at": Utc::now().to_rfc3339(), "tenant": who.tenant_name }) } else { Value::Null };
+    let _ = change(app, |x| x["tenants"][&key]["staffPending"] = v);
+}
+
 fn note(app: &AppHandle, who: &SessionInfo, what: &str, result: &str, detail: &str) {
     let row = json!({ "at": Utc::now().to_rfc3339(), "by": who.user_principal_name, "what": what, "result": result, "detail": detail });
     let _ = change(app, |v| {
@@ -97,6 +107,7 @@ fn state_of(app: &AppHandle, tenant_id: &str) -> Value {
     let saved = load(app);
     let mine = saved["tenants"][tenant_id.to_lowercase()].clone();
     let elsewhere: Vec<Value> = saved["tenants"].as_object().into_iter().flatten().filter(|(id, t)| !id.eq_ignore_ascii_case(tenant_id) && t["elevated"].is_object()).map(|(id, t)| json!({ "tenantId": id, "elevated": t["elevated"] })).collect();
+    let staff: Vec<Value> = saved["tenants"].as_object().into_iter().flatten().filter(|(_, t)| t["staffPending"].is_object()).map(|(id, t)| json!({ "tenantId": id, "at": t["staffPending"]["at"], "tenant": t["staffPending"]["tenant"] })).collect();
     let ids: Vec<String> = FACTS.lock().map(|a| a.keys().cloned().collect()).unwrap_or_default();
     let mut others: Vec<Value> = ids
         .iter()
@@ -111,7 +122,7 @@ fn state_of(app: &AppHandle, tenant_id: &str) -> Value {
     json!({
         "report": facts_of(app, tenant_id).map(|f| breach::view(&f, &INCIDENT, Utc::now())),
         "log": mine["log"].as_array().cloned().unwrap_or_default(), "marks": mine["marks"].as_object().cloned().unwrap_or_default(),
-        "elevated": mine["elevated"], "elevatedElsewhere": elsewhere, "runId": last_run(tenant_id), "checked": others, "supplier": INCIDENT.supplier, "short": INCIDENT.short,
+        "elevated": mine["elevated"], "elevatedElsewhere": elsewhere, "staffPending": staff, "runId": last_run(tenant_id), "checked": others, "supplier": INCIDENT.supplier, "short": INCIDENT.short,
     })
 }
 
